@@ -405,3 +405,80 @@ class TestBot(unittest.TestCase):
             self.assertIn("truncated", worker.cluster_read("history"))
             run.side_effect = worker.subprocess.TimeoutExpired("ssh", 22)
             self.assertIn("timed out", worker.cluster_read("jobs"))
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_live_array(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "5156057_268|RUNNING|22:25:06|nica|None"
+            result = worker.cluster_read("job", "5156057_268")
+            self.assertIn("Partition", result)
+            self.assertIn("nica", result)
+            self.assertIn("squeue", run.call_args.args[0][-1])
+            run.assert_called_once()
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_finished_array(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.side_effect = [
+                worker.subprocess.CompletedProcess([], 1, ""),
+                worker.subprocess.CompletedProcess(
+                    [], 0, "5156057_268|COMPLETED|23:10:00|0:0"
+                ),
+            ]
+            result = worker.cluster_read("job", "5156057_268")
+            self.assertIn("COMPLETED", result)
+            query = run.call_args.args[0][-1]
+            self.assertIn("sacct", query)
+            self.assertIn("-j 5156057 ", query)
+            self.assertIn("5156057_268", query)
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_empty_accounting(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = ""
+            for key in ("history", "failed"):
+                self.assertIn("24 hours", worker.cluster_read(key))
+            self.assertIn("unknown", worker.cluster_read("quota"))
+
+    def test_approval_buttons(self):
+        token = "e" * 32
+        self.send(1, "/submit bmn run.sh run42")
+        job = self.client.post("/poll").json()
+        self.client.post("/result", json=dict(job, reply="Preview", approval=token))
+        call = AsyncMock(return_value={"message_id": 55})
+        asyncio.run(relay.publish(call, 7, 1, "Preview", None, None))
+        buttons = call.await_args.kwargs["reply_markup"]["inline_keyboard"][0]
+        decision = buttons[0]["callback_data"]
+        self.assertEqual(decision, "/approve " + token)
+        self.send(2, decision)
+        for uid, user in [(3, 8), (4, 7)]:
+            relay.ingest(
+                {
+                    "update_id": uid,
+                    "callback_query": {
+                        "data": decision,
+                        "from": {"id": user},
+                        "message": {"chat": {"type": "private", "id": 7}},
+                    },
+                },
+                7,
+            )
+            result = self.client.post("/poll").json()
+            self.assertEqual(result.get("prompt"), decision if user == 7 else None)
+
+    def test_registration_routes(self):
+        for i, prompt in enumerate(
+            [
+                "/addproject demo /tmp/demo",
+                "/project demo",
+                "/scripts demo",
+                "/removeproject demo",
+            ],
+            1,
+        ):
+            self.send(i, prompt)
+            job = self.client.post("/poll").json()
+            self.assertEqual(job["prompt"], prompt)
+            self.client.post("/result", json=dict(job, reply="ok"))

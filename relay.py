@@ -29,7 +29,11 @@ def initialize():
         """)
 
         columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
-        for name, kind in (("preview", "TEXT"), ("mid", "INTEGER")):
+        for name, kind in (
+            ("preview", "TEXT"),
+            ("mid", "INTEGER"),
+            ("approval", "TEXT"),
+        ):
             if name not in columns:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
 
@@ -42,6 +46,14 @@ def state():
 def ingest(update, owner):
     uid = update["update_id"]
     msg = update.get("message", {})
+    callback = update.get("callback_query", {})
+    if callback:
+        msg = callback.get("message", {}).copy()
+        msg["from"] = callback.get("from", {})
+        value = callback.get("data", "")
+        msg["text"] = (
+            value if re.fullmatch(r"/(approve|reject) [a-f0-9]{32}", value) else ""
+        )
     chat = msg.get("chat", {})
     prompt = msg.get("text", "").strip()
     with closing(db()) as con:
@@ -58,7 +70,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.4 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /cluster /jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith 0.5 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /submit NAME FILE.sh OUTPUT · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /cluster /jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -74,6 +86,18 @@ def ingest(update, owner):
                 if not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
                     answer = "Use /job 12345 or /job 12345_7."
                 elif count >= 25:
+                    answer = "Queue full. Try later."
+            elif callback or prompt.split()[0] in {
+                "/projects",
+                "/addproject",
+                "/removeproject",
+                "/scripts",
+                "/project",
+                "/gitstatus",
+                "/pull",
+                "/submit",
+            }:
+                if count >= 25 and not callback:
                     answer = "Queue full. Try later."
             elif prompt.startswith("/") and prompt not in {
                 "/cluster",
@@ -121,10 +145,15 @@ async def telegram():
                         "getUpdates",
                         offset=state()[0],
                         timeout=12,
-                        allowed_updates=["message"],
+                        allowed_updates=["message", "callback_query"],
                     )
                     for update in updates:
                         ingest(update, owner)
+                        if "callback_query" in update:
+                            await call(
+                                "answerCallbackQuery",
+                                callback_query_id=update["callback_query"]["id"],
+                            )
                 except (httpx.HTTPError, sqlite3.Error, ValueError, KeyError) as exc:
                     await retry(exc)
 
@@ -171,6 +200,21 @@ async def publish(call, owner, uid, reply, preview, mid):
         "text": reply or preview + " ▍",
         "link_preview_options": {"is_disabled": True},
     }
+    if reply:
+        with closing(db()) as con:
+            row = con.execute("SELECT approval FROM jobs WHERE id=?", (uid,)).fetchone()
+        if row and row[0]:
+            args["reply_markup"] = {
+                "inline_keyboard": [
+                    [
+                        {
+                            "text": label,
+                            "callback_data": "/" + label.lower() + " " + row[0],
+                        }
+                        for label in ("Approve", "Reject")
+                    ]
+                ]
+            }
     if mid:
         try:
             await call("editMessageText", message_id=mid, **args)
@@ -244,6 +288,7 @@ async def poll(authorization: str = Header("")):
 class Result(BaseModel):
     id: int
     lease: str
+    approval: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     reply: str = Field(min_length=1, max_length=4000)
 
 
@@ -252,9 +297,9 @@ async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
         changed = con.execute(
-            """UPDATE jobs SET reply=?,prompt='',lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,prompt='',lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, item.id, item.lease),
+            (item.reply, item.approval, item.id, item.lease),
         ).rowcount
         return {"accepted": bool(changed)}
 

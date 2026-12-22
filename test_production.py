@@ -1,0 +1,163 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import production as prod
+
+
+class ProductionTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        self.repo = base / "project"
+        self.repo.mkdir()
+        self.script = self.repo / "batch/run.sh"
+        self.script.parent.mkdir()
+        self.script.write_text(
+            "#!/bin/bash\n#SBATCH -a 1-289\n##SBATCH -w ignored\necho done\n"
+        )
+        self.out = self.repo / "output/run42"
+        self.out.mkdir(parents=True)
+        (self.repo / ".gitignore").write_text("/output/\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", ".")
+        self.git("commit", "-qm", "initial")
+        self.log = base / "args"
+        stub = base / "sbatch"
+        stub.write_text(f'#!/bin/sh\necho "$@" >> {self.log}\necho 12345\n')
+        stub.chmod(0o700)
+        cfg = base / "projects.json"
+        cfg.write_text(
+            json.dumps({"bmn": {"host": "hpc", "directory": str(self.repo)}})
+        )
+        self.enterContext(patch.object(prod, "CONFIG", cfg))
+        self.enterContext(patch.object(prod, "DB", base / "db"))
+        self.enterContext(
+            patch.dict(os.environ, PATH=str(base) + ":" + os.environ["PATH"])
+        )
+        self.submit = "/submit bmn run.sh run42"
+
+    def git(self, *args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+            cwd=self.repo,
+            text=True,
+        ).strip()
+
+    def request(self, prompt):
+        return prod.handle(prompt, "hpc", ["bash", "-c"])
+
+    def test_new_output(self):
+        self.out.rmdir()
+        _, token = self.request(self.submit)
+        self.assertFalse(self.out.exists())
+        self.assertIn("Submitted job", self.request("/approve " + token)[0])
+        self.assertTrue(self.out.is_dir())
+
+    def test_submit_once(self):
+        (self.out / "other.root").write_bytes(b"input")
+        text, token = self.request(self.submit)
+        self.assertIn("1-289", text)
+        self.assertNotIn("ignored", text)
+        self.assertFalse(self.log.exists())
+        for _ in range(2):
+            self.request("/approve " + token)
+        self.assertEqual(self.log.read_text(), "--parsable batch/run.sh run42\n")
+        with self.assertRaises(prod.PreflightError):
+            self.request(self.submit)
+
+    def test_blocked(self):
+        (self.out / "268").mkdir()
+        with self.assertRaisesRegex(prod.PreflightError, "Existing"):
+            self.request(self.submit)
+        for prompt in (
+            "/submit bmn ../run.sh out",
+            "/submit bmn run.sh ../oops",
+            "/submit bmn *.sh out",
+        ):
+            self.assertIsNone(self.request(prompt)[1])
+
+    def test_changed(self):
+        _, token = self.request(self.submit)
+        self.script.write_text("changed")
+        self.git("commit", "-qam", "changed")
+        self.assertIn("unconfirmed", self.request("/approve " + token)[0])
+        self.assertFalse(self.log.exists())
+
+    def test_reject_expire(self):
+        _, token = self.request(self.submit)
+        self.request("/reject " + token)
+        self.request("/approve " + token)
+        with patch.object(prod.time, "time", return_value=1):
+            _, token = self.request(self.submit)
+        self.request("/approve " + token)
+        self.assertFalse(self.log.exists())
+
+    def test_pull(self):
+        upstream = self.repo.parent / "upstream"
+        self.git("clone", "-q", str(self.repo), str(upstream))
+        self.git("remote", "add", "origin", str(upstream))
+        self.git("-C", str(upstream), "commit", "--allow-empty", "-qm", "update")
+        old = self.git("rev-parse", "HEAD")
+        _, token = self.request("/pull bmn")
+        self.assertEqual(self.git("rev-parse", "HEAD"), old)
+        self.request("/approve " + token)
+        self.assertEqual(
+            self.git("rev-parse", "HEAD"),
+            self.git("-C", str(upstream), "rev-parse", "HEAD"),
+        )
+
+    def test_registration(self):
+        prod.CONFIG.unlink()
+        text, token = self.request(
+            f"Register a project called bmn located at {self.repo} on my cluster."
+        )
+        self.assertIn("1 tracked", text)
+        self.assertFalse(prod.CONFIG.exists())
+        self.request("/approve " + token)
+        self.assertEqual(
+            prod.profiles(), {"bmn": {"host": "hpc", "directory": str(self.repo)}}
+        )
+        self.assertEqual(prod.CONFIG.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.request("/scripts bmn")[0], "run.sh")
+        self.assertIn(str(self.repo), self.request("/project bmn")[0])
+        self.assertIsNone(self.request(f"/addproject bmn {self.repo}")[1])
+
+    def test_remove_offline(self):
+        _, token = self.request("/removeproject bmn")
+        self.request("/reject " + token)
+        self.assertIn("bmn", prod.profiles())
+        _, token = self.request("/removeproject bmn")
+        with patch.object(prod.subprocess, "run") as run:
+            self.request("/approve " + token)
+            run.assert_not_called()
+        self.assertEqual(prod.profiles(), {})
+        self.assertTrue(self.script.exists())
+
+    def test_add_recheck(self):
+        _, token = self.request(f"/addproject second {self.repo}")
+        self.git("commit", "--allow-empty", "-qm", "changed")
+        self.assertIn("changed", self.request("/approve " + token)[0])
+        self.assertNotIn("second", prod.profiles())
+        _, token = self.request(f"/addproject second {self.repo}")
+        self.request("/approve " + token)
+        self.assertEqual(set(prod.profiles()), {"second", "bmn"})
+
+    def test_invalid_projects(self):
+        for path in (
+            "../relative",
+            "/tmp/../bad",
+            "/tmp/a;date",
+            str(self.repo / "batch"),
+        ):
+            with self.assertRaises(prod.PreflightError):
+                self.request("/addproject test " + path)
+        prod.CONFIG.write_text("{")
+        with self.assertRaises(prod.PreflightError):
+            self.request("/removeproject bmn")
+        self.assertEqual(prod.CONFIG.read_text(), "{")

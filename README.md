@@ -1,4 +1,63 @@
-# Ornith chat • v0.4
+# Ornith chat • v0.5
+
+## Optional BMN production workflow
+
+Upgrade the relay and install **both** worker.py and production.py on the laptop.
+The VPS operator and Telegram owner are trusted to authorize changes. Protect both
+accounts. Never enable this on a shared or untrusted relay. Only use a trusted
+repository, remote and scripts. Jobs run under your cluster account.
+
+### Register from Telegram
+
+After setting CLUSTER_HOST, send these commands individually. Replace the example
+path with your checkout root. Approve the first request before continuing.
+
+```text
+/addproject bmn /path/to/qntools_macros
+/projects
+/project bmn
+/scripts bmn
+```
+
+You can also say “Register a project called bmn located at /path/to/qntools_macros
+on my cluster.” This wording is parsed locally without inference. Registration
+checks the directory and Git HEAD over SSH and counts tracked regular batch/*.sh
+files with supported names. Zero scripts is allowed. Review the host, path and
+commit. Approval rechecks the checkout and creates or updates the laptop file
+~/.config/ornith/projects.json. No restart or manual JSON setup is needed.
+Use simple aliases and absolute paths without spaces. Existing aliases cannot
+be overwritten. /scripts lists eligible filenames, without validating job behavior.
+
+Use /removeproject bmn and approve to unregister locally even if SSH is offline.
+No repository, outputs or scheduled jobs are removed. Registration and removal
+share the single ten-minute approval slot with pulls and submissions. Paths and
+script names pass through Telegram and the VPS. Only register trusted checkouts.
+Manual configuration via projects.example.json remains supported.
+
+1. Check /projects and /gitstatus bmn. Keep generated files and output ignored by
+   Git. Resolve any uncommitted changes locally.
+2. Optionally use /pull bmn. Check the branch and target SHA before approving.
+   Uses origin and the current branch, with noninteractive Git on the cluster.
+   Only fast-forward merges are attempted. Fetch can change remote tracking refs.
+3. Verify any inputs your script requires. The output directory can be new or
+   contain staged inputs. Ornith does not require a specific calibration file.
+4. Send /submit bmn run.sh run42, replacing run.sh with one tracked file directly in
+   batch/. The output argument is a single name. Review the script in Git, its
+   revision and active directives. The script controls the array, resources and
+   behavior. The preview is not a sandbox or a full script review.
+5. Approve or reject via Telegram. Only the newest preview is valid for ten minutes.
+   Approval is consumed before execution. Use Reject to invalidate a preview.
+   /cancel clears queued requests and cannot undo an action already started.
+   An approved pull never triggers a submission. Natural language cannot authorize actions.
+
+Submission runs sbatch --parsable batch/run.sh run42 from the checkout root.
+Numeric task directories and an existing .ornith-submitted marker block reuse.
+An atomic mkdir reserves output/run42/.ornith-submitted just before sbatch.
+If SSH drops or sbatch fails, the marker may remain. Check /jobs, accounting and
+the output before manually clearing a stale marker. Never retry blindly.
+Keep the checkout, dependencies and input files stable while jobs are queued or
+running. External changes can race the checks. This version does not pin binaries
+or calibration files or manage job cancellation.
 
 ## Optional SLURM access
 
@@ -54,7 +113,7 @@ in the environment file, chat, model prompt or VPS.
 | --- | --- |
 | /cluster | SSH login and squeue version |
 | /jobs | Your active jobs, partition, elapsed time and reason |
-| /job 12345 or /job 12345_7 | Accounting for one job or array task |
+| /job 12345 or /job 12345_7 | Live queue first, then accounting for one job or array task |
 | /failed | Failed, cancelled, preempted and timed-out jobs in the past 24 hours |
 | /history | Completed jobs in the past 24 hours |
 | /quota | Standard quota -s output |
@@ -63,7 +122,7 @@ in the environment file, chat, model prompt or VPS.
 The login node needs Bash and the relevant commands in its noninteractive PATH.
 Accounting requires sacct. Sites with custom quota commands may need adaptation.
 Queries time out after 22 seconds and show up to 30 lines, 180 bytes per line.
-No submissions, cancellations, file changes or arbitrary shell input are exposed.
+These queries remain read-only. Production commands require separate configuration.
 Try “Which of my jobs failed today?” then /stats. Large results return directly.
 Model summaries can be inaccurate. Use direct commands to verify.
 
@@ -88,14 +147,14 @@ own load status can load it, so use /ollama to check before chatting.
 Natural language requests support one batch of up to five distinct calls with
 empty arguments except for slurm_job, which takes a validated job_id string. The worker validates the entire batch before reading anything.
 It sends results back to local Ollama once for a summary. No shell, arbitrary
-paths or submissions are available. Replies including readings travel
+paths or submissions are available to the model. Replies including readings travel
 through the VPS and Telegram. Summaries can remain in conversation memory.
 
 Native calls are enabled by default. For models without tool support or to skip
 the extra prompt overhead, set NATIVE_TOOLS=false in the laptop worker.env
 and restart the service. Direct commands remain available.
 
-## Upgrade from v0.1 through v0.3
+## Upgrade from v0.1 through v0.4
 
 Wait for /queue to show zero pending. Extract the new zip on each machine.
 From the extracted directory on the **VPS**, copy the updated relay into
@@ -110,7 +169,7 @@ sudo docker compose up -d --build
 Then from the extracted directory on the **laptop** run
 
 ```bash
-install -m 644 worker.py ~/.local/share/ornith/worker.py
+install -m 644 worker.py production.py ~/.local/share/ornith/
 systemctl --user restart ornith.service
 ```
 
@@ -212,7 +271,7 @@ nano ~/.config/ornith/worker.env
 Replace the placeholder IP in RELAY_URL and fill WORKER_TOKEN with the same hex value.
 
 ```bash
-install -m 644 worker.py ~/.local/share/ornith/
+install -m 644 worker.py production.py ~/.local/share/ornith/
 install -m 644 ornith.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now ornith.service

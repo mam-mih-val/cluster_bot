@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import sqlite3
 import subprocess
 import threading
 import time
@@ -12,6 +13,8 @@ import urllib.request
 from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
+
+import production
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -109,7 +112,7 @@ REMOTE = {
         "My current Slurm jobs and pending reasons",
         """squeue -h -u "$(id -un)" -o '%i|%T|%M|%P|%r'""",
     ),
-    "job": ("My Slurm job accounting by job_id", ACCOUNTING + FIELDS + " -j "),
+    "job": ("My live or historical Slurm job by job_id", ACCOUNTING + FIELDS + " -j "),
     "failed": (
         "My unsuccessful Slurm jobs in the last 24 hours",
         ACCOUNTING
@@ -130,19 +133,7 @@ HEADERS = {
 CLUSTER_TOOLS = {"slurm_" + key: key for key in REMOTE}
 
 
-def cluster_read(key, job_id=None):
-    if not HOST:
-        return "Cluster disabled. Set CLUSTER_HOST on the laptop."
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", HOST) or AUTH not in {
-        "key",
-        "password",
-    }:
-        return "Check CLUSTER_HOST (SSH alias) and CLUSTER_AUTH on the laptop."
-    command = REMOTE[key][1]
-    if key == "job":
-        if not isinstance(job_id, str) or not re.fullmatch(JOB_ID, job_id):
-            return "Use /job 12345 or /job 12345_7."
-        command += job_id
+def ssh_args():
     ssh = [
         "/usr/bin/ssh",
         "-nT",
@@ -158,12 +149,36 @@ def cluster_read(key, job_id=None):
         ssh += ["-S", "~/.ssh/ornith-%n", "-oProxyCommand=false"]
     else:
         ssh += ["-S", "none", "-oPreferredAuthentications=publickey"]
-    # Bound data on the login node while preserving the command's exit code.
-    remote = "bash -o pipefail -c " + shlex.quote(
-        "LC_ALL=C " + command + " | cut -c1-180 | sed -n '1,31p'"
-    )
-    try:
-        result = subprocess.run(
+
+    return ssh
+
+
+def cluster_read(key, job_id=None):
+    if not HOST:
+        return "Cluster disabled. Set CLUSTER_HOST on the laptop."
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", HOST) or AUTH not in {
+        "key",
+        "password",
+    }:
+        return "Check CLUSTER_HOST (SSH alias) and CLUSTER_AUTH on the laptop."
+    command = REMOTE[key][1]
+    if key == "job":
+        if not isinstance(job_id, str) or not re.fullmatch(JOB_ID, job_id):
+            return "Use /job 12345 or /job 12345_7."
+        live = REMOTE["jobs"][1] + " -r -j " + job_id
+        parent = job_id.split("_")[0]
+        command += parent
+        if "_" in job_id:
+            # Older sacct versions may reject the array task suffix.
+            command += f""" | awk -F'|' '$1 == "{job_id}"'"""
+
+    ssh = ssh_args()
+
+    def run(query):
+        remote = "bash -o pipefail -c " + shlex.quote(
+            "LC_ALL=C " + query + " | cut -c1-180 | sed -n '1,31p'"
+        )
+        return subprocess.run(
             [*ssh, HOST, remote],
             capture_output=True,
             timeout=22,
@@ -171,6 +186,20 @@ def cluster_read(key, job_id=None):
             errors="replace",
             check=False,
         )
+
+    live_failed = False
+    try:
+        if key == "job":
+            result = run(live)
+            live_failed = bool(result.returncode)
+            if result.returncode == 255:
+                pass  # Handle the SSH failure below.
+            elif not live_failed and result.stdout.strip():
+                key = "jobs"
+            else:
+                result = run(command)
+        else:
+            result = run(command)
     except subprocess.TimeoutExpired:
         return "Cluster query timed out."
     except OSError:
@@ -182,9 +211,19 @@ def cluster_read(key, job_id=None):
             )
         return "SSH unavailable. Check the alias, host key and key access from the laptop service."
     if result.returncode:
+        if key == "job":
+            return f"No live result for {job_id}. sacct failed (exit {result.returncode}). Job state unknown."
         return f"{command.split()[0]} failed (exit {result.returncode}). Check login-node tools and permissions."
     lines = result.stdout.strip().splitlines()
     if not lines:
+        if key == "job":
+            status = "Live lookup failed" if live_failed else "No active match"
+            return f"{status} for {job_id}. No accounting record returned."
+        if key in {"history", "failed"}:
+            kind = "completed" if key == "history" else "unsuccessful"
+            return f"sacct returned no {kind} jobs for the last 24 hours. Accounting coverage may be limited."
+        if key == "quota":
+            return "quota -s returned no data. Your storage limit is unknown. Check the site's quota command."
         return f"No records returned for /{key}."
     header = HEADERS.get(key, REMOTE[key][0])
     text = "\n".join([header, *lines[:30]])
@@ -516,12 +555,28 @@ def answer(job, data):
 
 
 def process(job):
+    token = None
     try:
-        data = load()
-        reply = answer(job, data)
+        if production.normalize(job["prompt"]).split()[0] in production.ACTIONS:
+            data = None
+            if AUTH not in {"key", "password"}:
+                reply = "Check CLUSTER_AUTH."
+            else:
+                reply, token = production.handle(
+                    job["prompt"], HOST, [*ssh_args(), HOST]
+                )
+        else:
+            data = load()
+            reply = answer(job, data)
         if reply is None:
             return
+    except production.PreflightError as exc:
+        data = None
+        reply = str(exc)
     except (
+        sqlite3.Error,
+        AttributeError,
+        IndexError,
         OSError,
         ValueError,
         KeyError,
@@ -536,7 +591,13 @@ def process(job):
     for _ in range(10):
         try:
             result = relay(
-                "/result", {"id": job["id"], "lease": job["lease"], "reply": reply}
+                "/result",
+                {
+                    "id": job["id"],
+                    "lease": job["lease"],
+                    "reply": reply,
+                    "approval": token,
+                },
             )
         except (
             OSError,

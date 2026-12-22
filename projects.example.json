@@ -1,0 +1,6 @@
+{
+  "bmn": {
+    "host": "hpc",
+    "directory": "/path/to/qntools_macros"
+  }
+}
