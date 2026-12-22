@@ -225,3 +225,84 @@ class TestBot(unittest.TestCase):
             reply = worker.command("/model", worker.load())
         self.assertIn("unreachable", reply)
         self.assertNotIn("private", reply)
+
+    def test_native_roundtrip(self):
+        calls = [
+            {"function": {"name": name, "arguments": {}}}
+            for name in ("get_current_time", "get_disk_usage")
+        ]
+        first = io.BytesIO(
+            (
+                json.dumps({"message": {"tool_calls": calls}})
+                + '\n{"done":true,"eval_count":3}\n'
+            ).encode()
+        )
+        second = io.BytesIO(
+            b'{"done":true,"message":{"content":"answer"},"eval_count":4}\n'
+        )
+        data = worker.load()
+        with patch.object(worker.opener, "open", side_effect=[first, second]) as client:
+            self.assertEqual(worker.answer({"prompt": "time and disk"}, data), "answer")
+        before, after = [json.loads(c.args[0].data) for c in client.call_args_list]
+        self.assertEqual(len(before["tools"]), 5)
+        self.assertNotIn("tools", after)
+        self.assertEqual(after["messages"][-3]["tool_calls"], calls)
+        self.assertIn("GiB", after["messages"][-1]["content"])
+        self.assertIn("7 tokens", data["stats"])
+        self.assertEqual(data["pairs"], [["time and disk", "answer"]])
+
+    def test_invalid_batch(self):
+        valid = {"function": {"name": "get_current_time", "arguments": {}}}
+        for bad in [
+            valid,
+            None,
+            {"function": {"name": "shell", "arguments": {}}},
+            {"function": {"name": "get_disk_usage", "arguments": {"path": "/"}}},
+        ]:
+            with (
+                patch.object(
+                    worker, "generate", return_value=("", {"calls": [valid, bad]})
+                ),
+                patch.object(worker, "read_tool") as read,
+            ):
+                self.assertIn(
+                    "No tools ran", worker.answer({"prompt": "test"}, worker.load())
+                )
+                read.assert_not_called()
+
+    def test_shortcuts(self):
+        for i, cmd in enumerate(worker.SHORTCUTS, 1):
+            self.send(i, cmd)
+            job = self.client.post("/poll").json()
+            self.assertEqual(job["prompt"], cmd)
+            with (
+                patch.object(worker, "generate") as generate,
+                patch.object(
+                    worker.opener, "open", return_value=io.BytesIO(b'{"models":[]}')
+                ),
+            ):
+                reply = worker.answer(job, worker.load())
+                self.assertTrue(reply)
+                generate.assert_not_called()
+            self.client.post("/result", json=dict(job, reply=reply))
+
+    def test_one_batch_only(self):
+        event = {"calls": [{"function": {"name": "get_current_time", "arguments": {}}}]}
+        with (
+            patch.object(
+                worker, "generate", side_effect=[("", event), ("", event.copy())]
+            ),
+            patch.object(worker, "read_tool", return_value="time") as read,
+        ):
+            self.assertEqual(worker.answer({"prompt": "test"}, worker.load()), "time")
+            read.assert_called_once()
+
+    def test_no_native(self):
+        with (
+            patch.object(worker, "NATIVE", False),
+            patch.object(
+                worker, "generate", return_value=("ok", {"calls": []})
+            ) as generate,
+        ):
+            self.assertEqual(worker.answer({"prompt": "test"}, worker.load()), "ok")
+            self.assertNotIn("tools", generate.call_args.args[0])

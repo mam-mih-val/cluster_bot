@@ -2,9 +2,11 @@
 
 import json
 import os
+import shutil
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 
@@ -38,8 +40,115 @@ OPTIONS = {
     "num_predict": int(os.getenv("MAX_TOKENS", "384")),
     "temperature": float(os.getenv("TEMPERATURE", "0.2")),
 }
+
+
+def get_current_time():
+    """Current laptop date, time and UTC offset."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def get_system_resources():
+    """Laptop CPU load averages and available RAM."""
+    mem = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        key, value = line.split(":", 1)
+        if key in ("MemAvailable", "MemTotal"):
+            mem[key] = int(value.split()[0]) / 1048576
+    loads = " / ".join(f"{n:.2f}" for n in os.getloadavg())
+    return (
+        f"RAM available {mem['MemAvailable']:.2f} of {mem['MemTotal']:.2f} GiB · "
+        f"{os.cpu_count()} logical CPUs · load (1/5/15 min) {loads}"
+    )
+
+
+def get_battery_status():
+    """Laptop battery percentage and charging state."""
+    found = []
+    for battery in sorted(Path("/sys/class/power_supply").glob("BAT*"))[:4]:
+        try:
+            level = int((battery / "capacity").read_text())
+            status = (battery / "status").read_text().strip()
+            found.append(f"{battery.name} {level}% · {status}")
+        except (OSError, ValueError):
+            continue
+    return " · ".join(found) or "Battery data unavailable"
+
+
+def get_disk_usage():
+    """Free disk space on the laptop home filesystem."""
+    usage = shutil.disk_usage(Path.home())
+    return f"Home filesystem · {usage.free / 2**30:.1f} GiB free of {usage.total / 2**30:.1f} GiB"
+
+
+def get_ollama_status():
+    """Check if Ollama responds and the configured model is loaded."""
+    with opener.open(URL + "/api/ps", timeout=5) as response:
+        models = json.load(response)["models"]
+    loaded = any(m.get("name") == MODEL or m.get("model") == MODEL for m in models)
+    return f"Ollama online · {MODEL} {'loaded' if loaded else 'not loaded'}"
+
+
+SHORTCUTS = {
+    "/time": get_current_time,
+    "/resources": get_system_resources,
+    "/battery": get_battery_status,
+    "/disk": get_disk_usage,
+    "/ollama": get_ollama_status,
+}
+TOOLS = {fn.__name__: fn for fn in SHORTCUTS.values()}
+SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": fn.__doc__,
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "required": [],
+                "additionalProperties": False,
+            },
+        },
+    }
+    for name, fn in TOOLS.items()
+]
+NATIVE = os.getenv("NATIVE_TOOLS", "true").lower() == "true"
+
+
+def read_tool(name):
+    try:
+        return TOOLS[name]()
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        HTTPException,
+    ) as exc:
+        return f"{name} unavailable ({error(exc)})"
+
+
+def validate_calls(calls):
+    names = []
+    for call in calls:
+        fn = call.get("function") if isinstance(call, dict) else None
+        if not isinstance(fn, dict) or fn.get("arguments") != {}:
+            return []
+        name = fn.get("name")
+        if not isinstance(name, str) or name not in TOOLS or name in names:
+            return []
+        names.append(name)
+    return names
+
+
 SYSTEM = (
-    "You are Ornith, a chat-only assistant. You cannot run commands or access files. "
+    "You are Ornith. You cannot run commands, change files or access a cluster. "
+    + (
+        "Use read-only tools for live laptop facts. Request all relevant tools together. Never invent readings. "
+        if NATIVE
+        else "No tools available. "
+    )
     + os.getenv("SYSTEM_PROMPT", "Answer concisely.")
 )
 
@@ -102,6 +211,8 @@ def command(prompt, data):
 def messages(prompt, pairs):
     # Conservative UTF-8 estimate with space for template and generated tokens.
     budget = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - 128
+    if NATIVE:
+        budget -= 640
     budget -= len(SYSTEM.encode()) + len(prompt.encode())
     if budget < 0:
         return None
@@ -128,6 +239,7 @@ def generate(payload, job):
         {"Content-Type": "application/json"},
     )
     text = ""
+    calls = []
     due = 0
     with opener.open(req, timeout=360) as response:
         for line in response:
@@ -136,11 +248,22 @@ def generate(payload, job):
             event = json.loads(line)
             if "error" in event:
                 raise RuntimeError("Ollama stream error")
+            batch = event.get("message", {}).get("tool_calls") or []
+            if not isinstance(batch, list) or len(calls) + len(batch) > len(TOOLS):
+                raise ValueError("Invalid tool batch")
+            calls.extend(batch)
             delta = event.get("message", {}).get("content", "")
             text += delta
             if event.get("done"):
+                event["calls"] = calls
                 return text.strip(), event
-            if STREAM and delta and text.strip() and time.monotonic() >= due:
+            if (
+                STREAM
+                and not calls
+                and delta
+                and text.strip()
+                and time.monotonic() >= due
+            ):
                 try:
                     result = relay(
                         "/progress",
@@ -164,25 +287,56 @@ def generate(payload, job):
 
 def answer(job, data):
     prompt = job["prompt"]
+    if prompt in SHORTCUTS:
+        return read_tool(SHORTCUTS[prompt].__name__)
     info = command(prompt, data)
     if info:
         return info
     context = messages(prompt, data["pairs"])
     if context is None:
         return "Message exceeds the local context budget. Shorten it or increase CONTEXT_SIZE."
-    reply, event = generate(
-        {
-            "model": MODEL,
-            "messages": context,
-            "stream": STREAM,
-            "think": data["think"],
-            "keep_alive": KEEP,
-            "options": OPTIONS,
-        },
-        job,
-    )
+    payload = {
+        "model": MODEL,
+        "messages": context,
+        "stream": STREAM,
+        "think": data["think"],
+        "keep_alive": KEEP,
+        "options": OPTIONS,
+    }
+    if NATIVE:
+        payload["tools"] = SCHEMAS
+    reply, event = generate(payload, job)
     if reply is None:
         return None
+    names = []
+    if event["calls"]:
+        names = validate_calls(event["calls"])
+        if not NATIVE or not names or event.get("done_reason") == "length":
+            return "Invalid tool request. No tools ran. Try /help for direct commands."
+        # Rebuild only the validated fields. Limit each turn to a single batch.
+        results = {name: read_tool(name) for name in names}
+        context.append(
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": name, "arguments": {}}} for name in names
+                ],
+            }
+        )
+        context.extend(
+            {"role": "tool", "tool_name": name, "content": value}
+            for name, value in results.items()
+        )
+        payload.pop("tools")
+        first = event
+        reply, event = generate(payload, job)
+        if reply is None:
+            return None
+        if event["calls"] or not reply:
+            reply = "\n".join(results.values())
+        for key in ("eval_count", "eval_duration", "load_duration", "total_duration"):
+            event[key] = event.get(key, 0) + first.get(key, 0)
     if not reply:
         return "No visible answer. Try /fast or increase MAX_TOKENS."
     if len(reply) > 3900 or event.get("done_reason") == "length":
@@ -194,6 +348,8 @@ def answer(job, data):
         f"{event.get('total_duration', 0) / 1e9:.1f}s total · "
         f"{event.get('load_duration', 0) / 1e9:.1f}s loading"
     )
+    if names:
+        data["stats"] += " · tools: " + ", ".join(names)
     if LIMIT:
         data["pairs"] = (data["pairs"] + [[prompt, reply]])[-LIMIT:]
     return reply

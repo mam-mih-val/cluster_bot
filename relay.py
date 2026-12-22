@@ -57,7 +57,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.2 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear"
+                answer = "Ornith 0.3 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -71,6 +71,11 @@ def ingest(update, owner):
                 )
             elif prompt.startswith("/") and prompt not in {
                 "/model",
+                "/time",
+                "/resources",
+                "/battery",
+                "/disk",
+                "/ollama",
                 "/stats",
                 "/fast",
                 "/think",

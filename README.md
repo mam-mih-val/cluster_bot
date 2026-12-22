@@ -1,6 +1,34 @@
-# Ornith chat • v0.2
+# Ornith chat • v0.3
 
-## Upgrade from v0.1
+## Read-only laptop tools
+
+Try “How much RAM and home disk space do I have free right now?” and then
+`/stats`. The latest successful chat shows the tools used and combined Ollama
+timings for tool selection and the final answer. A model can skip a tool or
+misstate a result. For exact readings use the shortcuts below. They run on the
+laptop without generating tokens and leave chat history and stats unchanged.
+
+| Telegram | Laptop reading |
+| --- | --- |
+| /time | Local date, time and UTC offset |
+| /resources | Available and total RAM, logical CPUs and Linux load averages |
+| /battery | BAT devices reporting a percentage and charging state |
+| /disk | Free and total space on the home filesystem |
+| /ollama | Ollama API availability and whether the configured model is loaded |
+
+A queued request samples the laptop when processed. Asking the model about its
+own load status can load it, so use /ollama to check before chatting.
+Natural language requests support one batch of up to five distinct calls with
+empty arguments. The worker validates the entire batch before reading anything.
+It sends results back to local Ollama once for a summary. No shell, arbitrary
+paths, SSH or submissions are available. Replies including readings travel
+through the VPS and Telegram. Summaries can remain in conversation memory.
+
+Native calls are enabled by default. For models without tool support or to skip
+the extra prompt overhead, set NATIVE_TOOLS=false in the laptop worker.env
+and restart the service. Direct commands remain available.
+
+## Upgrade from v0.1 or v0.2
 
 Wait for /queue to show zero pending. Extract the new zip on each machine.
 From the extracted directory on the **VPS**, copy the updated relay into
