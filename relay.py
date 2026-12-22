@@ -1,11 +1,11 @@
 """Single-owner, single-process Telegram relay."""
+
 import asyncio
 import os
 import secrets
 import sqlite3
 import time
-from contextlib import asynccontextmanager
-from contextlib import closing
+from contextlib import asynccontextmanager, closing
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException
@@ -27,6 +27,11 @@ def initialize():
             until_ts INTEGER DEFAULT 0, reply TEXT);
         """)
 
+        columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
+        for name, kind in (("preview", "TEXT"), ("mid", "INTEGER")):
+            if name not in columns:
+                con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
+
 
 def state():
     with closing(db()) as con:
@@ -41,53 +46,140 @@ def ingest(update, owner):
     with closing(db()) as con:
         if uid < state()[0]:
             return
-        if (chat.get("type") == "private" and chat.get("id") == owner
-                and msg.get("from", {}).get("id") == owner and prompt):
-            count = con.execute("SELECT count(*) FROM jobs WHERE reply IS NULL").fetchone()[0]
+        if (
+            chat.get("type") == "private"
+            and chat.get("id") == owner
+            and msg.get("from", {}).get("id") == owner
+            and prompt
+        ):
+            count = con.execute(
+                "SELECT count(*) FROM jobs WHERE reply IS NULL"
+            ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Chat only. Each message stands alone. /status /queue /cancel (clears pending chat)"
+                answer = "Ornith 0.2 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
             elif prompt == "/cancel":
+                con.execute(
+                    "UPDATE jobs SET reply='Cancelled',prompt='',preview=NULL,lease=NULL WHERE reply IS NULL AND mid IS NOT NULL"
+                )
                 con.execute("DELETE FROM jobs WHERE reply IS NULL")
-                answer = "Pending requests cleared. Running inference may finish locally."
-            elif prompt.startswith("/"):
+                answer = (
+                    "Pending requests cleared. Running inference may finish locally."
+                )
+            elif prompt.startswith("/") and prompt not in {
+                "/model",
+                "/stats",
+                "/fast",
+                "/think",
+                "/memory",
+                "/clear",
+            }:
                 answer = "Unknown command. Try /help."
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
-            con.execute("INSERT OR IGNORE INTO jobs(id,prompt,reply) VALUES(?,?,?)",
-                        (uid, prompt if answer is None else "", answer))
-        con.execute("UPDATE state SET cursor=?", (uid+1,))
+            con.execute(
+                "INSERT OR IGNORE INTO jobs(id,prompt,reply) VALUES(?,?,?)",
+                (uid, prompt if answer is None else "", answer),
+            )
+        con.execute("UPDATE state SET cursor=?", (uid + 1,))
 
 
 async def telegram():
     owner = int(os.environ["OWNER_ID"])
     base = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/"
     async with httpx.AsyncClient(base_url=base, timeout=20, trust_env=False) as client:
+
         async def call(method, **body):
             r = await client.post(method, json=body)
             r.raise_for_status()
             return r.json()["result"]
 
-        while True:
-            try:
-                with closing(db()) as con:
-                    row = con.execute("SELECT id,reply FROM jobs WHERE reply IS NOT NULL ORDER BY id LIMIT 1").fetchone()
-                if row:
-                    await call("sendMessage", chat_id=owner, text=row[1],
-                               link_preview_options={"is_disabled": True})
+        async def receive():
+            while True:
+                try:
+                    updates = await call(
+                        "getUpdates",
+                        offset=state()[0],
+                        timeout=12,
+                        allowed_updates=["message"],
+                    )
+                    for update in updates:
+                        ingest(update, owner)
+                except (httpx.HTTPError, sqlite3.Error, ValueError, KeyError) as exc:
+                    await retry(exc)
+
+        async def retry(exc):
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            print("Telegram retry", type(exc).__name__, status or "", flush=True)
+            delay = 5
+            if status == 429:
+                delay = exc.response.json().get("parameters", {}).get("retry_after", 5)
+            await asyncio.sleep(delay)
+
+        async def deliver():
+            typing_due = 0
+            while True:
+                try:
                     with closing(db()) as con:
-                        con.execute("DELETE FROM jobs WHERE id=?", (row[0],))
-                    continue
-                for update in await call("getUpdates", offset=state()[0], timeout=3,
-                                         allowed_updates=["message"]):
-                    ingest(update, owner)
-            except Exception as exc:
-                # Telegram URLs contain the token. Never log the exception text.
-                print("Telegram retry", type(exc).__name__, flush=True)
-                await asyncio.sleep(5)
+                        row = con.execute("""SELECT id,reply,preview,mid FROM jobs
+                            WHERE reply IS NOT NULL OR preview IS NOT NULL
+                            ORDER BY reply IS NULL,id LIMIT 1""").fetchone()
+                        active = con.execute(
+                            """SELECT 1 FROM jobs WHERE lease IS NOT NULL
+                            AND until_ts>? AND mid IS NULL""",
+                            (time.time(),),
+                        ).fetchone()
+                    if row:
+                        await publish(call, owner, *row)
+                        await asyncio.sleep(1.1)
+                    elif active and time.monotonic() >= typing_due:
+                        typing_due = time.monotonic() + 4
+                        await call("sendChatAction", chat_id=owner, action="typing")
+                    else:
+                        await asyncio.sleep(0.2)
+                except (httpx.HTTPError, sqlite3.Error, ValueError, KeyError) as exc:
+                    await retry(exc)
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(receive())
+            await deliver()
+
+
+async def publish(call, owner, uid, reply, preview, mid):
+    args = {
+        "chat_id": owner,
+        "text": reply or preview + " ▍",
+        "link_preview_options": {"is_disabled": True},
+    }
+    if mid:
+        try:
+            await call("editMessageText", message_id=mid, **args)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 400:
+                raise
+            if "message is not modified" not in exc.response.text:
+                with closing(db()) as con:
+                    con.execute("UPDATE jobs SET mid=NULL WHERE id=?", (uid,))
+                return
+    else:
+        sent = await call("sendMessage", **args)
+        mid = sent["message_id"]
+    with closing(db()) as con:
+        if reply:
+            con.execute("DELETE FROM jobs WHERE id=?", (uid,))
+        else:
+            updated = con.execute(
+                """UPDATE jobs SET mid=?,
+                preview=CASE WHEN preview=? THEN NULL ELSE preview END WHERE id=?""",
+                (mid, preview, uid),
+            ).rowcount
+            if not updated:
+                await call(
+                    "editMessageText", chat_id=owner, message_id=mid, text="Cancelled"
+                )
 
 
 @asynccontextmanager
@@ -108,7 +200,9 @@ app = FastAPI(lifespan=lifespan, openapi_url=None)
 
 
 def authorize(value):
-    if not secrets.compare_digest(value.encode(), ("Bearer " + os.environ["WORKER_TOKEN"]).encode()):
+    if not secrets.compare_digest(
+        value.encode(), ("Bearer " + os.environ["WORKER_TOKEN"]).encode()
+    ):
         raise HTTPException(401)
 
 
@@ -118,11 +212,15 @@ async def poll(authorization: str = Header("")):
     now = int(time.time())
     with closing(db()) as con:
         con.execute("UPDATE state SET seen=?", (now,))
-        row = con.execute("SELECT id,prompt,until_ts FROM jobs WHERE reply IS NULL ORDER BY id LIMIT 1").fetchone()
+        row = con.execute(
+            "SELECT id,prompt,until_ts FROM jobs WHERE reply IS NULL ORDER BY id LIMIT 1"
+        ).fetchone()
         if not row or row[2] > now:
             return {}
         lease = secrets.token_hex(16)
-        con.execute("UPDATE jobs SET lease=?,until_ts=? WHERE id=?", (lease, now+600, row[0]))
+        con.execute(
+            "UPDATE jobs SET lease=?,until_ts=? WHERE id=?", (lease, now + 600, row[0])
+        )
         return {"id": row[0], "prompt": row[1], "lease": lease}
 
 
@@ -136,9 +234,11 @@ class Result(BaseModel):
 async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
-        changed = con.execute("""UPDATE jobs SET reply=?,prompt='',lease=NULL
+        changed = con.execute(
+            """UPDATE jobs SET reply=?,prompt='',lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, item.id, item.lease)).rowcount
+            (item.reply, item.id, item.lease),
+        ).rowcount
         return {"accepted": bool(changed)}
 
 
@@ -148,3 +248,15 @@ async def heartbeat(authorization: str = Header("")):
     with closing(db()) as con:
         con.execute("UPDATE state SET seen=?", (int(time.time()),))
     return {}
+
+
+@app.post("/progress")
+async def progress(item: Result, authorization: str = Header("")):
+    authorize(authorization)
+    with closing(db()) as con:
+        changed = con.execute(
+            """UPDATE jobs SET preview=?,until_ts=?
+            WHERE id=? AND lease=? AND reply IS NULL""",
+            (item.reply, int(time.time()) + 600, item.id, item.lease),
+        ).rowcount
+        return {"accepted": bool(changed)}

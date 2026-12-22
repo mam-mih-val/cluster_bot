@@ -1,8 +1,14 @@
+import asyncio
+import io
+import json
 import os
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
 from fastapi.testclient import TestClient
+
 import relay
 import worker
 
@@ -11,17 +17,33 @@ class TestBot(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        env = patch.dict(os.environ, QUEUE_DB=tmp.name+"/db", WORKER_TOKEN="a"*48,
-                         RELAY_URL="http://testserver")
+        env = patch.dict(
+            os.environ,
+            QUEUE_DB=tmp.name + "/db",
+            WORKER_TOKEN="a" * 48,
+            RELAY_URL="http://testserver",
+        )
         env.start()
         self.addCleanup(env.stop)
+        file = patch.object(worker, "FILE", Path(tmp.name) / "history.json")
+        file.start()
+        self.addCleanup(file.stop)
         relay.initialize()
         self.client = TestClient(relay.app)
-        self.client.headers["authorization"] = "Bearer "+"a"*48
+        self.client.headers["authorization"] = "Bearer " + "a" * 48
 
     def send(self, i, text, user=7):
-        relay.ingest({"update_id": i, "message": {"from":{"id":user},
-            "chat":{"id":user, "type":"private"}, "text":text}}, 7)
+        relay.ingest(
+            {
+                "update_id": i,
+                "message": {
+                    "from": {"id": user},
+                    "chat": {"id": user, "type": "private"},
+                    "text": text,
+                },
+            },
+            7,
+        )
 
     def test_chat(self):
         self.send(1, "hello")
@@ -30,24 +52,42 @@ class TestBot(unittest.TestCase):
         job = self.client.post("/poll").json()
         self.assertEqual(job["prompt"], "hello")
         self.assertEqual(self.client.post("/poll").json(), {})
-        def mock_post(url, data, token=None):
-            if url.endswith("/api/chat"):
-                self.assertEqual(data["messages"][-1]["content"], "hello")
-                return {"message":{"content":"hi"}}
-            return self.client.post("/result", json=data).json()
-        with patch.object(worker, "post", mock_post):
+
+        def fake_relay(path, data):
+            return self.client.post(path, json=data).json()
+
+        stream = io.BytesIO(
+            b'{"message":{"thinking":"hidden"}}\n{"message":{"content":"h"}}\n{"message":{"content":"i"},"done":true}\n'
+        )
+        with (
+            patch.object(worker, "relay", fake_relay),
+            patch.object(worker.opener, "open", return_value=stream) as mock,
+        ):
             worker.process(job)
+        payload = json.loads(mock.call_args.args[0].data)
+        self.assertFalse(payload["think"])
+        self.assertEqual(payload["messages"][-1]["content"], "hello")
+        self.assertEqual(worker.load()["pairs"], [["hello", "hi"]])
         with relay.closing(relay.db()) as con:
-            self.assertEqual(con.execute("SELECT reply FROM jobs").fetchall(), [("hi",)])
+            self.assertEqual(
+                con.execute("SELECT reply FROM jobs").fetchall(), [("hi",)]
+            )
 
     def test_auth_cancel(self):
         self.send(1, "other", 8)
         self.assertEqual(self.client.post("/poll").json(), {})
         self.send(2, "query")
-        self.assertEqual(self.client.post("/poll", headers={"Authorization":"Bearer bad"}).status_code,401)
+        self.assertEqual(
+            self.client.post(
+                "/poll", headers={"Authorization": "Bearer bad"}
+            ).status_code,
+            401,
+        )
         job = self.client.post("/poll").json()
         self.send(3, "/cancel")
-        self.assertFalse(self.client.post("/result",json=dict(job,reply="late")).json()["accepted"])
+        self.assertFalse(
+            self.client.post("/result", json=dict(job, reply="late")).json()["accepted"]
+        )
 
     def test_disconnect(self):
         self.send(1, "retry")
@@ -56,25 +96,132 @@ class TestBot(unittest.TestCase):
             con.execute("UPDATE jobs SET until_ts=0")
         retry = self.client.post("/poll").json()
         self.assertNotEqual(job["lease"], retry["lease"])
-        self.assertFalse(self.client.post("/result",json=dict(job,reply="late")).json()["accepted"])
+        self.assertFalse(
+            self.client.post("/result", json=dict(job, reply="late")).json()["accepted"]
+        )
 
     def test_telegram_loop(self):
         import asyncio
+
         import httpx
+
         original = httpx.AsyncClient
         sent = []
-        def telegram(request):
+
+        async def telegram(request):
             import json
+
             body = json.loads(request.content)
             if request.url.path.endswith("/sendMessage"):
                 sent.append(body)
-                raise asyncio.CancelledError
-            return httpx.Response(200,json={"result":[{"update_id":10, "message":{
-                "chat":{"type":"private","id":7},"from":{"id":7},"text":"/status"}}]})
+                return httpx.Response(200, json={"result": {"message_id": 5}})
+            await asyncio.sleep(0.01)
+            return httpx.Response(
+                200,
+                json={
+                    "result": [
+                        {
+                            "update_id": 10,
+                            "message": {
+                                "chat": {"type": "private", "id": 7},
+                                "from": {"id": 7},
+                                "text": "/status",
+                            },
+                        }
+                    ]
+                },
+            )
+
         def fake(**kwargs):
             return original(transport=httpx.MockTransport(telegram), **kwargs)
-        with patch.dict(os.environ, OWNER_ID="7", BOT_TOKEN="fake"), patch.object(httpx,"AsyncClient",fake):
-            with self.assertRaises(asyncio.CancelledError):
-                asyncio.run(asyncio.wait_for(relay.telegram(), timeout=2))
-        self.assertEqual(sent[0]["chat_id"],7)
-        self.assertIn("offline",sent[0]["text"])
+
+        with (
+            patch.dict(os.environ, OWNER_ID="7", BOT_TOKEN="fake"),
+            patch.object(httpx, "AsyncClient", fake),
+        ):
+
+            async def run():
+                task = asyncio.create_task(relay.telegram())
+                for _ in range(100):
+                    if sent:
+                        break
+                    await asyncio.sleep(0.01)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+            asyncio.run(run())
+        self.assertEqual(sent[0]["chat_id"], 7)
+        self.assertIn("offline", sent[0]["text"])
+
+    def test_preview_edit(self):
+        self.send(1, "hi")
+        job = self.client.post("/poll").json()
+        call = AsyncMock(return_value={"message_id": 43})
+        for path, txt in [("/progress", "partial"), ("/result", "full")]:
+            self.assertTrue(
+                self.client.post(path, json=dict(job, reply=txt)).json()["accepted"]
+            )
+            with relay.closing(relay.db()) as con:
+                row = con.execute("SELECT id,reply,preview,mid FROM jobs").fetchone()
+            asyncio.run(relay.publish(call, 7, *row))
+        self.assertEqual(call.await_args_list[0].args, ("sendMessage",))
+        self.assertEqual(call.await_args.args, ("editMessageText",))
+        self.assertEqual(call.await_args.kwargs["message_id"], 43)
+        self.assertEqual(call.await_args.kwargs["text"], "full")
+
+    def test_commands(self):
+        for i, cmd in enumerate(["/think", "/fast", "/stats", "/memory", "/clear"], 1):
+            self.send(i, cmd)
+            job = self.client.post("/poll").json()
+            self.assertEqual(job["prompt"], cmd)
+            data = worker.load()
+            data["pairs"] = [["x", "y"]]
+            self.assertTrue(worker.answer(job, data))
+            worker.save(data)
+            self.client.post("/result", json=dict(job, reply="ok"))
+            self.assertEqual(worker.load()["think"], i == 1)
+        self.assertEqual(worker.load()["pairs"], [])
+
+    def test_context(self):
+        self.assertEqual(
+            len(worker.messages("new", [["x" * 5000, "a"], ["old", "b"]])), 4
+        )
+        self.assertIsNone(worker.messages("x" * 5000, []))
+
+    def test_migration(self):
+        with relay.closing(relay.db()) as con:
+            con.execute("ALTER TABLE jobs DROP COLUMN mid")
+            con.execute("ALTER TABLE jobs DROP COLUMN preview")
+        self.send(3, "stored")
+        relay.initialize()
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "stored")
+
+    def test_cancel_memory(self):
+        with patch.object(worker, "relay", return_value={"accepted": False}):
+            worker.process({"id": 1, "lease": "x", "prompt": "/think"})
+        self.assertFalse(worker.FILE.exists())
+
+    def test_nonstream_stats(self):
+        event = {
+            "message": {"content": "yes"},
+            "done": True,
+            "eval_count": 20,
+            "eval_duration": 2000000000,
+        }
+        data = worker.load()
+        with (
+            patch.object(worker, "STREAM", False),
+            patch.object(
+                worker.opener,
+                "open",
+                return_value=io.BytesIO(json.dumps(event).encode()),
+            ),
+        ):
+            self.assertEqual(worker.answer({"prompt": "test"}, data), "yes")
+        self.assertIn("10.00 tok/s", worker.command("/stats", data))
+
+    def test_model_offline(self):
+        with patch.object(worker.opener, "open", side_effect=OSError("private")):
+            reply = worker.command("/model", worker.load())
+        self.assertIn("unreachable", reply)
+        self.assertNotIn("private", reply)

@@ -1,4 +1,51 @@
-# Ornith chat • v0.1
+# Ornith chat • v0.2
+
+## Upgrade from v0.1
+
+Wait for /queue to show zero pending. Extract the new zip on each machine.
+From the extracted directory on the **VPS**, copy the updated relay into
+the existing deployment. Keep the original Compose directory and queue volume.
+
+```bash
+install -m 644 relay.py ~/cluster_bot/relay.py
+cd ~/cluster_bot
+sudo docker compose up -d --build
+```
+
+Then from the extracted directory on the **laptop** run
+
+```bash
+install -m 644 worker.py ~/.local/share/ornith/worker.py
+systemctl --user restart ornith.service
+```
+
+Existing environment files stay in place. Check that OLLAMA_URL still points to
+http://127.0.0.1:7777 for the custom container. Standard Ollama installs use 11434.
+Send /model, ask “Remember my sample is pion-42”, then ask “Which sample?”
+and try /stats and /clear. Watch for a typing indicator followed by edits every
+two seconds during longer responses. Short responses can arrive in one message.
+
+### Settings and privacy
+
+The laptop stores up to five completed exchanges in plaintext at
+`~/.local/share/ornith/history.json`. /memory reports usage. /clear removes the
+local exchanges while retaining mode and stats. Telegram retains its own messages.
+The relay stores previews while delivering. /cancel discards pending requests
+including queued commands. Local generation may continue until the next preview.
+Commands other than /status, /queue, /cancel and help wait for the laptop in queue order.
+
+/fast and /think persist across restarts and override the initial THINKING setting.
+/stats shows Ollama timing for the last successful answer, excluding Telegram latency.
+/model checks the local model list. The worker uses six threads, a 4096-token
+context, 384 generated tokens and a 30-minute keep-alive. The output budget
+includes thinking. Try /fast if no visible text fits. Context trimming uses a
+conservative UTF-8 byte estimate and drops oldest pairs first.
+
+See worker.env.example for optional overrides. Edit ~/.config/ornith/worker.env
+and restart the worker. Set HISTORY_MESSAGES=0 to disable history, after /clear.
+Set STREAMING=false for final replies only. SYSTEM_PROMPT adds style instructions.
+Keep your existing secrets private. No firewall settings are changed.
+
 
 Telegram → VPS (SQLite queue) ← laptop worker → local Ollama.
 Extract the archive on both machines and run commands from the extracted directory.
@@ -54,11 +101,11 @@ The named queue volume survives restarts. Keep it when stopping the relay.
 Keep your existing Ollama container. Check that the API lists ornith:9b.
 
 ```bash
-curl -fsS http://127.0.0.1:11434/api/tags
+curl -fsS http://127.0.0.1:7777/api/tags
 ```
 
 If unavailable, check Docker port mappings. Publish the container port to
-`127.0.0.1:11434:11434` in the existing deployment, preserving the model volume.
+`127.0.0.1:7777:11434` in the existing deployment, preserving the model volume.
 Do not expose Ollama publicly. Use Python 3.12 and run as your normal desktop user.
 
 ```bash
@@ -85,7 +132,7 @@ Send “What is 7 times 8?” to verify inference. Stop the worker with
 Run `systemctl --user start ornith.service` and check that the reply arrives.
 After configuration edits use `systemctl --user restart ornith.service`.
 
-Each message is independent. Up to 25 pending questions are kept until answered
+Up to 25 pending questions are kept until answered
 or cleared with /cancel. A dropped worker's request becomes eligible for retry after
 10 minutes. A delivery interrupted after Telegram accepts a reply can produce duplicates.
 Keep the laptop awake and logged in when away. Locking the screen is fine.

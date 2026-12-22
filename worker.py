@@ -1,9 +1,12 @@
 """Laptop worker. Python 3.12 standard library only."""
+
 import json
 import os
 import threading
 import time
 import urllib.request
+from http.client import HTTPException
+from pathlib import Path
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -18,37 +21,231 @@ def post(url, data, token=None):
 
 
 def relay(path, data):
-    return post(os.environ["RELAY_URL"].rstrip("/") + path, data, os.environ["WORKER_TOKEN"])
+    return post(
+        os.environ["RELAY_URL"].rstrip("/") + path, data, os.environ["WORKER_TOKEN"]
+    )
 
 
-def answer(prompt):
-    url = os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")
-    data = post(url.rstrip("/") + "/api/chat", {
-        "model": os.getenv("MODEL", "ornith:9b"), "stream": False,
-        "messages": [
-            {"role": "system", "content": "You are a chat-only assistant. You cannot access files, submit jobs or perform actions. Keep answers under 3500 characters."},
-            {"role": "user", "content": prompt}],
-        "options": {"num_ctx": 8192, "num_predict": 768, "temperature": 0.1}})
-    text = data["message"]["content"].strip() or "Model returned no text."
-    return text if len(text) <= 3900 else text[:3880] + "\n[truncated]"
+MODEL = os.getenv("MODEL", "ornith:9b")
+URL = os.getenv("OLLAMA_URL", "http://127.0.0.1:7777").rstrip("/")
+FILE = Path.home() / ".local/share/ornith/history.json"
+LIMIT = max(0, int(os.getenv("HISTORY_MESSAGES", "10")) // 2)
+STREAM = os.getenv("STREAMING", "true").lower() == "true"
+KEEP = os.getenv("KEEP_ALIVE", "30m")
+OPTIONS = {
+    "num_thread": int(os.getenv("NUM_THREADS", "6")),
+    "num_ctx": int(os.getenv("CONTEXT_SIZE", "4096")),
+    "num_predict": int(os.getenv("MAX_TOKENS", "384")),
+    "temperature": float(os.getenv("TEMPERATURE", "0.2")),
+}
+SYSTEM = (
+    "You are Ornith, a chat-only assistant. You cannot run commands or access files. "
+    + os.getenv("SYSTEM_PROMPT", "Answer concisely.")
+)
+
+
+def load():
+    data = json.loads(FILE.read_text()) if FILE.exists() else {}
+    data.setdefault("think", os.getenv("THINKING", "false").lower() == "true")
+    data["pairs"] = data.get("pairs", [])[-LIMIT:] if LIMIT else []
+    return data
+
+
+def save(data):
+    FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp = FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data))
+    tmp.replace(FILE)
+
+
+def error(exc):
+    return (
+        f"HTTP {exc.code}"
+        if isinstance(exc, urllib.error.HTTPError)
+        else type(exc).__name__
+    )
+
+
+def command(prompt, data):
+    pairs = data["pairs"]
+    if prompt in ("/fast", "/think"):
+        data["think"] = prompt == "/think"
+        return "Thinking mode enabled." if data["think"] else "Fast mode enabled."
+    if prompt == "/clear":
+        data["pairs"] = []
+        return "Local conversation cleared. Telegram messages remain."
+    if prompt == "/memory":
+        return f"{len(pairs) * 2}/{LIMIT * 2} messages · {sum(len(q) + len(a) for q, a in pairs)} characters on laptop"
+    if prompt == "/stats":
+        return data.get("stats", "No completed generation yet.")
+    if prompt == "/model":
+        try:
+            with opener.open(URL + "/api/tags", timeout=5) as r:
+                available = any(m["name"] == MODEL for m in json.load(r)["models"])
+            status = "available" if available else "missing"
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            EOFError,
+            RuntimeError,
+            HTTPException,
+        ) as exc:
+            status = "unreachable · " + error(exc)
+        return (
+            f"{MODEL} · {status} · thinking {data['think']} · keep alive {KEEP}\n"
+            + " · ".join(f"{k}={v}" for k, v in OPTIONS.items())
+        )
+
+
+def messages(prompt, pairs):
+    # Conservative UTF-8 estimate with space for template and generated tokens.
+    budget = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - 128
+    budget -= len(SYSTEM.encode()) + len(prompt.encode())
+    if budget < 0:
+        return None
+    history = []
+    for q, a in reversed(pairs):
+        budget -= len(q.encode()) + len(a.encode()) + 32
+        if budget < 0:
+            break
+        history[:0] = [
+            {"role": "user", "content": q},
+            {"role": "assistant", "content": a},
+        ]
+    return [
+        {"role": "system", "content": SYSTEM},
+        *history,
+        {"role": "user", "content": prompt},
+    ]
+
+
+def generate(payload, job):
+    req = urllib.request.Request(
+        URL + "/api/chat",
+        json.dumps(payload).encode(),
+        {"Content-Type": "application/json"},
+    )
+    text = ""
+    due = 0
+    with opener.open(req, timeout=360) as response:
+        for line in response:
+            if not line.strip():
+                continue
+            event = json.loads(line)
+            if "error" in event:
+                raise RuntimeError("Ollama stream error")
+            delta = event.get("message", {}).get("content", "")
+            text += delta
+            if event.get("done"):
+                return text.strip(), event
+            if STREAM and delta and text.strip() and time.monotonic() >= due:
+                try:
+                    result = relay(
+                        "/progress",
+                        {"id": job["id"], "lease": job["lease"], "reply": text[:3900]},
+                    )
+                    if not result["accepted"]:
+                        return None, None
+                except (
+                    OSError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    EOFError,
+                    RuntimeError,
+                    HTTPException,
+                ) as exc:
+                    print("Preview unavailable", error(exc), flush=True)
+                due = time.monotonic() + 2
+    raise EOFError("Incomplete generation")
+
+
+def answer(job, data):
+    prompt = job["prompt"]
+    info = command(prompt, data)
+    if info:
+        return info
+    context = messages(prompt, data["pairs"])
+    if context is None:
+        return "Message exceeds the local context budget. Shorten it or increase CONTEXT_SIZE."
+    reply, event = generate(
+        {
+            "model": MODEL,
+            "messages": context,
+            "stream": STREAM,
+            "think": data["think"],
+            "keep_alive": KEEP,
+            "options": OPTIONS,
+        },
+        job,
+    )
+    if reply is None:
+        return None
+    if not reply:
+        return "No visible answer. Try /fast or increase MAX_TOKENS."
+    if len(reply) > 3900 or event.get("done_reason") == "length":
+        reply = reply[:3880] + "\n[truncated]"
+    count = event.get("eval_count", 0)
+    speed = count * 1e9 / (event.get("eval_duration") or 1)
+    data["stats"] = (
+        f"{count} tokens · {speed:.2f} tok/s · "
+        f"{event.get('total_duration', 0) / 1e9:.1f}s total · "
+        f"{event.get('load_duration', 0) / 1e9:.1f}s loading"
+    )
+    if LIMIT:
+        data["pairs"] = (data["pairs"] + [[prompt, reply]])[-LIMIT:]
+    return reply
 
 
 def process(job):
     try:
-        reply = answer(job["prompt"])
-    except Exception as exc:
-        print("Inference error", type(exc).__name__, flush=True)
-        reply = "Ollama failed. Check the laptop container, model and port, then resend."
+        data = load()
+        reply = answer(job, data)
+        if reply is None:
+            return
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        EOFError,
+        RuntimeError,
+        HTTPException,
+    ) as exc:
+        data = None
+        print("Worker error", error(exc), flush=True)
+        reply = f"Worker error ({error(exc)}). Check local storage, Ollama and model settings."
     for _ in range(10):
         try:
-            relay("/result", {"id": job["id"], "lease": job["lease"], "reply": reply})
-            return
-        except Exception:
+            result = relay(
+                "/result", {"id": job["id"], "lease": job["lease"], "reply": reply}
+            )
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            EOFError,
+            RuntimeError,
+            HTTPException,
+        ) as exc:
+            print("Delivery retry", error(exc), flush=True)
             time.sleep(5)
+            continue
+        if result["accepted"] and data is not None:
+            try:
+                save(data)
+            except OSError as exc:
+                print("Memory write failed", error(exc), flush=True)
+        return
 
 
 def main():
+    os.umask(0o077)
     active = None
+    heartbeat = 0
     while True:
         try:
             if active is None or not active.is_alive():
@@ -56,11 +253,21 @@ def main():
                 if job:
                     active = threading.Thread(target=process, args=(job,))
                     active.start()
-            else:
+            elif time.monotonic() >= heartbeat:
                 relay("/heartbeat", {})
-        except Exception as exc:
-            print("Relay retry", type(exc).__name__, flush=True)
-        time.sleep(5)
+                heartbeat = time.monotonic() + 15
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            EOFError,
+            RuntimeError,
+            HTTPException,
+        ) as exc:
+            print("Relay retry", error(exc), flush=True)
+            time.sleep(4)
+        time.sleep(1)
 
 
 if __name__ == "__main__":
