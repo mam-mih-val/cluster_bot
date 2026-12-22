@@ -1,4 +1,71 @@
-# Ornith chat • v0.3
+# Ornith chat • v0.4
+
+## Optional SLURM access
+
+Use only where your site allows SSH automation and sharing the returned metadata
+with Telegram and the VPS. Keep cluster credentials on the laptop. Leave
+CLUSTER_HOST blank to disable every cluster query. Upgrade both components
+using the instructions below before enabling it.
+
+Use an existing trusted OpenSSH alias, here called hpc, with HostName, User and
+any IdentityFile set in ~/.ssh/config. Confirm the host fingerprint through your
+site before trusting the host. Test on the laptop as your desktop user.
+
+```bash
+ssh hpc 'squeue --version'
+ssh -o BatchMode=yes -o PreferredAuthentications=publickey -S none hpc 'squeue --version'
+```
+
+For unattended key access add these settings to ~/.config/ornith/worker.env
+
+```dotenv
+CLUSTER_HOST=hpc
+CLUSTER_AUTH=key
+```
+
+Restart with `systemctl --user restart ornith.service` and try /cluster and /jobs.
+If your key uses an agent, ensure the service can reach the unlocked agent.
+For a desktop agent, run `systemctl --user import-environment SSH_AUTH_SOCK`
+from your logged-in terminal before restarting. No password prompts run inside the worker.
+
+### Password option
+
+If permitted by your site, change CLUSTER_AUTH to password and restart the service.
+Open a dedicated OpenSSH connection in a separate laptop terminal as the same user.
+Replace hpc with exactly the alias used in CLUSTER_HOST.
+
+```bash
+ssh -M -N -S ~/.ssh/ornith-%n -o ControlPersist=no \
+  -o StrictHostKeyChecking=yes -o ClearAllForwardings=yes \
+  -o ForwardAgent=no -o ForwardX11=no -o PubkeyAuthentication=no \
+  -o PreferredAuthentications=keyboard-interactive,password hpc
+```
+
+Enter the password only at the OpenSSH prompt. Keep the terminal open while using
+the bot. Ctrl+C closes the connection. The service uses the private control socket
+in ~/.ssh (directory mode 700). Other processes under your user can also use
+that connection. The worker cannot reopen it when it expires. Repeat the command
+to reconnect, or change CLUSTER_AUTH back to key and restart. No password goes
+in the environment file, chat, model prompt or VPS.
+
+### Commands
+
+| Telegram | Query |
+| --- | --- |
+| /cluster | SSH login and squeue version |
+| /jobs | Your active jobs, partition, elapsed time and reason |
+| /job 12345 or /job 12345_7 | Accounting for one job or array task |
+| /failed | Failed, cancelled, preempted and timed-out jobs in the past 24 hours |
+| /history | Completed jobs in the past 24 hours |
+| /quota | Standard quota -s output |
+| /nodes | Partition summary from sinfo -s |
+
+The login node needs Bash and the relevant commands in its noninteractive PATH.
+Accounting requires sacct. Sites with custom quota commands may need adaptation.
+Queries time out after 22 seconds and show up to 30 lines, 180 bytes per line.
+No submissions, cancellations, file changes or arbitrary shell input are exposed.
+Try “Which of my jobs failed today?” then /stats. Large results return directly.
+Model summaries can be inaccurate. Use direct commands to verify.
 
 ## Read-only laptop tools
 
@@ -19,16 +86,16 @@ laptop without generating tokens and leave chat history and stats unchanged.
 A queued request samples the laptop when processed. Asking the model about its
 own load status can load it, so use /ollama to check before chatting.
 Natural language requests support one batch of up to five distinct calls with
-empty arguments. The worker validates the entire batch before reading anything.
+empty arguments except for slurm_job, which takes a validated job_id string. The worker validates the entire batch before reading anything.
 It sends results back to local Ollama once for a summary. No shell, arbitrary
-paths, SSH or submissions are available. Replies including readings travel
+paths or submissions are available. Replies including readings travel
 through the VPS and Telegram. Summaries can remain in conversation memory.
 
 Native calls are enabled by default. For models without tool support or to skip
 the extra prompt overhead, set NATIVE_TOOLS=false in the laptop worker.env
 and restart the service. Direct commands remain available.
 
-## Upgrade from v0.1 or v0.2
+## Upgrade from v0.1 through v0.3
 
 Wait for /queue to show zero pending. Extract the new zip on each machine.
 From the extracted directory on the **VPS**, copy the updated relay into
@@ -77,7 +144,7 @@ Keep your existing secrets private. No firewall settings are changed.
 
 Telegram → VPS (SQLite queue) ← laptop worker → local Ollama.
 Extract the archive on both machines and run commands from the extracted directory.
-No SSH key, domain or public web port is needed. No cluster operations are implemented.
+No SSH key, domain or public web port is needed. Cluster access is optional.
 Keep work data out of Telegram unless your organization approves it.
 Bot chats lack end-to-end encryption. Pending text is stored in plaintext on the VPS.
 Delivered records are deleted, without guaranteed secure erasure.

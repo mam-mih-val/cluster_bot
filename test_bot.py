@@ -306,3 +306,102 @@ class TestBot(unittest.TestCase):
         ):
             self.assertEqual(worker.answer({"prompt": "test"}, worker.load()), "ok")
             self.assertNotIn("tools", generate.call_args.args[0])
+
+    def test_cluster_routes(self):
+        for i, cmd in enumerate(
+            (
+                "/cluster",
+                "/jobs",
+                "/job 12_3",
+                "/failed",
+                "/history",
+                "/quota",
+                "/nodes",
+            ),
+            1,
+        ):
+            self.send(i, cmd)
+            job = self.client.post("/poll").json()
+            self.assertEqual(job["prompt"], cmd)
+            with (
+                patch.object(worker, "HOST", ""),
+                patch.object(worker.subprocess, "run") as run,
+            ):
+                self.assertIn("disabled", worker.answer(job, worker.load()))
+                run.assert_not_called()
+            self.client.post("/result", json=dict(job, reply="ok"))
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_bad_job(self):
+        with patch.object(worker.subprocess, "run") as run:
+            for i, job in enumerate(["12;id", "1 2", "-1", "1_2_3", "12\n"], 1):
+                self.assertIn("Use /job", worker.cluster_read("job", job))
+                self.assertFalse(
+                    worker.validate_calls(
+                        [
+                            {
+                                "function": {
+                                    "name": "slurm_job",
+                                    "arguments": {"job_id": job},
+                                }
+                            }
+                        ]
+                    )
+                )
+            self.send(10, "/job 12;id")
+            self.assertEqual(self.client.post("/poll").json(), {})
+            run.assert_not_called()
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_key_query(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "12_3|RUNNING|00:15|0:0"
+            reply = worker.answer({"prompt": "/job 12_3"}, worker.load())
+            self.assertIn("RUNNING", reply)
+            argv = run.call_args.args[0]
+            self.assertIn("-oPreferredAuthentications=publickey", argv)
+            self.assertIn("-oStrictHostKeyChecking=yes", argv)
+            self.assertIn("-j 12_3", argv[-1])
+            self.assertEqual(argv[-2], "hpc")
+
+    @patch.object(worker, "HOST", "hpc")
+    @patch.object(worker, "AUTH", "password")
+    def test_password_offline(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 255
+            run.return_value.stderr = "private"
+            reply = worker.cluster_read("jobs")
+            argv = run.call_args.args[0]
+            self.assertIn("-oProxyCommand=false", argv)
+            self.assertIn("-oBatchMode=yes", argv)
+            self.assertIn("renew", reply)
+            self.assertNotIn("private", reply)
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_native_job(self):
+        first = {
+            "calls": [
+                {"function": {"name": "slurm_job", "arguments": {"job_id": "42"}}}
+            ]
+        }
+        with (
+            patch.object(
+                worker, "generate", side_effect=[("", first), ("done", {"calls": []})]
+            ) as gen,
+            patch.object(worker, "cluster_read", return_value="COMPLETED") as read,
+        ):
+            self.assertEqual(worker.answer({"prompt": "job 42"}, worker.load()), "done")
+            read.assert_called_once_with("job", job_id="42")
+            self.assertEqual(
+                gen.call_args.args[0]["messages"][-1]["content"], "COMPLETED"
+            )
+
+    @patch.object(worker, "HOST", "hpc")
+    def test_timeout_and_limit(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "job\n" * 40
+            self.assertIn("truncated", worker.cluster_read("history"))
+            run.side_effect = worker.subprocess.TimeoutExpired("ssh", 22)
+            self.assertIn("timed out", worker.cluster_read("jobs"))

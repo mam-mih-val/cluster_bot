@@ -2,6 +2,7 @@
 
 import asyncio
 import os
+import re
 import secrets
 import sqlite3
 import time
@@ -57,7 +58,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.3 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama"
+                answer = "Ornith 0.4 · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /cluster /jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -69,7 +70,18 @@ def ingest(update, owner):
                 answer = (
                     "Pending requests cleared. Running inference may finish locally."
                 )
+            elif prompt == "/job" or prompt.startswith("/job "):
+                if not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
+                    answer = "Use /job 12345 or /job 12345_7."
+                elif count >= 25:
+                    answer = "Queue full. Try later."
             elif prompt.startswith("/") and prompt not in {
+                "/cluster",
+                "/jobs",
+                "/failed",
+                "/history",
+                "/quota",
+                "/nodes",
                 "/model",
                 "/time",
                 "/resources",
