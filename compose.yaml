@@ -1,0 +1,15 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      QUEUE_DB: /data/queue.db
+      OWNER_ID: ${OWNER_ID:?required}
+      BOT_TOKEN: ${BOT_TOKEN:?required}
+      WORKER_TOKEN: ${WORKER_TOKEN:?required}
+    ports:
+      - "${TAILSCALE_IP:?required}:8765:8080"
+    volumes:
+      - queue:/data
+volumes:
+  queue:
