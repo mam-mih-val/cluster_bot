@@ -21,7 +21,7 @@ path with your checkout root. Approve the first request before continuing.
 
 You can also say “Register a project called bmn located at /path/to/qntools_macros
 on my cluster.” This wording is parsed locally without inference. Registration
-checks the directory and Git HEAD over SSH and counts tracked regular batch/*.sh
+checks the directory and Git HEAD over SSH and counts regular batch/*.sh
 files with supported names. Zero scripts is allowed. Review the host, path and
 commit. Approval rechecks the checkout and creates or updates the laptop file
 ~/.config/ornith/projects.json. No restart or manual JSON setup is needed.
@@ -41,7 +41,7 @@ Manual configuration via projects.example.json remains supported.
    Only fast-forward merges are attempted. Fetch can change remote tracking refs.
 3. Verify any inputs your script requires. The output directory can be new or
    contain staged inputs. Ornith does not require a specific calibration file.
-4. Send /submit bmn run.sh run42, replacing run.sh with one tracked file directly in
+4. Send /submit bmn run.sh run42, replacing run.sh with one regular file directly in
    batch/. The output argument is a single name. Review the script in Git, its
    revision and active directives. The script controls the array, resources and
    behavior. The preview is not a sandbox or a full script review.
@@ -50,7 +50,11 @@ Manual configuration via projects.example.json remains supported.
    /cancel clears queued requests and cannot undo an action already started.
    An approved pull never triggers a submission. Natural language cannot authorize actions.
 
-Submission runs sbatch --parsable batch/run.sh run42 from the checkout root.
+Generated and Git-ignored scripts appear with [untracked]. Submission permits
+untracked files but still blocks tracked changes. Pull keeps its clean-tree check.
+Review generated scripts before approval. Ornith checks the script content hash
+again and submits a private temporary copy with the same basename from the
+checkout root. A regenerated script with different content requires a new preview.
 Numeric task directories and an existing .ornith-submitted marker block reuse.
 An atomic mkdir reserves output/run42/.ornith-submitted just before sbatch.
 If SSH drops or sbatch fails, the marker may remain. Check /jobs, accounting and

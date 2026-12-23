@@ -69,7 +69,11 @@ cd -- "$1"
 [[ $(git rev-parse --show-toplevel) == "$PWD" ]] || exit 10
 branch=$(git symbolic-ref --short HEAD)
 head=$(git rev-parse HEAD)
-dirty=$(git status --porcelain)
+if [[ $3 == submit ]]; then
+    dirty=$(git status --porcelain --untracked-files=no)
+else
+    dirty=$(git status --porcelain)
+fi
 if [[ $3 == gitstatus ]]; then
     printf '%s %s %s\n' "$branch" "$head" "${dirty:+modified}"
     exit
@@ -80,8 +84,16 @@ if [[ $3 == pull ]]; then
     snapshot="$branch $head $target"
 else
     [[ -f $2 && ! -L $2 && $(realpath "$2") == "$PWD/$2" ]] || exit 12
-    blob=$(git rev-parse "HEAD:$2")
-    [[ $(git hash-object --no-filters "$2") == "$blob" ]] || exit 12
+    tmp=$(mktemp -d)
+    copy="$tmp/${2##*/}"
+    trap 'rm -f -- "$copy"; rmdir -- "$tmp"' EXIT
+    cp -- "$2" "$copy"
+    blob=$(git hash-object --no-filters "$copy")
+    source=untracked
+    if git ls-files --error-unmatch -- "$2" >/dev/null 2>&1; then
+        [[ $(git rev-parse "HEAD:$2") == "$blob" ]] || exit 12
+        source=tracked
+    fi
     out="$PWD/output/$4"
     [[ ! -L output && ! -L $out ]] || exit 13
     if [[ -e $out ]]; then
@@ -93,12 +105,12 @@ else
     [[ ! -e "$out/.ornith-submitted" ]] || exit 14
     present=absent
     [[ ! -d $out ]] || present=existing
-    snapshot="$branch $head $blob $present"
+    snapshot="$branch $head $blob $present $source"
 fi
 if [[ -z $5 ]]; then
     echo "$snapshot"
     if [[ $3 == submit ]]; then
-        awk '/^#SBATCH[[:space:]]/{print;next} /^[[:space:]]*[^#[:space:]]/{exit}' "$2"
+        awk '/^#SBATCH[[:space:]]/{print;next} /^[[:space:]]*[^#[:space:]]/{exit}' "$copy"
     fi
     exit 0
 fi
@@ -111,7 +123,7 @@ if [[ $3 == pull ]]; then
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
-    sbatch --parsable "$2" "$4"
+    sbatch --parsable "$copy" "$4"
 fi
 """
 
@@ -144,7 +156,7 @@ def query(ssh, p, action, out, snapshot=""):
         raise PreflightError(
             {
                 11: "Working tree is dirty. Review it locally first.",
-                12: "Script must be tracked, unchanged and inside the project.",
+                12: "Check the script path, symlinks and tracked file contents.",
                 13: "Check the output directory and symlinks.",
                 14: "Existing task or submission marker. Choose another output name.",
             }.get(run.returncode, "Check SSH, repository, branch and origin access.")
@@ -199,9 +211,13 @@ cd -P -- "$1"
 [[ $(git rev-parse --show-toplevel) == "$PWD" ]]
 git rev-parse --verify HEAD
 if [[ -d batch && ! -L batch ]]; then
-    git ls-files -z -- 'batch/*.sh' | while IFS= read -r -d '' file; do
+    for file in batch/*.sh; do
         if [[ -f $file && ! -L $file && $file =~ ^batch/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,76}\.sh$ ]]; then
-            printf '%s\n' "${file#batch/}"
+            label=''
+            if ! git ls-files --error-unmatch -- "$file" >/dev/null 2>&1; then
+                label=' [untracked]'
+            fi
+            printf '%s%s\n' "${file#batch/}" "$label"
         fi
     done
 fi
@@ -225,7 +241,13 @@ def inspect_project(ssh, root):
             "Cannot verify a Git checkout root with a commit. Check the path and SSH."
         )
     return lines[0], sorted(
-        {s for s in lines[1:] if re.fullmatch(NAME, s) and s.endswith(".sh")}
+        {
+            s
+            for s in lines[1:]
+            if re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9_.-]{0,76}\.sh(?: \[untracked\])?", s
+            )
+        }
     )
 
 
@@ -262,7 +284,9 @@ def project_command(words, host, ssh, plan=None):
         if len(root) > 1024:
             raise PreflightError("Project path too long.")
         head, scripts = inspect_project(ssh, root)
-        summary = f"{name} · {host}\n{root}\nGit HEAD {head}\n{len(scripts)} tracked batch scripts"
+        summary = (
+            f"{name} · {host}\n{root}\nGit HEAD {head}\n{len(scripts)} batch scripts"
+        )
         if action == "scripts":
             listing = "\n".join(scripts) or "No eligible batch/*.sh files."
             return listing if len(listing) < 3900 else listing[
@@ -347,7 +371,7 @@ def handle(prompt, host, ssh):
     snapshot, *directives = preview.splitlines()
     if len(preview) > 1700 or not re.fullmatch(
         r"[A-Za-z0-9_./-]+ [0-9a-f]{40,64} [0-9a-f]{40,64}"
-        + (r" (existing|absent)" if action == "submit" else ""),
+        + (r" (existing|absent) (tracked|untracked)" if action == "submit" else ""),
         snapshot,
     ):
         return "Unexpected preview. Inspect the repository manually.", None
@@ -355,8 +379,13 @@ def handle(prompt, host, ssh):
     text = f"{host} · {name} · {branch}\n{p['directory']}\nHEAD {head}\n"
     if action == "submit":
         text += (
-            f"sbatch --parsable {p['script']} {out}\nScript {target}\noutput/{out} {status[0]}\n"
+            f"sbatch --parsable {p['script']} {out}\nScript ({status[1]}) {target}\noutput/{out} {status[0]}\n"
             + "\n".join(directives)
+            + (
+                "\nUntracked script. Review the generated file before approving."
+                if status[1] == "untracked"
+                else ""
+            )
         )
     else:
         if head == target:

@@ -29,7 +29,9 @@ class ProductionTest(unittest.TestCase):
         self.git("commit", "-qm", "initial")
         self.log = base / "args"
         stub = base / "sbatch"
-        stub.write_text(f'#!/bin/sh\necho "$@" >> {self.log}\necho 12345\n')
+        stub.write_text(
+            f'#!/bin/sh\ncat "$2" > {self.log}.script\necho "$1 ${{2##*/}} $3" >> {self.log}\necho 12345\n'
+        )
         stub.chmod(0o700)
         cfg = base / "projects.json"
         cfg.write_text(
@@ -67,7 +69,7 @@ class ProductionTest(unittest.TestCase):
         self.assertFalse(self.log.exists())
         for _ in range(2):
             self.request("/approve " + token)
-        self.assertEqual(self.log.read_text(), "--parsable batch/run.sh run42\n")
+        self.assertEqual(self.log.read_text(), "--parsable run.sh run42\n")
         with self.assertRaises(prod.PreflightError):
             self.request(self.submit)
 
@@ -117,7 +119,7 @@ class ProductionTest(unittest.TestCase):
         text, token = self.request(
             f"Register a project called bmn located at {self.repo} on my cluster."
         )
-        self.assertIn("1 tracked", text)
+        self.assertIn("1 batch", text)
         self.assertFalse(prod.CONFIG.exists())
         self.request("/approve " + token)
         self.assertEqual(
@@ -161,3 +163,28 @@ class ProductionTest(unittest.TestCase):
         with self.assertRaises(prod.PreflightError):
             self.request("/removeproject bmn")
         self.assertEqual(prod.CONFIG.read_text(), "{")
+
+    def test_generated_scripts(self):
+        batch = self.script.parent
+        generated = batch / "run_fill.sh"
+        generated.write_text("#!/bin/bash\n#SBATCH -a 1-10\necho generated\n")
+        (batch / "run_correlations.sh").write_text("#!/bin/bash\n")
+        (self.repo / ".git/info/exclude").write_text("batch/run_correlations.sh\n")
+        (batch / "link.sh").symlink_to(generated)
+        listing, _ = self.request("/scripts bmn")
+        self.assertIn("run_correlations.sh [untracked]", listing)
+        self.assertIn("run_fill.sh [untracked]", listing)
+        self.assertNotIn("link.sh", listing)
+        cmd = "/submit bmn run_fill.sh run42"
+        preview, token = self.request(cmd)
+        self.assertIn("Untracked script", preview)
+        self.assertIn("1-10", preview)
+        generated.write_text("#!/bin/bash\necho regenerated\n")
+        self.request("/approve " + token)
+        self.assertFalse(self.log.exists())
+        _, token = self.request(cmd)
+        self.request("/approve " + token)
+        self.assertEqual(self.log.read_text(), "--parsable run_fill.sh run42\n")
+        self.assertEqual(
+            Path(str(self.log) + ".script").read_text(), generated.read_text()
+        )
