@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
+import monitor
 import relay
 import worker
 
@@ -505,3 +506,84 @@ class TestBot(unittest.TestCase):
                 )
                 stub.chmod(0o700)
                 self.assertIn(expected, worker.answer({"prompt": "/n_jobs"}, {}))
+
+    @patch.object(worker, "HOST", "ncx")
+    def test_monitor_delivery(self):
+        self.send(1, "/monitor")
+        job = self.client.post("/poll").json()
+        ssh = ["ssh", "ncx"]
+        running = {f"12_{i}": "RUNNING" for i in range(289)}
+        running["99"] = "PENDING"
+
+        def send(path, body):
+            return self.client.post(path, json=body).json()
+
+        with (
+            patch.object(monitor, "DB", worker.FILE.with_suffix(".db")),
+            patch.object(
+                monitor,
+                "snapshot",
+                side_effect=[
+                    running,
+                    {"99": "PENDING"},
+                    {},
+                    OSError(),
+                    {"45": "RUNNING"},
+                ],
+            ),
+        ):
+            self.assertIn("290", worker.answer(job, {}))
+            for _ in range(3):
+                monitor.tick(ssh, send)
+            self.assertIn("ncx", monitor.command("/monitors", ssh))
+            monitor.tick(ssh, send)
+            self.assertEqual(monitor.command("/monitors", ssh), "No active monitors.")
+            with relay.closing(relay.db()) as con:
+                text = con.execute("SELECT reply FROM jobs WHERE id<0").fetchone()[0]
+                self.assertIn("290", text)
+                self.assertIn("unverified", text)
+
+    def test_monitor_target(self):
+        ssh = ["ssh", "ncx"]
+        with (
+            patch.object(monitor, "DB", worker.FILE.with_suffix(".db")),
+            patch.object(
+                monitor,
+                "snapshot",
+                return_value={
+                    "123_4": "RUNNING",
+                    "123_5": "PENDING",
+                    "1234": "RUNNING",
+                },
+            ),
+        ):
+            self.assertIn("Monitoring 2", monitor.command("/monitor 123", ssh))
+            self.assertIn("Monitoring 1", monitor.command("/monitor 123_4", ssh))
+            self.assertIn("Already", monitor.command("/monitor 123", ssh))
+            self.assertIn("No matching", monitor.command("/monitor 1", ssh))
+            self.assertIn("Stopped 1", monitor.command("/unmonitor 123", ssh))
+            self.assertIn("Stopped 1", monitor.command("/unmonitor all", ssh))
+
+    def test_notify_retry(self):
+        body = {"token": "b" * 32, "text": "done"}
+        self.assertEqual(
+            self.client.post(
+                "/notify", json=body, headers={"Authorization": "bad"}
+            ).status_code,
+            401,
+        )
+        for _ in range(2):
+            self.assertTrue(self.client.post("/notify", json=body).json()["accepted"])
+        with relay.closing(relay.db()) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM jobs").fetchone()[0], 1)
+        self.assertEqual(self.client.get("/health").status_code, 200)
+
+    def test_queue_frame(self):
+        with patch.object(monitor.subprocess, "run") as run:
+            run.return_value.stdout = "ORNITH_QUEUE\n"
+            with self.assertRaises(ValueError):
+                monitor.snapshot(["ssh", "ncx"])
+            run.return_value.stdout = (
+                "banner\nORNITH_QUEUE\n123_4|RUNNING\nORNITH_END\n"
+            )
+            self.assertEqual(monitor.snapshot(["ssh", "ncx"]), {"123_4": "RUNNING"})

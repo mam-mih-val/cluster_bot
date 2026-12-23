@@ -20,6 +20,7 @@ def db():
 def initialize():
     with closing(db()) as con:
         con.executescript("""
+        CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS state (
             id INTEGER PRIMARY KEY, cursor INTEGER, seen INTEGER);
         INSERT OR IGNORE INTO state VALUES (1,0,0);
@@ -70,7 +71,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.5 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /monitor [ID] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -97,6 +98,9 @@ def ingest(update, owner):
                 "/pull",
                 "/submit",
                 "/unhealthy",
+                "/monitor",
+                "/monitors",
+                "/unmonitor",
             }:
                 if count >= 25 and not callback:
                     answer = "Queue full. Try later."
@@ -324,3 +328,30 @@ async def progress(item: Result, authorization: str = Header("")):
             (item.reply, int(time.time()) + 600, item.id, item.lease),
         ).rowcount
         return {"accepted": bool(changed)}
+
+
+class Notice(BaseModel):
+    token: str = Field(pattern=r"^[a-f0-9]{32}$")
+    text: str = Field(min_length=1, max_length=3900)
+
+
+@app.post("/notify")
+async def notify(item: Notice, authorization: str = Header("")):
+    authorize(authorization)
+    with closing(db()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        saved = con.execute(
+            "INSERT OR IGNORE INTO notices(token) VALUES(?)", (item.token,)
+        )
+        if saved.rowcount:
+            con.execute(
+                "INSERT INTO jobs(id,prompt,reply) VALUES(?,'',?)",
+                (-saved.lastrowid, item.text),
+            )
+    return {"accepted": True}
+
+
+@app.get("/health")
+async def health():
+    state()
+    return {"ok": True}

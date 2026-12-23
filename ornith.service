@@ -6,6 +6,7 @@ EnvironmentFile=%h/.config/ornith/worker.env
 ExecStart=/usr/bin/python3 %h/.local/share/ornith/worker.py
 Restart=always
 RestartSec=10
+TimeoutStopSec=480
 NoNewPrivileges=yes
 UMask=0077
 

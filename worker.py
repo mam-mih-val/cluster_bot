@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import sqlite3
 import subprocess
 import threading
@@ -14,6 +15,7 @@ from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 
+import monitor
 import production
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -473,6 +475,8 @@ def generate(payload, job):
 
 
 def answer(job, data):
+    if job["prompt"].split()[0] in monitor.COMMANDS:
+        return monitor.command(job["prompt"], [*ssh_args(), HOST])
     prompt = job["prompt"]
     if prompt.startswith("/"):
         key = prompt[1:].split(" ", 1)[0]
@@ -630,9 +634,15 @@ def process(job):
 
 def main():
     os.umask(0o077)
+    if HOST and AUTH in {"key", "password"}:
+        threading.Thread(
+            target=monitor.loop, args=([*ssh_args(), HOST], relay), daemon=True
+        ).start()
     active = None
     heartbeat = 0
-    while True:
+    stopping = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stopping.set())
+    while not stopping.is_set():
         try:
             if active is None or not active.is_alive():
                 job = relay("/poll", {})

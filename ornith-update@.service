@@ -1,0 +1,7 @@
+[Unit]
+Description=Update Ornith %i from the work branch
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash %h/cluster_bot/update.sh %i
+TimeoutStartSec=15min

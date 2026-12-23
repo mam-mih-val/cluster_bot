@@ -1,4 +1,60 @@
-# Ornith chat • v0.5
+# Ornith chat • v0.6
+
+## Watch SLURM jobs
+
+Upgrade the relay first. The laptop needs worker.py, production.py and monitor.py.
+Use /monitor to watch a snapshot of your current active jobs. /monitor 5156057
+targets one job or its active array tasks. /monitor 5156057_268 targets an element.
+Pending and suspended jobs count as active. New jobs submitted later are outside
+the snapshot. With an empty queue no watch starts. /monitors shows the last
+successful check. /unmonitor ID stops one watch and /unmonitor all stops all
+watches on the configured cluster. Neither command cancels SLURM jobs.
+
+The worker runs one shared squeue query per interval while watching. Set
+MONITOR_SECONDS=300 in worker.env to change the interval (minimum 60 seconds).
+After two successful checks with no active watched IDs, the bot sends one
+completion alert per watch. With five-minute polling this normally takes five
+to ten minutes after the last task leaves. Queue departure can mean success,
+failure or cancellation. Check /failed, /history and your output files.
+The worker needs an awake laptop and working SSH. It resumes from
+~/.local/share/ornith/monitors.db after restarts. Failed checks do not advance
+completion. Pending alerts retry after reconnection. The relay deduplicates
+worker retries, though Telegram itself can deliver duplicates after a crash.
+
+## Optional automatic updates
+
+This updates Ornith only. It trusts everyone able to push to origin/work to run
+code on the laptop and VPS. Protect that branch. Use a clean ~/cluster_bot clone
+on branch work and make sure git fetch origin works without prompting from a
+user service. Check git remote get-url origin before enabling. Preserve the same
+Compose directory and project name so the queue volume stays attached.
+
+After this version is on origin/work, run once from ~/cluster_bot on each host.
+Run git pull --ff-only origin work first. Start with the VPS.
+
+* VPS — bash enable-updates.sh vps
+* Laptop — bash enable-updates.sh worker
+
+The installer deploys immediately and enables a systemd user timer every 30 minutes
+with up to 90 seconds of jitter. Use your normal user. VPS deployment needs
+Docker Compose v2 with --wait and Docker access without sudo in the user service.
+Membership in the Docker group gives root-equivalent access. If only sudo works,
+keep VPS updates manual until service access is configured. For VPS checks after
+logout, enable lingering once with sudo loginctl enable-linger "$USER".
+User timers run independently. Upgrading the relay first avoids temporary
+notification delays. If upgrading manually, follow the installation steps below.
+
+Check systemctl --user list-timers 'ornith-update*' and
+journalctl --user -u ornith-update@worker.service -n 40 (use @vps on the server).
+To disable, run systemctl --user disable --now ornith-update@worker.timer
+or use @vps.timer. Re-run the installer for future changes to timer definitions.
+
+The updater refuses dirty or divergent checkouts. It preserves local env files,
+data and the Docker volume. It tests worker imports and tries to restore previous
+modules on startup failure. The VPS builds before replacing the relay and checks
+HTTP and SQLite health. It tries to restore the previous image if startup fails.
+These checks cannot verify SSH, Telegram or model access. Failed deployments retry
+on the next tick. An update may briefly interrupt service.
 
 ## NCX monitor (experimental)
 
@@ -29,7 +85,7 @@ require manual review. Existing submitted jobs are never modified.
 
 ## Optional BMN production workflow
 
-Upgrade the relay and install **both** worker.py and production.py on the laptop.
+Upgrade the relay and install worker.py, production.py and monitor.py on the laptop.
 The VPS operator and Telegram owner are trusted to authorize changes. Protect both
 accounts. Never enable this on a shared or untrusted relay. Only use a trusted
 repository, remote and scripts. Jobs run under your cluster account.
@@ -201,7 +257,7 @@ sudo docker compose up -d --build
 Then from the extracted directory on the **laptop** run
 
 ```bash
-install -m 644 worker.py production.py ~/.local/share/ornith/
+install -m 644 worker.py production.py monitor.py ~/.local/share/ornith/
 systemctl --user restart ornith.service
 ```
 
@@ -303,7 +359,7 @@ nano ~/.config/ornith/worker.env
 Replace the placeholder IP in RELAY_URL and fill WORKER_TOKEN with the same hex value.
 
 ```bash
-install -m 644 worker.py production.py ~/.local/share/ornith/
+install -m 644 worker.py production.py monitor.py ~/.local/share/ornith/
 install -m 644 ornith.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now ornith.service
