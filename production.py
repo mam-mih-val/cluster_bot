@@ -1,6 +1,7 @@
 """Explicit owner commands only. Never register these as model tools."""
 
 import json
+import os
 import re
 import secrets
 import shlex
@@ -9,6 +10,7 @@ import subprocess
 import tempfile
 import time
 from contextlib import closing
+from html.parser import HTMLParser
 from pathlib import Path
 
 CONFIG = Path.home() / ".config/ornith/projects.json"
@@ -20,6 +22,147 @@ ACTIONS = {"/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
 
 class PreflightError(ValueError):
     """Safe diagnostic for the owner."""
+
+
+MONITOR = "https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad"
+NODE = r"ncx[0-9]{3}"
+ACTIONS.add("/unhealthy")
+
+
+class MonitorText(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.parts = []
+        self.skip = False
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "head"):
+            self.skip = True
+        if tag in ("br", "p", "div", "tr", "li", "pre", "h2", "h3"):
+            self.parts.append("\n")
+        if tag in ("td", "th"):
+            self.parts.append(" ")
+
+    def handle_endtag(self, tag):
+        if tag in ("style", "script", "head"):
+            self.skip = False
+        if tag in ("p", "div", "tr", "li", "pre", "h2", "h3"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def node_list(value):
+    bad = PreflightError("Invalid NCX node list. Submission stopped.")
+    if (
+        not isinstance(value, list)
+        or len(value) > 200
+        or not all(isinstance(n, str) and re.fullmatch(NODE, n) for n in value)
+    ):
+        raise bad
+    return sorted(set(value))
+
+
+def parse_hostlist(value):
+    """Accept explicit NCX hosts or a single compressed Slurm hostlist."""
+    value = value.strip()
+    if value.startswith("ncx[") and value.endswith("]"):
+        nodes = []
+        for group in value[4:-1].split(","):
+            match = re.fullmatch(r"([0-9]{3})(?:-([0-9]{3}))?", group)
+            if not match:
+                raise PreflightError("Malformed NCX range.")
+            start = int(match[1])
+            stop = int(match[2] or match[1])
+            if stop < start or len(nodes) + stop - start + 1 > 200:
+                raise PreflightError("Invalid NCX range.")
+            nodes.extend(f"ncx{n:03d}" for n in range(start, stop + 1))
+        return node_list(nodes)
+    return node_list(re.split(r"\s*,\s*|\s+", value))
+
+
+def parse_monitor(raw):
+    raw = raw.strip()
+    if "Download the unhealthy hostlist" in raw:
+        raise PreflightError(
+            "NCX dashboard contains counts only. Set NCX_HOSTLIST_URL to the unhealthy hostlist download."
+        )
+    if raw.startswith("ncx"):
+        return parse_hostlist(raw)
+    if raw.lstrip().startswith(("{", "[")):
+        try:
+            data = json.loads(raw)
+        except ValueError as exc:
+            raise PreflightError("Malformed NCX monitor JSON.") from exc
+        if isinstance(data, list):
+            return node_list(data)
+        if isinstance(data, dict) and "unhealthy_nodes" in data:
+            return node_list(data["unhealthy_nodes"])
+        raise PreflightError("Unexpected NCX monitor JSON.")
+    parser = MonitorText()
+    parser.feed(raw)
+    parser.close()
+    found = []
+    for line in "".join(parser.parts).splitlines():
+        m = re.fullmatch(
+            r"(?:unhealthy nodes\s*:|(?:#SBATCH\s+)?--exclude(?:=|\s+))\s*(.+)",
+            line.strip(),
+            re.IGNORECASE,
+        )
+        if m:
+            value = m[1].strip()
+            found.append([] if value.lower() == "none" else parse_hostlist(value))
+    if found and all(nodes == found[0] for nodes in found):
+        return found[0]
+    raise PreflightError(
+        "NCX monitor format unrecognized or ambiguous. No verified exclusion list."
+    )
+
+
+def unhealthy(ssh):
+    if ssh[-1] != os.getenv("NCX_HOST", "ncx") or not re.fullmatch(NAME, ssh[-1]):
+        raise PreflightError("NCX monitoring requires the configured NCX_HOST alias.")
+    url = os.getenv("NCX_HOSTLIST_URL") or MONITOR
+    if not re.fullmatch(r"https://bmn\.jinr\.int/[a-zA-Z0-9_./?&=%+-]+", url):
+        raise PreflightError("Expected an HTTPS hostlist URL on bmn.jinr.int.")
+    try:
+        response = subprocess.run(
+            [
+                *ssh,
+                "curl -q -gfsS --max-time 12 --max-filesize 2097152 -- "
+                + shlex.quote(url),
+            ],
+            capture_output=True,
+            timeout=22,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise PreflightError("SSH or monitor request unavailable.") from exc
+    if response.returncode or len(response.stdout) > 2097152:
+        raise PreflightError(
+            f"NCX monitor fetch failed (exit {response.returncode}). Check SSH and curl access on the login node."
+        )
+    if url == MONITOR:
+        try:
+            return node_list(json.loads(response.stdout))
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise PreflightError("NCX listbad did not return valid JSON.") from exc
+    return parse_monitor(response.stdout.decode("utf-8", errors="replace"))
+
+
+def exclusions(directives, nodes):
+    original = []
+    for line in directives:
+        if re.search(r"(?:^|\s)(?:--exclude|-x)", line):
+            m = re.fullmatch(r"#SBATCH\s+(?:--exclude[= ]|-x\s*)(\S+)\s*", line)
+            if not m:
+                raise PreflightError(
+                    "Cannot merge script exclusions. Use one explicit NCX list per directive."
+                )
+            original.extend(parse_hostlist(m[1]))
+    return ",".join(node_list(original + nodes))
 
 
 def pending(token, plan=None):
@@ -123,12 +266,16 @@ if [[ $3 == pull ]]; then
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
-    sbatch --parsable "$copy" "$4"
+    if [[ -n $6 ]]; then
+        sbatch --parsable --exclude="$6" "$copy" "$4"
+    else
+        sbatch --parsable "$copy" "$4"
+    fi
 fi
 """
 
 
-def query(ssh, p, action, out, snapshot=""):
+def query(ssh, p, action, out, snapshot="", exclude=""):
     args = [
         "bash",
         "-c",
@@ -139,6 +286,7 @@ def query(ssh, p, action, out, snapshot=""):
         action,
         out,
         snapshot,
+        exclude,
     ]
     try:
         run = subprocess.run(
@@ -207,10 +355,17 @@ def store_profiles(before, after):
 INSPECT = r"""
 set -euo pipefail
 export GIT_OPTIONAL_LOCKS=0
-cd -P -- "$1"
-[[ $(git rev-parse --show-toplevel) == "$PWD" ]]
-git rev-parse --verify HEAD
+export LC_ALL=C
+cd -P -- "$1" || exit 41
+command -v git >/dev/null || exit 42
+top=$(git rev-parse --show-toplevel) || exit 43
+[[ "$top" -ef . ]] || exit 44
+head=$(git rev-parse --verify 'HEAD^{commit}') || exit 45
+printf '\nORNITH_START %s\n' "$head"
+shopt -u failglob
+shopt -s nullglob
 if [[ -d batch && ! -L batch ]]; then
+    [[ -r batch && -x batch ]] || exit 46
     for file in batch/*.sh; do
         if [[ -f $file && ! -L $file && $file =~ ^batch/[a-zA-Z0-9][a-zA-Z0-9_.-]{0,76}\.sh$ ]]; then
             label=''
@@ -221,6 +376,7 @@ if [[ -d batch && ! -L batch ]]; then
         fi
     done
 fi
+echo ORNITH_END
 """
 
 
@@ -235,11 +391,31 @@ def inspect_project(ssh, root):
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise PreflightError("Project check unavailable. Check SSH.") from exc
-    lines = result.stdout.splitlines()
-    if result.returncode or not lines or not re.fullmatch("[0-9a-f]{40,64}", lines[0]):
+    if result.returncode:
+        errors = {
+            41: "Cannot enter the registered directory. Check its path and permissions.",
+            42: "Git is missing from the noninteractive SSH PATH.",
+            43: "Git cannot read the checkout. Check repository permissions and ownership.",
+            44: "Registered directory is not the Git checkout root.",
+            45: "Git HEAD does not resolve to a commit.",
+            46: "Cannot list batch/. Check directory permissions.",
+            255: "SSH failed. Try /cluster and check the laptop SSH session.",
+        }
         raise PreflightError(
-            "Cannot verify a Git checkout root with a commit. Check the path and SSH."
+            errors.get(
+                result.returncode,
+                f"Remote project inspection failed (exit {result.returncode}). Check Bash and Git on the login node.",
+            )
         )
+    # Login banners can precede the command output even without a TTY.
+    match = re.search(
+        r"^ORNITH_START ([0-9a-f]{40}|[0-9a-f]{64})\n(.*?)^ORNITH_END$",
+        result.stdout,
+        re.MULTILINE | re.DOTALL,
+    )
+    if not match:
+        raise PreflightError("Incomplete project response. Check the SSH login shell.")
+    lines = [match[1], *match[2].splitlines()]
     return lines[0], sorted(
         {
             s
@@ -317,6 +493,20 @@ def project_command(words, host, ssh, plan=None):
 def handle(prompt, host, ssh):
     words = normalize(prompt).split()
     action = words[0][1:]
+    if action == "unhealthy":
+        nodes = unhealthy(ssh)
+        return f"NCX inspector · {len(nodes)} unhealthy\n" + (
+            ", ".join(nodes) or "None reported."
+        ), None
+    filtered = action == "submit" and words[-1] == "--exclude-unhealthy"
+    if filtered:
+        words.pop()
+    if (
+        action == "submit"
+        and host == os.getenv("NCX_HOST", "ncx")
+        and os.getenv("NCX_AUTO_EXCLUDE", "false").lower() == "true"
+    ):
+        filtered = True
     plan = None
     script = ""
     if action in ("approve", "reject"):
@@ -351,7 +541,9 @@ def handle(prompt, host, ssh):
     if plan:
         if p != plan["profile"]:
             return "Profile changed. Request a new preview.", None
-        result = query(ssh, p, action, out, plan["snapshot"])
+        if plan.get("nodes") is not None and unhealthy(ssh) != plan["nodes"]:
+            return "NCX health changed. No submission. Request a fresh preview.", None
+        result = query(ssh, p, action, out, plan["snapshot"], plan.get("exclude", ""))
         pattern = (
             r"[0-9]+(?:;[A-Za-z0-9_.-]+)?" if action == "submit" else r"[0-9a-f]{40,64}"
         )
@@ -375,11 +567,14 @@ def handle(prompt, host, ssh):
         snapshot,
     ):
         return "Unexpected preview. Inspect the repository manually.", None
+    nodes = unhealthy(ssh) if filtered else None
+    exclude = exclusions(directives, nodes) if filtered else ""
+    flag = " --exclude=" + exclude if exclude else ""
     branch, head, target, *status = snapshot.split()
     text = f"{host} · {name} · {branch}\n{p['directory']}\nHEAD {head}\n"
     if action == "submit":
         text += (
-            f"sbatch --parsable {p['script']} {out}\nScript ({status[1]}) {target}\noutput/{out} {status[0]}\n"
+            f"sbatch --parsable{flag} {p['script']} {out}\nScript ({status[1]}) {target}\noutput/{out} {status[0]}\n"
             + "\n".join(directives)
             + (
                 "\nUntracked script. Review the generated file before approving."
@@ -387,6 +582,10 @@ def handle(prompt, host, ssh):
                 else ""
             )
         )
+        if filtered:
+            text += f"\nNCX inspector · {len(nodes)} unhealthy. Rechecked on approval."
+        if len(text) > 3800:
+            return "Exclusion preview too long. No submission.", None
     else:
         if head == target:
             return "Already up to date.", None
@@ -394,6 +593,12 @@ def handle(prompt, host, ssh):
     token = secrets.token_hex(16)
     pending(
         token,
-        {"profile": p, "request": [action, name, script, out], "snapshot": snapshot},
+        {
+            "profile": p,
+            "request": [action, name, script, out],
+            "snapshot": snapshot,
+            "nodes": nodes,
+            "exclude": exclude,
+        },
     )
     return text + "\nApprove within 10 minutes?", token

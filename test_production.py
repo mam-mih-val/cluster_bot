@@ -188,3 +188,130 @@ class ProductionTest(unittest.TestCase):
         self.assertEqual(
             Path(str(self.log) + ".script").read_text(), generated.read_text()
         )
+
+    def test_login_banner(self):
+        (self.script.parent / "run_fill.sh").write_text("echo test")
+        ssh = ["bash", "-c", 'echo Welcome; bash -c "$1"; echo Goodbye', "test"]
+        head, scripts = prod.inspect_project(ssh, str(self.repo))
+        self.assertEqual(head, self.git("rev-parse", "HEAD"))
+        self.assertIn("run_fill.sh [untracked]", scripts)
+
+    def test_inspection_errors(self):
+        for code, reason in [
+            (255, "SSH failed"),
+            (41, "Cannot enter"),
+            (45, "Git HEAD"),
+            (46, "Cannot list"),
+        ]:
+            with (
+                patch.object(
+                    subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], code, "", "private"),
+                ),
+                self.assertRaisesRegex(prod.PreflightError, reason),
+            ):
+                prod.inspect_project(["ssh", "hpc"], str(self.repo))
+
+    def test_monitor_formats(self):
+        for raw in (
+            "<p>Unhealthy nodes: ncx113, ncx111</p>",
+            '{"unhealthy_nodes":["ncx111","ncx113"]}',
+            "<pre>#SBATCH --exclude=ncx111,ncx113</pre>",
+        ):
+            self.assertEqual(prod.parse_monitor(raw), ["ncx111", "ncx113"])
+        self.assertEqual(prod.parse_monitor("Unhealthy nodes: none"), [])
+        for raw in (
+            "login",
+            "Unhealthy nodes: ncx111;id",
+            "Unhealthy nodes: ncx111\nUnhealthy nodes: ncx222",
+        ):
+            with self.assertRaises(prod.PreflightError):
+                prod.parse_monitor(raw)
+
+    def test_unhealthy_fetch(self):
+        with patch.object(
+            subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, b'["ncx111"]'),
+        ):
+            text, _ = prod.handle("/unhealthy", "ncx", ["ssh", "ncx"])
+            self.assertIn("ncx111", text)
+            with self.assertRaises(prod.PreflightError):
+                self.request("/unhealthy")
+
+    def test_exclusion_args(self):
+        stub = self.log.parent / "sbatch"
+        stub.write_text(f'#!/bin/sh\necho "$2 $4" > {self.log}\necho 12345\n')
+        self.script.write_text("#!/bin/bash\n#SBATCH -x ncx112\n")
+        self.git("commit", "-qam", "exclude")
+        with patch.object(prod, "unhealthy", return_value=["ncx111"]) as fetch:
+            preview, token = self.request(self.submit + " --exclude-unhealthy")
+            self.assertIn("--exclude=ncx111,ncx112", preview)
+            self.assertFalse(self.log.exists())
+            self.request("/approve " + token)
+            self.assertEqual(fetch.call_count, 2)
+            self.assertEqual(
+                self.log.read_text().strip(), "--exclude=ncx111,ncx112 run42"
+            )
+
+    def test_health_change(self):
+        with patch.object(prod, "unhealthy", side_effect=[[], ["ncx111"]]):
+            _, token = self.request(self.submit + " --exclude-unhealthy")
+            self.assertIn("changed", self.request("/approve " + token)[0])
+        self.assertFalse(self.log.exists())
+
+    def test_monitor_failure(self):
+        with (
+            patch.object(
+                prod, "unhealthy", side_effect=prod.PreflightError("unavailable")
+            ),
+            self.assertRaises(prod.PreflightError),
+        ):
+            self.request(self.submit + " --exclude-unhealthy")
+        self.assertFalse(self.log.exists())
+
+    def test_hostlist_download(self):
+        for raw in (
+            "ncx[111-112,115]",
+            "ncx111\nncx112\nncx115\n",
+            "ncx111, ncx112, ncx115",
+        ):
+            self.assertEqual(prod.parse_monitor(raw), ["ncx111", "ncx112", "ncx115"])
+        for raw in (
+            "ncx[111-000]",
+            "ncx[000-999]",
+            "ncx111,invalid",
+            "",
+            '<button aria-label="Download the unhealthy hostlist"></button>',
+        ):
+            with self.assertRaises(prod.PreflightError):
+                prod.parse_monitor(raw)
+
+    def test_listbad_response(self):
+        sample = '["ncx113","ncx123","ncx143","ncx159","ncx187"]'
+        self.assertEqual(
+            prod.exclusions([], prod.parse_monitor(sample)),
+            "ncx113,ncx123,ncx143,ncx159,ncx187",
+        )
+        self.assertEqual(prod.parse_monitor("[]"), [])
+        for invalid in ('["ncx113", null]', '{"error":"unavailable"}', '["ncx113"'):
+            with self.assertRaises(prod.PreflightError):
+                prod.parse_monitor(invalid)
+
+    @patch.dict(os.environ, NCX_HOST="ncx", NCX_HOSTLIST_URL="")
+    def test_default_endpoint(self):
+        sample = b'["ncx113","ncx123","ncx143","ncx159","ncx187"]'
+        with patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, sample)
+            self.assertEqual(prod.unhealthy(["ssh", "ncx"]), json.loads(sample))
+            self.assertTrue(
+                run.call_args.args[0][-1].endswith(
+                    "https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad"
+                )
+            )
+            run.return_value.stdout = b"[]"
+            self.assertEqual(prod.unhealthy(["ssh", "ncx"]), [])
+            run.return_value.stdout = b"<html>Login</html>"
+            with self.assertRaises(prod.PreflightError):
+                prod.unhealthy(["ssh", "ncx"])

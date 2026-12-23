@@ -1,5 +1,32 @@
 # Ornith chat • v0.5
 
+## NCX monitor (experimental)
+
+Upgrade the relay and laptop modules. Send /unhealthy to fetch
+https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad through curl on the configured SSH login
+node. This requires access from that node and a trusted TLS certificate.
+The SSH alias must be ncx or match NCX_HOST in worker.env.
+
+Use /submit ncx_flo run_fill.sh prod043 --exclude-unhealthy for a one-off
+filtered preview. The final argument is consumed by Ornith. The script still
+receives prod043 as its first argument. After verifying /unhealthy against the
+dashboard, set NCX_AUTO_EXCLUDE=true in worker.env and restart the worker to
+filter all new submissions on that alias. Other clusters are unaffected.
+
+The listbad endpoint is built in. NCX_HOSTLIST_URL is an optional override
+on bmn.jinr.int. The dashboard itself only contains counts. Explicit NCX lists
+(comma or whitespace separated) and ncx[111-112,115] syntax are supported.
+Do not include credentials or signed URLs.
+The listbad JSON array is supported. An empty array means no unhealthy nodes.
+Other supported samples include a visible line like
+"Unhealthy nodes: ncx111, ncx112", "Unhealthy nodes: none", a standalone
+"--exclude=ncx111,ncx112" line or JSON with an unhealthy_nodes string array.
+Only explicit ncx followed by three digits is accepted. The monitor is queried
+at preview and approval. An error or changed list stops filtered submission.
+Check the preview against the site. The dashboard itself may be stale.
+Simple #SBATCH -x and --exclude lists are merged. Complex directives may
+require manual review. Existing submitted jobs are never modified.
+
 ## Optional BMN production workflow
 
 Upgrade the relay and install **both** worker.py and production.py on the laptop.
@@ -117,6 +144,7 @@ in the environment file, chat, model prompt or VPS.
 | --- | --- |
 | /cluster | SSH login and squeue version |
 | /jobs | Your active jobs, partition, elapsed time and reason |
+| /n_jobs | Your running jobs across all partitions, counting each running array task separately without the 30-row limit |
 | /job 12345 or /job 12345_7 | Live queue first, then accounting for one job or array task |
 | /failed | Failed, cancelled, preempted and timed-out jobs in the past 24 hours |
 | /history | Completed jobs in the past 24 hours |

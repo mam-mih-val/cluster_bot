@@ -312,6 +312,7 @@ class TestBot(unittest.TestCase):
             (
                 "/cluster",
                 "/jobs",
+                "/n_jobs",
                 "/job 12_3",
                 "/failed",
                 "/history",
@@ -482,3 +483,25 @@ class TestBot(unittest.TestCase):
             job = self.client.post("/poll").json()
             self.assertEqual(job["prompt"], prompt)
             self.client.post("/result", json=dict(job, reply="ok"))
+
+    @patch.object(worker, "HOST", "ncx")
+    def test_running_count(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(
+                worker, "ssh_args", return_value=["bash", "-c", 'bash -c "$1"']
+            ),
+            patch.dict(os.environ, PATH=tmp + ":" + os.environ["PATH"]),
+        ):
+            stub = Path(tmp) / "squeue"
+            for body, expected in [
+                ("printf 'RUNNING\\n%.0s' {1..289}; echo PENDING", "ncx: 289 "),
+                ("exit 0", "ncx: 0 "),
+                ("exit 1", "squeue failed"),
+            ]:
+                stub.write_text(
+                    '#!/bin/bash\n[[ "$*" == "-h -r -u $(id -un) -t RUNNING -o %T" ]] || exit 2\n'
+                    + body
+                )
+                stub.chmod(0o700)
+                self.assertIn(expected, worker.answer({"prompt": "/n_jobs"}, {}))

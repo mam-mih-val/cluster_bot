@@ -108,6 +108,10 @@ ACCOUNTING = 'sacct -X -n -P -u "$(id -un)"'
 FIELDS = " -o JobID,State,Elapsed,ExitCode"
 REMOTE = {
     "cluster": ("Check SSH and Slurm version", "squeue --version"),
+    "n_jobs": (
+        "Count my running Slurm jobs, counting each running array task separately",
+        """squeue -h -r -u "$(id -un)" -t RUNNING -o '%T' | awk '$1=="RUNNING"{n++} END{print n+0}'""",
+    ),
     "jobs": (
         "My current Slurm jobs and pending reasons",
         """squeue -h -u "$(id -un)" -o '%i|%T|%M|%P|%r'""",
@@ -214,6 +218,11 @@ def cluster_read(key, job_id=None):
         if key == "job":
             return f"No live result for {job_id}. sacct failed (exit {result.returncode}). Job state unknown."
         return f"{command.split()[0]} failed (exit {result.returncode}). Check login-node tools and permissions."
+    if key == "n_jobs":
+        count = result.stdout.strip()
+        if not re.fullmatch(r"[0-9]+", count):
+            return "Unexpected squeue response. Running count unknown."
+        return f"Running jobs on {HOST}: {count} (array tasks counted separately)"
     lines = result.stdout.strip().splitlines()
     if not lines:
         if key == "job":
