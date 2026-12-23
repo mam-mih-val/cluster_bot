@@ -17,7 +17,7 @@ CONFIG = Path.home() / ".config/ornith/projects.json"
 DB = Path.home() / ".local/share/ornith/approvals.db"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-ACTIONS = {"/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
+ACTIONS = {"/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
 
 
 class PreflightError(ValueError):
@@ -173,8 +173,9 @@ def pending(token, plan=None):
         )
         con.execute("DELETE FROM plans WHERE expires<=?", (time.time(),))
         if plan is not None:
-            # Only the most recent proposal can be confirmed.
-            con.execute("DELETE FROM plans")
+            # Background merge offers must not invalidate unrelated approvals.
+            if "merge" not in plan:
+                con.execute("""DELETE FROM plans WHERE json_extract(body, '$.merge') IS NULL""")
             con.execute(
                 "INSERT INTO plans VALUES(?,?,?)",
                 (token, time.time() + 600, json.dumps(plan)),
@@ -517,9 +518,15 @@ def handle(prompt, host, ssh):
             )
         if action == "reject":
             return "Rejected. Nothing executed.", None
+        if "merge" in plan:
+            return merge(ssh, plan["merge"], plan["expected"])
         if "registration" in plan:
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
+    elif action == "merge":
+        if len(words) == 3:
+            return recent_merges(ssh, words[1:]), None
+        return merge(ssh, merge_request(words[1:], host))
     elif action in PROJECT_OPS:
         return project_command(words, host, ssh)
     else:
@@ -602,3 +609,166 @@ def handle(prompt, host, ssh):
         },
     )
     return text + "\nApprove within 10 minutes?", token
+
+
+# Run the same checks on the login node and again inside the allocation.
+MERGE = r"""
+set -euo pipefail
+export LC_ALL=C
+cd -P -- "$1/output/$2"
+[[ "$PWD" == "$1/output/$2" && -r . && -x . ]] || exit 11
+dest=$8
+input_name=$3
+destination_state() {
+    [[ ! -L $dest ]] || return 12
+    if [[ -e $dest ]]; then
+        [[ -f $dest && ( $input_name == corr.root || $input_name == correlations.root ) ]] || return 12
+        stat -c '%n %i %s %y %z' -- "$dest" | sha256sum | cut -d' ' -f1
+    else
+        echo absent
+    fi
+}
+before=$(destination_state)
+files=()
+for d in [0-9]*; do
+    [[ $d =~ ^[0-9]+$ ]] || continue
+    f="$d/$3"
+    [[ -d $d && ! -L $d && -f $f && ! -L $f && -s $f && -r $f ]] || exit 13
+    files+=("$f")
+done
+(( ${#files[@]} )) || exit 13
+fingerprint=$(printf '%s\0' "${files[@]}" | xargs -0 stat -c '%n %i %s %y %z' | sha256sum)
+summary="${#files[@]} ${fingerprint%% *} $before"
+if [[ -z $4 ]]; then
+    echo "$summary"
+    printf '%s\n' "${files[@]%%/*}"
+    exit
+fi
+[[ $summary == "$4" ]] || exit 14
+if [[ $5 == submit ]]; then
+    printf '#!/bin/bash\nexec bash -c %q ornith %q %q %q %q run %q unused %q\n' "$7" "$1" "$2" "$3" "$4" "$6" "$dest" |
+        sbatch --parsable --cpus-per-task=4 --job-name=ornith-hadd --output=ornith-hadd-%j.log
+    exit
+fi
+if [[ -n $6 ]]; then
+    set +u
+    source "$6"
+    set -u
+    cd -P -- "$1/output/$2"
+fi
+tmp=$(mktemp -d .ornith-hadd.XXXXXXXX)
+trap 'rm -f -- "$tmp/result.root" "$tmp/list"; rmdir -- "$tmp"' EXIT
+printf '%s\n' "${files[@]}" > "$tmp/list"
+hadd -j 4 -f "$tmp/result.root" "@$tmp/list"
+[[ -s $tmp/result.root ]]
+[[ $(destination_state) == "$before" ]] || exit 14
+if [[ $before == absent ]]; then
+    ln -T -- "$tmp/result.root" "$dest"
+else
+    mv -fT -- "$tmp/result.root" "$dest"
+fi
+"""
+
+
+def merge_request(words, host):
+    if len(words) == 3:
+        aliases = {"fill": "corr.root", "correlations": "correlations.root"}
+        words = [*words[:2], aliases.get(words[2], words[2])]
+    if (len(words) != 3 or not all(re.fullmatch(NAME, w) for w in words)
+            or not words[2].endswith(".root")):
+        raise PreflightError("Use /merge PROJECT OUTPUT FILE.root")
+    profile = settings(profiles(), words[0], host, "")
+    setup = os.getenv("HADD_SETUP", "")
+    if setup and not re.fullmatch("/" + PATH, setup):
+        raise PreflightError("Set HADD_SETUP to an absolute cluster script path.")
+    return dict(args=words, host=host, root=profile["directory"], setup=setup)
+
+
+def merge(ssh, request, expected="", watched=()):
+    name, out, filename = request["args"]
+    if merge_request(request["args"], ssh[-1]) != request:
+        raise PreflightError("Merge configuration changed. Request a fresh /merge.")
+    dest = {"corr.root": "CnSn.h16.root", "correlations.root": out + ".root"}.get(
+        filename, "merged-" + filename
+    )
+    args = ["bash", "-c", MERGE, "ornith", request["root"], out, filename,
+            expected, "submit", request["setup"], MERGE, dest]
+    try:
+        result = subprocess.run([*ssh, shlex.join(args)], capture_output=True,
+                                text=True, timeout=45)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError("SSH error. Check /jobs before retrying /merge.")
+    if result.returncode:
+        raise PreflightError({
+            11: "Check the production directory and symlinks.",
+            12: "Unsafe destination or existing custom output.",
+            13: "Missing, empty or unsafe task input.",
+            14: "Inputs or destination changed. Request a new preview.",
+        }.get(result.returncode, "Merge check or submission failed. Check /jobs and SSH."))
+    if expected:
+        job = result.stdout.strip()
+        if not re.fullmatch(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?", job):
+            raise PreflightError("Submission unconfirmed. Check /jobs.")
+        return f"Submitted hadd job {job}. Log in output/{out}/ornith-hadd-{job.split(';')[0]}.log", None
+    lines = result.stdout.splitlines()
+    if (not lines or not re.fullmatch(r"[1-9][0-9]* [a-f0-9]{64} (?:absent|[a-f0-9]{64})", lines[0])
+            or int(lines[0].split()[0]) != len(lines)-1
+            or not all(re.fullmatch("[0-9]+", d) for d in lines[1:])):
+        raise PreflightError("Unexpected merge preview.")
+    tasks = set(lines[1:])
+    if any(i.split("_")[1] not in tasks for i in watched if "_" in i):
+        raise PreflightError("Missing a watched array task directory.")
+    token = secrets.token_hex(16)
+    operation = "Create" if lines[0].endswith(" absent") else "OVERWRITE existing"
+    pending(token, {"merge": request, "expected": lines[0]})
+    return (f"{ssh[-1]} · {name} · {request['root']}/output/{out}\n"
+            f"SLURM hadd -j 4 -f · all {len(tasks)} numeric directories · */{filename}\n{operation} {dest}\n"
+            "Check completeness. Job success is unverified. Approve within 10 minutes?"), token
+
+
+# Filter on the login node. Only fixed mode names travel over SSH.
+RECENT_MERGES = r"""
+set -eo pipefail
+export LC_ALL=C
+history_file="$HOME/.zsh_history"
+[[ -f $history_file && -r $history_file ]] || exit 1
+tail -n 500 -- "$history_file" | awk '
+{
+    sub(/^: [0-9]+:[0-9]+;/, "")
+    if ($1 != "hadd" || NF < 3) next
+    i = 2
+    while (i <= NF - 2) {
+        if ($i == "-j" && $(i+1) ~ /^[0-9]+$/) i += 2
+        else if ($i ~ /^-(f|j[0-9]*)$/) i++
+        else break
+    }
+    if (i != NF - 1) next
+    if ($i == "CnSn.h16.root" && $NF == "*/corr.root") fill = NR
+    if ($i ~ /^[A-Za-z0-9][A-Za-z0-9_.-]*[.]root$/ && $NF == "*/correlations.root") corr = NR
+}
+END {
+    if (corr > fill) print "correlations"
+    if (fill) print "fill"
+    if (corr && corr < fill) print "correlations"
+}'
+"""
+
+
+def recent_merges(ssh, words):
+    name, out = words
+    merge_request([name, out, "fill"], ssh[-1])
+    try:
+        result = subprocess.run(
+            [*ssh, shlex.join(["bash", "-c", RECENT_MERGES])],
+            capture_output=True, text=True, timeout=20, check=True,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        raise PreflightError("Cannot read cluster ~/.zsh_history. Specify fill or correlations.")
+    modes = result.stdout.splitlines()
+    if not modes or not set(modes) <= {"fill", "correlations"}:
+        return "No recognized recent merges. Specify fill or correlations."
+    lines = ["Recent cluster merge modes, newest first. Choose a preview:"]
+    for mode in dict.fromkeys(modes):
+        target = "CnSn.h16.root" if mode == "fill" else out + ".root"
+        lines.append(f"\nOutput {target}\n/merge {name} {out} {mode}")
+    return "\n".join(lines)

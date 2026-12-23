@@ -12,6 +12,8 @@ from contextlib import closing
 from http.client import HTTPException
 from pathlib import Path
 
+import production
+
 DB = Path.home() / ".local/share/ornith/monitors.db"
 INTERVAL = max(60, int(os.getenv("MONITOR_SECONDS", "300")))
 ID = r"[0-9]{1,18}(?:_[0-9]{1,10})?"
@@ -35,6 +37,12 @@ def database():
     con.execute("""CREATE TABLE IF NOT EXISTS watches(
         host TEXT, target TEXT, token TEXT UNIQUE, ids TEXT, remaining INTEGER,
         misses INTEGER DEFAULT 0, notice TEXT, checked INTEGER, PRIMARY KEY(host,target))""")
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        columns = {r[1] for r in con.execute("PRAGMA table_info(watches)")}
+        for column in ("merge_request", "approval"):
+            if column not in columns:
+                con.execute(f"ALTER TABLE watches ADD COLUMN {column} TEXT")
     return con
 
 
@@ -72,8 +80,12 @@ def command(prompt, ssh):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,100}", host):
         return "Configure CLUSTER_HOST first."
     target = words[1] if len(words) > 1 else "all"
+    request = None
+    if words[0] == "/monitor" and len(words) == 5 and re.fullmatch(ID, target):
+        request = production.merge_request(words[2:], host)
+        words = words[:2]
     if len(words) > 2 or (target != "all" and not re.fullmatch(ID, target)):
-        return "Use /monitor, /monitor JOB_ID or /unmonitor JOB_ID."
+        return "Use /monitor, /monitor JOB_ID [PROJECT OUTPUT FILE.root] or /unmonitor JOB_ID."
     with closing(database()) as con:
         if words[0] == "/monitors":
             rows = con.execute(
@@ -113,7 +125,7 @@ def command(prompt, ssh):
         if not ids:
             return "No matching active jobs. No monitor started."
         con.execute(
-            "INSERT INTO watches(host,target,token,ids,remaining,checked) VALUES(?,?,?,?,?,?)",
+            "INSERT INTO watches(host,target,token,ids,remaining,checked,merge_request) VALUES(?,?,?,?,?,?,?)",
             (
                 host,
                 target,
@@ -121,15 +133,19 @@ def command(prompt, ssh):
                 json.dumps(ids),
                 len(ids),
                 int(time.time()),
+                json.dumps(request) if request else None,
             ),
         )
-        return f"Monitoring {len(ids)} active job(s) on {host} · {target}. Checking every {INTERVAL}s."
+        message = f"Monitoring {len(ids)} active job(s) on {host} · {target}. Checking every {INTERVAL}s."
+        if request:
+            message += " Will offer /merge " + " ".join(request["args"]) + " if inputs pass checks."
+        return message
 
 
 def tick(ssh, relay):
     with closing(database()) as con:
         watches = con.execute(
-            "SELECT target,token,ids,misses FROM watches WHERE host=? AND notice IS NULL",
+            "SELECT target,token,ids,misses,merge_request FROM watches WHERE host=? AND notice IS NULL",
             (ssh[-1],),
         ).fetchall()
         if watches:
@@ -138,21 +154,32 @@ def tick(ssh, relay):
             except (OSError, ValueError, subprocess.SubprocessError) as exc:
                 print("Monitor query failed", type(exc).__name__, flush=True)
             else:
-                for target, token, raw, misses in watches:
+                for target, token, raw, misses, request in watches:
                     ids = json.loads(raw)
                     active = sum(i in rows and rows[i] not in TERMINAL for i in ids)
                     misses = 0 if active else misses + 1
-                    notice = None
+                    notice = approval = None
                     if misses >= 2:
                         notice = f"{ssh[-1]} · {target} · All {len(ids)} watched jobs have left the active queue. Success is unverified. Check /failed and /history."
+                        if request:
+                            spec = json.loads(request)
+                            try:
+                                text, approval = production.merge(ssh, spec, watched=ids)
+                                notice += "\n" + text
+                            except production.PreflightError as exc:
+                                notice += f"\nNo merge proposed. {exc}"
+                            notice += "\nFresh preview: /merge " + " ".join(spec["args"])
                     con.execute(
-                        "UPDATE watches SET remaining=?,misses=?,notice=?,checked=? WHERE token=?",
-                        (active, misses, notice, int(time.time()), token),
+                        "UPDATE watches SET remaining=?,misses=?,notice=?,checked=?,approval=? WHERE token=?",
+                        (active, misses, notice, int(time.time()), approval, token),
                     )
-        for token, text in con.execute(
-            "SELECT token,notice FROM watches WHERE notice IS NOT NULL"
+        for token, text, approval in con.execute(
+            "SELECT token,notice,approval FROM watches WHERE notice IS NOT NULL"
         ).fetchall():
-            if relay("/notify", {"token": token, "text": text}).get("accepted"):
+            payload = {"token": token, "text": text}
+            if approval:
+                payload["approval"] = approval
+            if relay("/notify", payload).get("accepted"):
                 con.execute("DELETE FROM watches WHERE token=?", (token,))
 
 

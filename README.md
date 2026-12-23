@@ -21,6 +21,47 @@ The worker needs an awake laptop and working SSH. It resumes from
 completion. Pending alerts retry after reconnection. The relay deduplicates
 worker retries, though Telegram itself can deliver duplicates after a crash.
 
+## Merge ROOT files with approval
+
+Send `/merge ncx_flo prod043` without a mode to suggest previews from the last
+500 lines of ~/.zsh_history on the configured cluster. Only simple standalone
+hadd commands with literal filenames and the supported wildcard patterns are
+recognized. Filtering happens remotely. Only mode names return over SSH.
+History does not establish a working directory or success. The project and
+output you supply determine the new paths. Explicit modes skip history.
+
+
+Use the parent array ID and a registered project. For example, send
+`/monitor 5156057 ncx_flo prod043 corr.root` while the production is active.
+After the usual two empty checks the notification offers Approve and Reject.
+For a finished run or an expired offer, send `/merge ncx_flo prod043 corr.root`.
+Each merge has its own single-use ten-minute approval. Plain watches are unchanged.
+
+Check the count before approving. You supply the association between the job
+and output. Every numeric subdirectory of output/prod043 contributes corr.root,
+including old tasks. Ornith checks for missing watched array directories and
+requires readable nonempty regular files. It cannot detect absent tasks that
+finished before monitoring began, failed physics processing or corrupt ROOT data.
+The manual command has no watched task list.
+
+Both commands accept `fill` for `corr.root` → `CnSn.h16.root` and
+`correlations` for `correlations.root` → `<output-directory-name>.root`.
+For example, `/merge ncx_flo prod043 correlations` writes `prod043.root`.
+These two modes explicitly flag overwrites in the approval preview.
+Other filenames produce `merged-<filename>` and refuse overwrites.
+
+Approval submits a separate four-CPU sbatch job using `hadd -j 4 -f`. Input names, sizes,
+inode numbers and timestamps are checked again before submission and at job
+startup. Keep inputs unchanged during the merge. The job publishes
+the temporary result inside the production directory only after hadd succeeds
+and the destination still matches the preview. See ornith-hadd-JOBID.log in the same
+directory and use /monitor JOBID for the merge itself.
+
+The compute environment needs Bash, GNU tools and ROOT hadd with @list support.
+If hadd is unavailable by default, set HADD_SETUP in the laptop worker.env to
+an absolute path to a trusted cluster Bash script that loads ROOT, then restart
+ornith.service. Leave this empty if ROOT is already available.
+
 ## Optional automatic updates
 
 This updates Ornith only. It trusts everyone able to push to origin/work to run
