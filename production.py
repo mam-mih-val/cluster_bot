@@ -17,7 +17,7 @@ CONFIG = Path.home() / ".config/ornith/projects.json"
 DB = Path.home() / ".local/share/ornith/approvals.db"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-ACTIONS = {"/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
+ACTIONS = {"/report", "/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
 
 
 class PreflightError(ValueError):
@@ -518,11 +518,15 @@ def handle(prompt, host, ssh):
             )
         if action == "reject":
             return "Rejected. Nothing executed.", None
+        if "report" in plan:
+            return report_handle(ssh, plan["report"][0], plan)
         if "merge" in plan:
             return merge(ssh, plan["merge"], plan["expected"])
         if "registration" in plan:
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
+    elif action == "report":
+        return report_handle(ssh, words[1:])
     elif action == "merge":
         if len(words) == 3:
             return recent_merges(ssh, words[1:]), None
@@ -772,3 +776,113 @@ def recent_merges(ssh, words):
         target = "CnSn.h16.root" if mode == "fill" else out + ".root"
         lines.append(f"\nOutput {target}\n/merge {name} {out} {mode}")
     return "\n".join(lines)
+
+
+# Owner-approved SSH reports and durable PDF delivery.
+REPORT_LIMIT = 20 * 1024 * 1024
+REPORT_CHECK = r"""
+set -euo pipefail
+umask 077
+cd -P -- "$1/output/$2"
+[[ $PWD == "$1/output/$2" ]] || exit 11
+script="$1/$3"
+[[ -f $script && $(realpath -- "$script") == "$script" ]] || exit 12
+[[ ! -e $4 && ! -L $4 ]] || exit 13
+hash=$(sha256sum -- "$script")
+if [[ -z $5 ]]; then
+    echo "${hash%% *}"
+    exit
+fi
+[[ ${hash%% *} == "$5" ]] || exit 14
+pdf=$4
+work=$PWD
+log=".ornith-report-$6.log"
+set -C
+exec 3>"$log"
+set +C
+(
+    set +u
+    if [[ -n $7 ]]; then source "$7"; fi
+    cd -P -- "$work"
+    case "$script" in
+        *.sh) timeout -k 10s 300s bash "$script" ;;
+        *.C) timeout -k 10s 300s root -l -b -q "$script" ;;
+        *) exit 1 ;;
+    esac
+) >&3 2>&1
+[[ -f $pdf && ! -L $pdf && -s $pdf && $(stat -c %s -- "$pdf") -le 20971520 ]] || exit 15
+head -c 20971521 -- "$pdf"
+"""
+
+
+def report_database():
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    con = sqlite3.connect(DB, isolation_level=None)
+    con.execute("""CREATE TABLE IF NOT EXISTS report_outbox(
+        token TEXT PRIMARY KEY, filename TEXT, data BLOB)""")
+    return con
+
+
+def report_handle(ssh, args, plan=None):
+    if len(args) != 4:
+        raise PreflightError("Use /report PROJECT OUTPUT SCRIPT.sh|MACRO.C FILE.pdf")
+    name, out, script, pdf = args
+    if not (all(re.fullmatch(NAME, w) for w in (name, out, pdf))
+            and pdf.endswith(".pdf") and script.endswith((".sh", ".C"))
+            and re.fullmatch(PATH, script)
+            and not {".", ".."} & set(script.split("/"))):
+        raise PreflightError("Check project, output, relative .sh or .C path and PDF filename.")
+    host = ssh[-1]
+    root = settings(profiles(), name, host, "")["directory"]
+    setup = os.getenv("REPORT_SETUP", "")
+    if setup and not re.fullmatch("/" + PATH, setup):
+        raise PreflightError("Set REPORT_SETUP to an absolute cluster script path.")
+    spec = [args, host, root, setup]
+    if plan and plan["report"] != spec:
+        raise PreflightError("Report configuration changed. Preview again.")
+    token = secrets.token_hex(16)
+    work = f"{root}/output/{out}"
+    if len(work) > 800:
+        raise PreflightError("Report path too long.")
+    args = ["bash", "-c", REPORT_CHECK, "ornith", root, out, script, pdf,
+            plan["hash"] if plan else "", token, setup]
+    log = f"{work}/.ornith-report-{token}.log"
+    try:
+        result = subprocess.run([*ssh, shlex.join(args)], capture_output=True,
+                                timeout=360 if plan else 30)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError(f"Report SSH error. Check {work} before retrying.")
+    if result.returncode:
+        if plan:
+            raise PreflightError(
+                f"Report failed (exit {result.returncode}). Check script changes, "
+                f"existing PDFs and log if created: {log}"
+            )
+        raise PreflightError({
+            12: "Check script path and symlinks.",
+            13: "PDF already exists. Move it before requesting a fresh report.",
+        }.get(result.returncode, "Check SSH and the production directory."))
+    if not plan:
+        value = result.stdout.decode().strip()
+        if not re.fullmatch("[a-f0-9]{64}", value):
+            raise PreflightError("Invalid script fingerprint.")
+        pending(token, {"report": spec, "hash": value})
+        runner = "bash" if script.endswith(".sh") else "root -l -b -q"
+        return (f"{host} · Direct SSH in {work}\n{runner} {root}/{script}\n"
+                f"SHA256 {value}\nSetup {setup or 'none'}\n"
+                f"Send {pdf} via Telegram? Approve trusted code only within 10 minutes."), token
+    data = result.stdout
+    if not (data.startswith(b"%PDF-") and len(data) <= REPORT_LIMIT and b"%%EOF" in data[-1024:]):
+        raise PreflightError(f"Invalid PDF or unexpected SSH output. Check {log}")
+    with closing(report_database()) as con:
+        con.execute("INSERT INTO report_outbox VALUES(?,?,?)", (token, pdf, data))
+    return f"Report finished. Queued {pdf} for Telegram. Log {log}", None
+
+
+def report_tick(relay):
+    with closing(report_database()) as con:
+        row = con.execute("SELECT * FROM report_outbox ORDER BY rowid LIMIT 1").fetchone()
+        if row:
+            token, filename, data = row
+            if relay(f"/document/{token}/{filename}", data).get("accepted"):
+                con.execute("DELETE FROM report_outbox WHERE token=?", (token,))

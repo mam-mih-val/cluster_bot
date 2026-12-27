@@ -507,6 +507,21 @@ class TestBot(unittest.TestCase):
                 stub.chmod(0o700)
                 self.assertIn(expected, worker.answer({"prompt": "/n_jobs"}, {}))
 
+    def test_report_document(self):
+        route = "/document/" + "a"*32 + "/report.pdf"
+        data = b"%PDF-1.4 fake %%EOF"
+        self.assertEqual(self.client.post(route, content=data, headers={"authorization":"bad"}).status_code, 401)
+        self.assertEqual(self.client.post(route, content=b"bad").status_code, 400)
+        with patch.dict(os.environ, OWNER_ID="7", BOT_TOKEN="dummy"), patch(
+            "relay.httpx.AsyncClient.post", new_callable=AsyncMock
+        ) as send:
+            send.return_value = relay.httpx.Response(200, json={"ok": True})
+            for _ in range(2):
+                self.assertTrue(self.client.post(route, content=data).json()["accepted"])
+            send.assert_awaited_once()
+            self.assertEqual(send.call_args.kwargs["data"]["chat_id"], "7")
+            self.assertEqual(send.call_args.kwargs["files"]["document"][1], data)
+
     @patch.object(worker, "HOST", "ncx")
     def test_monitor_delivery(self):
         self.send(1, "/monitor")

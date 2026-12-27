@@ -1,4 +1,209 @@
-# Ornith chat • v0.6
+# Ornith
+
+Telegram sends messages to a VPS relay. A Linux PC running the worker pulls
+requests over Tailscale and uses local Ollama or optional cluster SSH.
+
+- **Already have a working bot?** Start with [Worker PC](#worker-pc). Keep the existing VPS and bot.
+- **First installation?** Set up the [VPS relay](#vps-relay) once, then the [worker PC](#worker-pc).
+- [Troubleshooting](#troubleshooting) · [Automatic updates](#optional-automatic-updates) · [Cluster SSH](#optional-slurm-access)
+- [Projects](#optional-bmn-production-workflow) · [Monitoring](#watch-slurm-jobs) · [Merging](#merge-root-files-with-approval) · [PDF reports](#run-a-report-over-ssh)
+
+## Worker PC
+
+Use your normal Linux desktop account without sudo. You need Git, Python 3.12+
+at `/usr/bin/python3`, systemd user services, curl, Tailscale and Ollama.
+The relay and worker share one queue. Run **one worker at a time**. Approvals,
+monitors, project profiles, SSH settings, queued PDFs and chat history are local
+to each PC. Finish pending work before switching.
+
+### 1. Get the files on the new PC
+
+Run this from any directory. It clones the work branch if the folder is missing.
+For an existing checkout, check the remote and branch before pulling.
+
+```bash
+if [ ! -e "$HOME/cluster_bot" ]; then
+    git clone --branch work https://github.com/mam-mih-val/cluster_bot.git "$HOME/cluster_bot"
+fi
+git -C ~/cluster_bot remote get-url origin
+git -C ~/cluster_bot status -sb
+```
+
+Expect `mam-mih-val/cluster_bot`, branch `work` and no local edits. For a clean checkout run
+
+```bash
+git -C ~/cluster_bot pull --ff-only origin work
+ls ~/cluster_bot/{install-worker.sh,worker.py,production.py,monitor.py,ornith.service}
+```
+
+### 2. Check connectivity on the new PC
+
+Sign into the same [Tailscale network](https://tailscale.com/download/linux)
+and allow the new PC to reach the VPS on TCP 8765. Get the VPS address with
+`tailscale ip -4` **on the VPS**. On the new PC replace the placeholder below.
+
+```bash
+curl --noproxy '*' -fsS --max-time 10 http://100.x.y.z:8765/health
+curl -fsS http://127.0.0.1:11434/api/tags
+```
+
+Expect `{"ok":true}` from the relay and the intended model in Ollama's list.
+Try port `7777` for the custom Docker container. For standard Ollama use
+`ollama pull ornith:9b` if needed. Keep Ollama bound to localhost.
+
+### 3. Configure the new PC
+
+This preserves any existing configuration. Use the **same WORKER_TOKEN** as
+the VPS .env or the old worker. Never copy the bot token onto a worker.
+
+```bash
+mkdir -p ~/.config/ornith
+if [ ! -e ~/.config/ornith/worker.env ]; then
+    install -m 600 ~/cluster_bot/worker.env.example ~/.config/ornith/worker.env
+fi
+nano ~/.config/ornith/worker.env
+```
+
+Edit these lines using your VPS address, existing token and actual local port.
+Leave CLUSTER_HOST empty until chat works.
+
+```dotenv
+RELAY_URL=http://100.x.y.z:8765
+WORKER_TOKEN=replace_with_existing_token
+OLLAMA_URL=http://127.0.0.1:11434
+MODEL=ornith:9b
+```
+
+### 4. Stop the old PC's worker before switching
+
+Skip for a first installation. On the **old PC**, wait for /queue to empty.
+Disable its update timer first because updates can start the worker again.
+
+```bash
+systemctl --user disable --now ornith-update@worker.timer
+systemctl --user disable --now ornith.service
+```
+
+A missing timer is fine if automatic updates were never enabled.
+
+### 5. Start on the new PC
+
+```bash
+bash ~/cluster_bot/install-worker.sh
+journalctl --user -u ornith.service -n 20 --no-pager
+```
+
+Send /status, /model and a short question in Telegram. Check the logs on
+this PC too. Online status can reflect the previous worker for 75 seconds.
+After editing worker.env, run `systemctl --user restart ornith.service`.
+To switch back, repeat step 4 on the current PC and step 5 on the other one.
+Enable [automatic updates](#optional-automatic-updates) only on the active PC.
+
+For cluster access, configure [SSH](#optional-slurm-access) on this PC.
+Use /projects to check registrations. Re-register missing projects or securely
+transfer `~/.config/ornith/projects.json` from the old worker if aliases match.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| cannot stat worker.py or unit does not exist | Complete step 1, then use the absolute installer path in step 5. |
+| Failed to connect to bus | Run from a login session as the desktop user without sudo. |
+| Connection refused or timeout | Test /health from the new PC. Check the VPS container, Tailscale policy and VPN exclusions for the VPS address. |
+| /health works but worker logs HTTPError | Compare WORKER_TOKEN privately with the VPS value. An unauthenticated /poll returns 401 by design. |
+| Worker online but no model | Check the local /api/tags port and MODEL spelling, then restart ornith.service. |
+| Replies come from the wrong PC | Disable the old worker and its update timer. Both PCs consume the same queue. |
+
+## VPS relay
+
+Skip this section if your bot already has a relay. Use a Linux VPS with Git,
+Docker Engine, Compose v2, Python 3 and OpenSSL. No public web port or domain
+is needed. Keep work data out of Telegram unless your organization approves it.
+Bot chats lack end-to-end encryption. Pending text is stored in plaintext on
+the VPS. Delivered records are deleted without guaranteed secure erasure.
+
+For a fresh installation on the VPS run
+
+```bash
+git clone --branch work https://github.com/mam-mih-val/cluster_bot.git ~/cluster_bot
+cd ~/cluster_bot
+```
+
+Install [Tailscale](https://tailscale.com/download/linux) on both Linux hosts and sign in
+to the same private network. Run `tailscale ip -4` on the VPS. Use its 100.x address
+in both configuration files. Limit TCP 8765 to the laptop in Tailscale access rules.
+HTTP here relies on Tailscale encryption. Never use a public IP or 0.0.0.0.
+
+### Configure Telegram and Docker
+
+Create a dedicated bot in Telegram through @BotFather with /newbot. Send it /start.
+Use the numeric ID in your Telegram Desktop JSON export (personal information),
+or run this locally on the VPS before starting the relay to read recent sender IDs.
+Identify your own username. Never paste tokens into chat.
+
+```bash
+python3 - <<'PY'
+import getpass, json, urllib.request
+token = getpass.getpass("Bot token ")
+with urllib.request.urlopen("https://api.telegram.org/bot"+token+"/getUpdates") as r:
+    for update in json.load(r)["result"]:
+        sender = update.get("message", {}).get("from", {})
+        print(sender.get("username"), sender.get("id"))
+PY
+test -e .env || install -m 600 vps.env.example .env
+openssl rand -hex 32
+nano .env
+```
+
+Set OWNER_ID to your numeric user ID, BOT_TOKEN to the BotFather token,
+WORKER_TOKEN to the random hex value and TAILSCALE_IP to the VPS Tailscale IPv4.
+Copy only the worker token and private IP to your laptop through a secure channel.
+With Docker Engine and Compose v2 installed, run
+
+```bash
+docker compose up -d --build
+docker compose logs --tail=30
+```
+
+Send /status. Expect **Worker offline**. Use one bot poller and one relay process.
+Repeated Telegram errors can indicate another poller, a webhook or an invalid token.
+The named queue volume survives restarts. Keep it when stopping the relay.
+
+Continue with [Worker PC](#worker-pc).
+
+## Run a report over SSH
+
+Send one of these commands in the private Telegram chat.
+
+```text
+/report ncx_flo prod043 macro/Plot.C plots.pdf
+/report ncx_flo prod043 scripts/report.sh report.pdf
+```
+
+Choose a registered project, existing output directory name, project-relative
+script path and expected PDF basename. Review the preview and approve within
+ten minutes. This runs directly on the SSH login host with your account's
+permissions. Only approve trusted scripts and use lightweight workloads allowed
+on that host. The worker checks the entry script hash again on approval.
+Dependencies and setup files can change separately.
+
+Ornith starts in `<project>/output/prod043` and calls `root -l -b -q` or
+`bash` with the absolute script path. The script receives no additional
+arguments. It must create the named PDF in this directory. A Bash wrapper can
+supply arguments to a macro. Move any previous PDF first. Script runtime is
+limited to five minutes. Output and errors go to a hidden
+`.ornith-report-<id>.log` alongside the PDF.
+
+If the noninteractive SSH environment needs ROOT initialization, set
+`REPORT_SETUP` in the laptop's `~/.config/ornith/worker.env` to the absolute
+path of a trusted Bash setup file on the cluster. Restart the worker with
+`systemctl --user restart ornith.service`.
+
+After successful execution, Ornith checks the PDF header, end marker and
+20 MiB size limit. The laptop queues the PDF in approvals.db until the VPS
+confirms Telegram delivery. Failed uploads retry without rerunning the script.
+Only send data permitted on Telegram. The relay uses the configured owner chat.
+An interruption between Telegram delivery and recording success can cause a duplicate.
 
 ## Watch SLURM jobs
 
@@ -83,7 +288,7 @@ Membership in the Docker group gives root-equivalent access. If only sudo works,
 keep VPS updates manual until service access is configured. For VPS checks after
 logout, enable lingering once with sudo loginctl enable-linger "$USER".
 User timers run independently. Upgrading the relay first avoids temporary
-notification delays. If upgrading manually, follow the installation steps below.
+notification delays. If upgrading manually, follow the installation steps above.
 
 Check systemctl --user list-timers 'ornith-update*' and
 journalctl --user -u ornith-update@worker.service -n 40 (use @vps on the server).
@@ -192,7 +397,7 @@ or calibration files or manage job cancellation.
 Use only where your site allows SSH automation and sharing the returned metadata
 with Telegram and the VPS. Keep cluster credentials on the laptop. Leave
 CLUSTER_HOST blank to disable every cluster query. Upgrade both components
-using the instructions below before enabling it.
+using the installation instructions above before enabling it.
 
 Use an existing trusted OpenSSH alias, here called hpc, with HostName, User and
 any IdentityFile set in ~/.ssh/config. Confirm the host fingerprint through your
@@ -283,32 +488,7 @@ Native calls are enabled by default. For models without tool support or to skip
 the extra prompt overhead, set NATIVE_TOOLS=false in the laptop worker.env
 and restart the service. Direct commands remain available.
 
-## Upgrade from v0.1 through v0.4
-
-Wait for /queue to show zero pending. Extract the new zip on each machine.
-From the extracted directory on the **VPS**, copy the updated relay into
-the existing deployment. Keep the original Compose directory and queue volume.
-
-```bash
-install -m 644 relay.py ~/cluster_bot/relay.py
-cd ~/cluster_bot
-sudo docker compose up -d --build
-```
-
-Then from the extracted directory on the **laptop** run
-
-```bash
-install -m 644 worker.py production.py monitor.py ~/.local/share/ornith/
-systemctl --user restart ornith.service
-```
-
-Existing environment files stay in place. Check that OLLAMA_URL still points to
-http://127.0.0.1:7777 for the custom container. Standard Ollama installs use 11434.
-Send /model, ask “Remember my sample is pion-42”, then ask “Which sample?”
-and try /stats and /clear. Watch for a typing indicator followed by edits every
-two seconds during longer responses. Short responses can arrive in one message.
-
-### Settings and privacy
+## Settings and privacy
 
 The laptop stores up to five completed exchanges in plaintext at
 `~/.local/share/ornith/history.json`. /memory reports usage. /clear removes the
@@ -329,97 +509,6 @@ and restart the worker. Set HISTORY_MESSAGES=0 to disable history, after /clear.
 Set STREAMING=false for final replies only. SYSTEM_PROMPT adds style instructions.
 Keep your existing secrets private. No firewall settings are changed.
 
-
-Telegram → VPS (SQLite queue) ← laptop worker → local Ollama.
-Extract the archive on both machines and run commands from the extracted directory.
-No SSH key, domain or public web port is needed. Cluster access is optional.
-Keep work data out of Telegram unless your organization approves it.
-Bot chats lack end-to-end encryption. Pending text is stored in plaintext on the VPS.
-Delivered records are deleted, without guaranteed secure erasure.
-
-## 1. Connect the machines
-
-Install [Tailscale](https://tailscale.com/download/linux) on both Linux hosts and sign in
-to the same private network. Run `tailscale ip -4` on the VPS. Use its 100.x address
-in both configuration files. Limit TCP 8765 to the laptop in Tailscale access rules.
-HTTP here relies on Tailscale encryption. Never use a public IP or 0.0.0.0.
-
-## 2. Configure the VPS
-
-Create a dedicated bot in Telegram through @BotFather with /newbot. Send it /start.
-Use the numeric ID in your Telegram Desktop JSON export (personal information),
-or run this locally on the VPS before starting the relay to read recent sender IDs.
-Identify your own username. Never paste tokens into chat.
-
-```bash
-python3 - <<'PY'
-import getpass, json, urllib.request
-token = getpass.getpass("Bot token ")
-with urllib.request.urlopen("https://api.telegram.org/bot"+token+"/getUpdates") as r:
-    for update in json.load(r)["result"]:
-        sender = update.get("message", {}).get("from", {})
-        print(sender.get("username"), sender.get("id"))
-PY
-install -m 600 vps.env.example .env
-openssl rand -hex 32
-nano .env
-```
-
-Set OWNER_ID to your numeric user ID, BOT_TOKEN to the BotFather token,
-WORKER_TOKEN to the random hex value and TAILSCALE_IP to the VPS Tailscale IPv4.
-Copy only the worker token and private IP to your laptop through a secure channel.
-With Docker Engine and Compose v2 installed, run
-
-```bash
-docker compose up -d --build
-docker compose logs --tail=30
-```
-
-Send /status. Expect **Worker offline**. Use one bot poller and one relay process.
-Repeated Telegram errors can indicate another poller, a webhook or an invalid token.
-The named queue volume survives restarts. Keep it when stopping the relay.
-
-## 3. Configure the laptop
-
-Keep your existing Ollama container. Check that the API lists ornith:9b.
-
-```bash
-curl -fsS http://127.0.0.1:7777/api/tags
-```
-
-If unavailable, check Docker port mappings. Publish the container port to
-`127.0.0.1:7777:11434` in the existing deployment, preserving the model volume.
-Do not expose Ollama publicly. Use Python 3.12 and run as your normal desktop user.
-
-```bash
-mkdir -p ~/.config/ornith ~/.local/share/ornith ~/.config/systemd/user
-install -m 600 worker.env.example ~/.config/ornith/worker.env
-nano ~/.config/ornith/worker.env
-```
-
-Replace the placeholder IP in RELAY_URL and fill WORKER_TOKEN with the same hex value.
-
-```bash
-install -m 644 worker.py production.py monitor.py ~/.local/share/ornith/
-install -m 644 ornith.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now ornith.service
-journalctl --user -u ornith.service -n 20
-```
-
-## 4. Check the round trip
-
-Send /status again. **Online** means the worker checked in within 75 seconds.
-Send “What is 7 times 8?” to verify inference. Stop the worker with
-`systemctl --user stop ornith.service`, send another question, then use /queue.
-Run `systemctl --user start ornith.service` and check that the reply arrives.
-After configuration edits use `systemctl --user restart ornith.service`.
-
-Up to 25 pending questions are kept until answered
-or cleared with /cancel. A dropped worker's request becomes eligible for retry after
-10 minutes. A delivery interrupted after Telegram accepts a reply can produce duplicates.
-Keep the laptop awake and logged in when away. Locking the screen is fine.
-The laptop needs no inbound ports. The VPS cannot run inference on its own.
 
 ## Development
 

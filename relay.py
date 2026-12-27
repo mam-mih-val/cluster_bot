@@ -9,7 +9,7 @@ import time
 from contextlib import asynccontextmanager, closing
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
 
 
@@ -20,6 +20,7 @@ def db():
 def initialize():
     with closing(db()) as con:
         con.executescript("""
+        CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS state (
             id INTEGER PRIMARY KEY, cursor INTEGER, seen INTEGER);
@@ -71,7 +72,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -98,6 +99,7 @@ def ingest(update, owner):
                 "/pull",
                 "/submit",
                 "/unhealthy",
+                "/report",
                 "/merge",
                 "/monitor",
                 "/monitors",
@@ -357,3 +359,39 @@ async def notify(item: Notice, authorization: str = Header("")):
 async def health():
     state()
     return {"ok": True}
+
+
+document_lock = asyncio.Lock()
+
+
+@app.post("/document/{token}/{filename}")
+async def document(token: str, filename: str, request: Request,
+                   authorization: str = Header("")):
+    authorize(authorization)
+    if not (re.fullmatch("[a-f0-9]{32}", token)
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,74}\.pdf", filename)):
+        raise HTTPException(400, "Invalid document metadata")
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > 20 * 1024 * 1024:
+            raise HTTPException(413, "PDF too large")
+        data.extend(chunk)
+    if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
+        raise HTTPException(400, "Invalid PDF")
+    async with document_lock:
+        with closing(db()) as con:
+            if con.execute("SELECT 1 FROM documents WHERE token=?", (token,)).fetchone():
+                return {"accepted": True}
+            url = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/sendDocument"
+            try:
+                async with httpx.AsyncClient(timeout=100) as client:
+                    response = await client.post(
+                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": "Ornith report"},
+                        files={"document": (filename, bytes(data), "application/pdf")},
+                    )
+                if not response.is_success or not response.json().get("ok"):
+                    raise HTTPException(502, "Telegram rejected report")
+            except (httpx.HTTPError, ValueError):
+                raise HTTPException(502, "Telegram upload failed") from None
+            con.execute("INSERT INTO documents VALUES(?)", (token,))
+    return {"accepted": True}

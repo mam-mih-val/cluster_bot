@@ -127,3 +127,47 @@ class MergeTests(unittest.TestCase):
             self.assertFalse((self.out / "batch.sh").exists())
             history.write_text("hadd -f old.root */correlations.root\n" + "pwd\n"*500)
             self.assertIn("No recognized", self.handle("/merge flo run")[0])
+
+    def test_report_delivery(self):
+        root = self.out.parents[1]
+        script = root / "plot.sh"
+        script.write_text("echo '%PDF-1.4 fake %%EOF' > plot.pdf")
+        command = "/report flo run plot.sh plot.pdf"
+        preview, token = self.handle(command)
+        self.assertIn(f"Direct SSH in {self.out}\nbash {script}", preview)
+        self.assertIn("plot.pdf", preview)
+        self.assertFalse((self.out / "batch.sh").exists())
+        script.write_text(script.read_text() + "\n")
+        with self.assertRaises(prod.PreflightError):
+            self.handle("/approve " + token)
+        _, token = self.handle(command)
+        self.assertIn("Queued", self.handle("/approve " + token)[0])
+        self.assertFalse((self.out / "batch.sh").exists())
+        with self.assertRaises(prod.PreflightError):
+            self.handle(command)
+        calls = []
+
+        def send(route, data):
+            calls.append((route, data))
+            return {"accepted": len(calls) == 2}
+
+        for _ in range(3):
+            prod.report_tick(send)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
+        self.assertRegex(calls[0][0], r"^/document/[0-9a-f]{32}/plot.pdf$")
+        self.assertEqual(calls[0][1], (self.out / "plot.pdf").read_bytes())
+
+    def test_root_report_failure(self):
+        root = self.out.parents[1]
+        (root / "Plot.C").touch()
+        fake = root / "root"
+        fake.write_text('#!/bin/bash\necho "$@" > flags\necho bad > report.pdf\n')
+        fake.chmod(0o700)
+        _, token = self.handle("/report flo run Plot.C report.pdf")
+        with self.assertRaises(prod.PreflightError):
+            self.handle("/approve " + token)
+        self.assertIn("-l -b -q", (self.out / "flags").read_text())
+        prod.report_tick(lambda *args: self.fail("Invalid PDF sent"))
+        with self.assertRaises(prod.PreflightError):
+            self.handle("/report flo run ../Plot.C r.pdf")

@@ -22,11 +22,12 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def post(url, data, token=None):
-    headers = {"Content-Type": "application/json"}
+    pdf = isinstance(data, bytes)
+    headers = {"Content-Type": "application/pdf" if pdf else "application/json"}
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(url, json.dumps(data).encode(), headers)
-    with opener.open(req, timeout=15 if token else 360) as response:
+    req = urllib.request.Request(url, data if pdf else json.dumps(data).encode(), headers)
+    with opener.open(req, timeout=150 if pdf else 15 if token else 360) as response:
         return json.load(response)
 
 
@@ -632,8 +633,18 @@ def process(job):
         return
 
 
+def deliver_reports():
+    while True:
+        try:
+            production.report_tick(relay)
+        except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
+            print("Report retry", type(exc).__name__, flush=True)
+        time.sleep(10)
+
+
 def main():
     os.umask(0o077)
+    threading.Thread(target=deliver_reports, daemon=True).start()
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(
             target=monitor.loop, args=([*ssh_args(), HOST], relay), daemon=True
