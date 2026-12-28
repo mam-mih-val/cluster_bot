@@ -253,6 +253,20 @@ class Assistants(unittest.TestCase):
             self.assertEqual(api.call_count, 1)
             self.assertNotIn("attendees",api.call_args.args[2])
 
+    def test_background_reminders_leave_mail_alone(self):
+        with self.con:
+            self.con.execute("INSERT INTO tasks(source,title,state) VALUES('gmail:a','Draft','suggested')")
+        send = Mock()
+        with (patch.object(secretary, "TOKEN", personal.DB),
+              patch.object(secretary.threading, "Thread") as thread,
+              patch.object(secretary, "api", return_value={"items": []}) as api,
+              patch.object(secretary.time, "sleep", side_effect=StopIteration),
+              self.assertRaises(StopIteration)):
+            secretary.loop(send)
+        thread.assert_not_called()
+        send.assert_not_called()
+        self.assertEqual([call.args[0] for call in api.call_args_list], [secretary.EVENTS])
+
     def test_reminders(self):
         self.run_cmd("/task 2099-03-04 10:00 Send draft")
         now = secretary.stamp("2099-03-04 09:55")

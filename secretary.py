@@ -257,14 +257,12 @@ def scan(con, ask=None):
         return None
     try:
         con.execute("CREATE TABLE IF NOT EXISTS mail_seen(source TEXT PRIMARY KEY)")
-        con.execute("CREATE TABLE IF NOT EXISTS mail_retry(source TEXT PRIMARY KEY, after_ts INTEGER)")
         ids = []
         for mid in recent():
             source = "gmail:" + mid
             seen = con.execute("""SELECT 1 FROM mail_seen WHERE source=?
-                UNION ALL SELECT 1 FROM tasks WHERE source=?
-                UNION ALL SELECT 1 FROM mail_retry WHERE source=? AND after_ts>?""",
-                (source, source, source, time.time())).fetchone()
+                UNION ALL SELECT 1 FROM tasks WHERE source=?""",
+                (source, source)).fetchone()
             if not seen:
                 ids.append(mid)
         added = []
@@ -274,14 +272,9 @@ def scan(con, ask=None):
                 text = msg["subject"] + " " + msg["text"]
                 if not re.search(r"\b(?:due|deadline|please|meeting|appointment|rsvp|submit|"
                                  r"срок|встреча|дедлайн|прошу|пришлите)\b", text, re.I):
-                    # Avoid downloading unchanged mail every five minutes during an outage.
-                    with con:
-                        con.execute("INSERT OR REPLACE INTO mail_retry VALUES(?,?)",
-                                    (source, int(time.time()) + 3600))
                     continue
                 items = [(msg["subject"], suggested_time(text))]
             with con:
-                con.execute("DELETE FROM mail_retry WHERE source=?", (source,))
                 con.execute("INSERT OR IGNORE INTO mail_seen VALUES(?)", (source,))
                 for index, (title, due) in enumerate(items):
                     key = source if not index else f"{source}:{index}"
@@ -447,19 +440,7 @@ def calendar_reminders(con, relay, now):
         notify(con, relay, f"meeting:{event}:{ts}:{phase}", f"Meeting {phase} · {local(ts)} · {title}")
 
 
-def mail_loop(ask):
-    while True:
-        try:
-            if TOKEN.exists():
-                with closing(personal.database()) as con:
-                    scan(con, ask)
-        except Exception as exc:
-            print("Mail check failed", type(exc).__name__, flush=True)
-        time.sleep(300)
-
-
-def loop(relay, ask=None):
-    threading.Thread(target=mail_loop, args=(ask,), daemon=True).start()
+def loop(relay):
     while True:
         now = int(time.time())
         try:
@@ -470,15 +451,6 @@ def loop(relay, ask=None):
                         calendar_reminders(con, relay, now)
                     except Exception as exc:
                         print("Calendar check failed", type(exc).__name__, flush=True)
-                    pending = [r[0] for r in con.execute("""SELECT id FROM tasks WHERE state='suggested'
-                        AND NOT EXISTS(SELECT 1 FROM reminders WHERE key='mail:' || tasks.id) ORDER BY id""")]
-                    if pending:
-                        key = f"mail:{pending[0]}"
-                        notify(con, relay, key, f"{len(pending)} new Gmail suggestions. Review with /tasks.")
-                        if con.execute("SELECT 1 FROM reminders WHERE key=?", (key,)).fetchone():
-                            with con:
-                                con.executemany("INSERT OR IGNORE INTO reminders VALUES(?)",
-                                                ((f"mail:{i}",) for i in pending[1:]))
         except Exception as exc:
             print("Secretary check failed", type(exc).__name__, flush=True)
         time.sleep(60)

@@ -519,8 +519,8 @@ chmod 600 ~/.config/ornith/google-client.json
    to manage events on calendars you own. Jane uses the primary calendar.
    The worker stores the refresh token in `~/.config/ornith/google-token.json`.
    Reconnect if Google expires the grant.
-5. Jane checks the latest 100 received messages when the worker starts and
-   waits five minutes between scans. No Gmail label or filter is required.
+5. Jane checks up to 100 recent messages only when you ask. She sends no
+   automatic Gmail alerts. No Gmail label or filter is required.
    Read, unread and archived messages qualify. Sent messages, drafts,
    chats, spam and trash are excluded.
 6. Review suggestions with `/tasks`. Compare the title and time with the
@@ -543,7 +543,7 @@ Jane checks that each AI suggestion quotes text from its message and can
 extract several tasks per email. She looks for a single explicit date in
 that passage. Dates without times default to 09:00. For ambiguous times
 or time zones, specify the correct time in `/schedule`. If AI parsing fails,
-the automatic scan uses keyword and date checks. On-demand reviews flag
+the `/mail` scan uses keyword and date checks. On-demand reviews flag
 incomplete results. To disconnect, revoke access in your Google account
 and remove the local token file.
 

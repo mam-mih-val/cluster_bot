@@ -812,7 +812,7 @@ def deliver_reports():
 
 def main():
     os.umask(0o077)
-    threading.Thread(target=secretary.loop, args=(relay, personal_model), daemon=True).start()
+    threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
     threading.Thread(target=deliver_reports, daemon=True).start()
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(target=production.chain_loop, args=([*ssh_args(), HOST],), daemon=True).start()
