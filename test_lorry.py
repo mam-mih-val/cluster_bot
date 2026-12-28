@@ -74,6 +74,6 @@ class Lorry(unittest.TestCase):
         for response in ('{"categories":["transfer"]}', 'bad'):
             self.ask.return_value = response
             self.assertEqual(lorry.categorize(["Foo"], self.ask), {})
-        with patch.object(worker,"URL","https://external.example"), patch.object(worker,"post") as post:
-            self.assertEqual(worker.finance_model("x", {}, False), "")
+        with patch.object(worker,"URL","https://external.example"), patch.object(worker.urllib.request,"build_opener") as post:
+            self.assertEqual(worker.personal_model("x", {}, False), "")
             post.assert_not_called()

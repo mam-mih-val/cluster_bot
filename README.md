@@ -309,13 +309,12 @@ approval previews directly.
 
 For general advice, try `/jane Help me break a big project into three steps`.
 Austin and Jane use local Ollama without saving named chat history.
-Jane cannot look up personal records in free-form chat. Use the commands
-or the specific phrases above. Do not paste account details or private mail
+Ask “Jane, did I miss anything?” for a Gmail review. Do not paste account details or private mail
 into chat. Regular chat without a name still uses Ornith.
 
 ## Accountant and secretary
 
-Both assistants run on the worker PC. They work without Ollama and SSH.
+Both assistants run on the worker PC. Basic commands work without Ollama and SSH.
 Send `/accountant` or `/secretary` for examples. Use the commands below so
 you can work directly with saved records. See Lorry’s model access below.
 
@@ -453,6 +452,21 @@ accounts and currencies until you change them. Lorry keeps the last eight
 finance exchanges on the worker. Send `Lorry, forget me` to clear that history
 and those choices. Entries and budget limits stay in place.
 
+**Learning statement layouts.** Lorry tries the built-in readers first.
+For an unfamiliar table in a Telegram upload, local Ollama can map candidate
+column headings to positions. Lorry masks digits in the headings. Python
+checks the positions, reads each transaction and compares gross credits and
+debits with recognized statement totals before excluding transfers. The
+supported totals include Alfa's Поступления and Расходы, Total credits and
+Total debits. A mismatch cancels the import. Check the amount columns and
+the statement period before retrying.
+
+Lorry saves successful mappings by account, currency, format and header
+fingerprint on the worker. Check the inferred column numbers in the receipt.
+If totals are missing, verify the import with `/entries`. AI mapping can
+make mistakes. Dates, amounts and PDF text still need to meet the reader
+requirements above. Rename ambiguous columns in a copy if needed.
+
 Telegram imports use local Ollama to classify up to 40 unfamiliar purchase
 labels per statement. Lorry masks digits and sends up to 64 characters per
 label. The model can see merchant names. Python reads amounts and dates.
@@ -474,7 +488,9 @@ alarm. A sleeping PC can miss meetings.
 | `/tasks` or `/tasks 2` | Show open tasks, calendar tasks and email suggestions by page. |
 | `/done 3` | Complete a task and stop its local reminders. |
 | `/dismiss 4` | Hide an unwanted suggestion. |
-| `/mail` | Check the Gmail label now. |
+| `/mail` | Check the latest 100 received Gmail messages for new tasks. |
+| `/mail review` | Review recent requests, meetings and deadlines without changing tasks. |
+| `/mail travel` | Look for travel messages. Replace travel with a topic or question. |
 | `/schedule 3` | Confirm the displayed task time and create a private 30-minute event on your primary Google Calendar. |
 | `/schedule 3 2027-01-15 15:30` | Confirm a different time and create the event immediately. |
 | `/agenda` | Show up to 20 Google events for the next seven days. |
@@ -500,22 +516,36 @@ chmod 600 ~/.config/ornith/google-client.json
 ```
 
 4. Review the permissions. Google grants read access to Gmail and permission
-   to manage events on calendars you own. Ornith queries only messages with
-   the label `Ornith` from the last 30 days and uses the primary calendar.
+   to manage events on calendars you own. Jane uses the primary calendar.
    The worker stores the refresh token in `~/.config/ornith/google-token.json`.
    Reconnect if Google expires the grant.
-5. Create the Gmail label **Ornith**. Apply it manually or with a Gmail
-   filter. The worker checks every five minutes and imports up to 20 new
-   suggestions per scan. Each labelled email becomes one suggestion.
-6. Read the suggestion with `/tasks`. Check the subject and time against the
+5. Jane checks the latest 100 received messages when the worker starts and
+   waits five minutes between scans. No Gmail label or filter is required.
+   Read, unread and archived messages qualify. Sent messages, drafts,
+   chats, spam and trash are excluded.
+6. Review suggestions with `/tasks`. Compare the title and time with the
    original message. Only `/schedule` creates an event. No guests are invited.
 
-The worker looks for one date in the subject and plain text or snippet.
-Examples include `2027-01-15 14:00`, `15.01.2027` and `January 15, 2027 at 2 PM`.
-A date without a time defaults to 09:00. Check time zones yourself.
-For missing or ambiguous dates, give the time in `/schedule`.
-Email bodies are not saved in the local task database. To disconnect,
-revoke access in your Google account and remove the local token file.
+Ask `Jane, did I miss anything?` or `Jane, any emails about the meeting?`
+to review the current 100 messages again. Reviews are read-only and show
+up to 15 matches. Jane cannot tell whether you already replied from this
+view. Narrow the topic with `/mail TOPIC`.
+
+The worker reads plain text or a Gmail snippet. It sends the sender, subject,
+receipt time, unread status and up to 800 characters of text per message to
+local Ollama in batches. Use a trusted local model. Jane skips attachments.
+Long messages, HTML-only mail and ambiguous requests can be missed.
+Telegram and the VPS can see subjects and task titles in replies.
+Jane stores message IDs and suggested tasks on the worker. She does not
+save message bodies or change Gmail read status.
+
+Jane checks that each AI suggestion quotes text from its message and can
+extract several tasks per email. She looks for a single explicit date in
+that passage. Dates without times default to 09:00. For ambiguous times
+or time zones, specify the correct time in `/schedule`. If AI parsing fails,
+the automatic scan uses keyword and date checks. On-demand reviews flag
+incomplete results. To disconnect, revoke access in your Google account
+and remove the local token file.
 
 ## Settings and privacy
 

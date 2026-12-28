@@ -421,14 +421,14 @@ VOICES = {
         "You're Jane, a cheerful, sharp and considerate secretary. Sound warm and lively. "
         "When work piles up, acknowledge it and suggest one manageable next step. "
         "Celebrate real progress, avoid pet names and use emojis sparingly. "
-        "You cannot see tasks, mail or calendar records in chat. Suggest /tasks, /mail or "
+        "This chat has no records attached. Suggest /tasks, /mail review or "
         "/agenda for live information. Only /schedule ID creates a calendar entry."
     ),
 }
 INTRO = {
     "Austin": "How’s the craic? Give me the bloody awkward jobs. Try /jobs, /failed or /projects.",
     "Lorry": "Every penny gets a line in my books. Try /accountant for statements and budgets.",
-    "Jane": "Hello! ✨ Let’s make the day a little easier. Try /tasks or /agenda.",
+    "Jane": "Hello! ✨ Let’s make the day a little easier. Try /tasks, /agenda or ask “Did I miss anything in Gmail?”",
 }
 
 
@@ -436,7 +436,8 @@ def route_voice(prompt):
     """Resolve an address before command dispatch. Never reinterpret generated text."""
     if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
         return "Lorry", prompt[1:]
-    prompt = re.sub(r"^(?:so|hey|hi|ok(?:ay)?)[,\s]+(?=lorry[:,])", "", prompt, flags=re.I)
+    prompt = re.sub(r"^(?:so|hey|hi|ok(?:ay)?)[,\s]+(?=(?:lorry|jane)[:,])", "", prompt, flags=re.I)
+    prompt = re.sub(r"^jane\s+", "Jane, ", prompt, flags=re.I)
     match = re.fullmatch(r"(?:/(austin|lorry|jane)\b|(austin|lorry|jane)(?:[:,]|$))\s*(.*)",
                          prompt, re.I | re.S)
     voice = None
@@ -458,6 +459,10 @@ def route_voice(prompt):
                 r"(?:(?:can|could|would) you )?(?:please )?check (?:my |the )?(?:e-?mails?|mail|inbox)(?:,? please)?",
                 phrase):
             phrase = "check my mail"
+        if voice == "Jane" and phrase != "check my mail" and re.search(
+                r"\b(?:miss(?:ed|ing)?|e-?mails?|mail(?:box)?|inbox|gmail|unread|correspondence|"
+                r"replied|replies|пропустил[аи]?|почт\w*|писем|письм\w*)\b", phrase):
+            return "Jane", "/mail " + prompt
         prompt = shortcuts.get(voice, {}).get(phrase, prompt)
         month = re.fullmatch(r"(?:show my spending|how did i do) (?:in|for) (\d{4}-\d{2}) ([a-z]{3})", phrase)
         if voice == "Lorry" and month:
@@ -678,8 +683,15 @@ def answer(job, data):
     return reply
 
 
-def finance_model(system, data, structured):
-    # Never send ledger context to a configured remote Ollama server.
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def personal_model(system, data, structured):
+    # Private prompts have no tool access, proxies or HTTP redirects.
+    if MODEL.lower().endswith((":cloud", "-cloud")):
+        return ""
     if not re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", URL):
         return ""
     payload = {"model": MODEL, "stream": False, "think": False,
@@ -689,7 +701,11 @@ def finance_model(system, data, structured):
     if structured:
         payload["format"] = "json"
     try:
-        result = post(URL + "/api/chat", payload)["message"]["content"]
+        request = urllib.request.Request(URL + "/api/chat", json.dumps(payload).encode(),
+                                         {"Content-Type": "application/json"})
+        client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        with client.open(request, timeout=60) as response:
+            result = json.load(response)["message"]["content"]
         return result.strip() if isinstance(result, str) else ""
     except (OSError, ValueError, TypeError, KeyError, HTTPException):
         return ""
@@ -712,11 +728,11 @@ def process(job):
                     if words[0] == "/statement":
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
-                            lambda labels: lorry.categorize(labels, finance_model))
+                            lambda labels: lorry.categorize(labels, personal_model), personal_model)
                     elif words[0] not in personal.COMMANDS:
-                        reply = lorry.answer(con, job["prompt"], job["id"], finance_model)
+                        reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:
-                        reply = secretary.handle(con, words, job["id"])
+                        reply = secretary.handle(con, words, job["id"], personal_model)
             except personal.InputError as exc:
                 reply = str(exc)
             except Exception as exc:
@@ -796,7 +812,7 @@ def deliver_reports():
 
 def main():
     os.umask(0o077)
-    threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
+    threading.Thread(target=secretary.loop, args=(relay, personal_model), daemon=True).start()
     threading.Thread(target=deliver_reports, daemon=True).start()
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(target=production.chain_loop, args=([*ssh_args(), HOST],), daemon=True).start()
