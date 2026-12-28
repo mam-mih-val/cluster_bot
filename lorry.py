@@ -2,15 +2,236 @@
 import io
 import json
 import re
-from collections import Counter
+from calendar import monthrange
+from collections import Counter, defaultdict
+from contextlib import closing
+from decimal import Decimal
 from datetime import date
 from hashlib import sha256
+from statistics import median_low
 
-import production
-from personal import RULES, closing, fmt
-
-DEFAULT_NEEDS = {"housing", "utilities", "health", "groceries", "transport"}
+RULES = {
+    "groceries": "grocery|groceries|supermarket|aldi|lidl|walmart|пятёроч|пятероч|магнит|перекрёст|продукт",
+    "dining": "restaurant|coffee|cafe|pizza|doordash|uber eats|кафе|ресторан|кофе|доставка еды",
+    "transport": "metro|train|taxi|uber|lyft|bus fare|fuel|транспорт|такси|метро|азс",
+    "housing": "rent|mortgage|аренда|ипотека",
+    "utilities": "utility|utilities|electric|internet|phone bill|связь|жкх|интернет",
+    "health": "pharmacy|hospital|clinic|аптек|здоровье",
+    "education": "tuition|school|university|textbook|обучение|образование",
+    "subscriptions": "subscription|spotify|netflix|подписк",
+    "shopping": "shopping|amazon|ozon|wildberries|одежда",
+    "fees": "bank fee|service charge|комиссия",
+    "entertainment": "cinema|theater|concert|кино|развлеч",
+}
 CATEGORIES = set(RULES) | {"other"}
+DEFAULT_NEEDS = {"housing", "utilities", "health", "groceries", "transport"}
+BILLS = {"housing", "utilities", "subscriptions", "fees"}
+
+
+def fmt(n):
+    return f"{Decimal(n) / 100:,.2f}"
+
+
+def merchant(text):
+    text = " ".join(text.casefold().split())
+    # Alfa prepends card digits and a transaction date. Keep only the merchant,
+    # leaving different outlets distinct and the original ledger description intact.
+    match = re.search(r"место совершения операции:\s*(.+?),\s*mcc:\s*\d{4}\b", text)
+    if match:
+        place = match[1].split("/", 2)[-1].strip()
+        if place:
+            text = place
+    text = re.sub(r"\s+операция по карте\s+\*+\d+\.?$", "", text)
+    return re.sub(r"\s+(?:(?:ref|order|invoice|заказ|сч[её]т)\s*[:#№-]?\s*|[#№])\d+$", "", text)
+
+
+def label(text):
+    text = re.sub(r"\S+@\S+|\+?\d[\d ()-]{8,}\d", "…", text)
+    return re.sub(r"\d{4,}", "…", text)[:48]
+
+
+def merchant_rules(con, currency):
+    return {(a, m): (c, kind) for a, m, c, kind in con.execute(
+        "SELECT account,merchant,category,kind FROM merchant_rules WHERE currency=?", (currency,))}
+
+
+def debits(con, currency, since="", until="9999-12", account=None):
+    rows = con.execute("""SELECT e.id,day,account,description,-cents AS cost,category,s.source
+        FROM entries e LEFT JOIN entry_sources s ON s.entry_id=e.id
+        WHERE currency=? AND cents<0 AND category!='transfer'
+        AND substr(day,1,7) BETWEEN ? AND ? AND (? IS NULL OR account=?)
+        ORDER BY day,id""", (currency, since, until, account, account))
+    grouped = defaultdict(list)
+    for row in rows:
+        grouped[row["account"], merchant(row["description"])].append(row)
+    return grouped
+
+
+def last_two_consecutive(months):
+    numbers = sorted({int(m[:4])*12 + int(m[5:7]) for m in months})
+    return len(numbers) >= 2 and numbers[-1] - numbers[-2] == 1
+
+
+def unclear(rows):
+    return (any(r["source"] == "guess" or r["category"] == "other" for r in rows)
+            or len({r["category"] for r in rows}) > 1)
+
+
+def review(con, currency=None, account=None):
+    """Show a single unresolved merchant. Its entry ID remains valid across restarts."""
+    pending = []
+    currencies = [currency] if currency else [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries")]
+    for cur in currencies:
+        saved = merchant_rules(con, cur)
+        for key, rows in debits(con, cur, account=account).items():
+            if key in saved:
+                continue
+            rows = [r for r in rows if r["source"] != "manual"]
+            months = {r["day"][:7] for r in rows}
+            if not last_two_consecutive(months) or not unclear(rows):
+                continue
+            average = sum(r["cost"] for r in rows) // len(months)
+            pending.append((average, cur, rows[-1]["id"], key, len(months)))
+    if not pending:
+        return ""
+    amount, cur, entry, (name, text), count = max(pending, key=lambda p: (p[1], p[0]))
+    return (f"How should I classify “{label(text)}” on {name}? "
+            f"About {fmt(amount)} {cur}/month in {count} months.\n"
+            f"Reply /classify {entry} CATEGORY TYPE for matching charges on this account. "
+            "Or tap Reply and type a category and type, e.g. utilities bill or groceries essential. "
+            "Types: bill, essential, flexible. Use /classify for categories or /recurring to review later.")
+
+
+def remember_charge(con, entry, category, kind):
+    row = con.execute("SELECT * FROM entries WHERE id=? AND cents<0", (entry,)).fetchone()
+    if not row:
+        return None
+    cur, account = row["currency"], row["account"]
+    key = merchant(row["description"])
+    with con:
+        con.execute("INSERT OR REPLACE INTO merchant_rules VALUES(?,?,?,?,?)",
+                    (cur, account, key, category, kind))
+        matches = [r[0] for r in con.execute("""SELECT id,description FROM entries
+            WHERE currency=? AND account=? AND cents<0 AND id NOT IN
+            (SELECT entry_id FROM entry_sources WHERE source='manual')""", (cur, account))
+                   if merchant(r[1]) == key]
+        con.executemany("UPDATE entries SET category=? WHERE id=?", ((category, i) for i in matches))
+        con.executemany("DELETE FROM entry_sources WHERE entry_id=?", ((i,) for i in matches))
+    choice = category if category == "transfer" else f"{category} · {kind}"
+    return f"Remembered {label(key)} on {account} ({cur}) as {choice}. Updated {len(matches)} charges."
+
+
+def monthly(con, currency, now=None, limit=6, compact=False):
+    now = now or date.today().isoformat()[:7]
+    history = con.execute("""SELECT substr(day,1,7) AS month,
+        sum(CASE WHEN cents>0 AND category!='refund' THEN cents ELSE 0 END)
+        FROM entries WHERE currency=? AND category!='transfer' AND substr(day,1,7)<?
+        GROUP BY month ORDER BY month DESC LIMIT ?""", (currency, now, limit)).fetchall()
+    if not history:
+        if compact:
+            return ""
+        return "I need a previous month of statements to estimate bills and free money."
+    n = len(history)
+    newest, oldest = history[0][0], history[-1][0]
+    latest_by_account = dict(con.execute("""SELECT account,max(substr(day,1,7)) FROM entries
+        WHERE currency=? AND substr(day,1,7)<? AND category!='transfer' GROUP BY account""",
+        (currency, now)))
+    income = (sum(r[1] for r in history) + n//2) // n
+    prefs = dict(con.execute("SELECT category,essential FROM needs"))
+    saved = merchant_rules(con, currency)
+    daily, paid = Counter(), Counter()
+    spent = bills = uncertain = 0
+    details = []
+
+    def everyday(row, kind=None):
+        category = row["category"]
+        if kind == "essential" or (not kind and prefs.get(category, category in DEFAULT_NEEDS)):
+            target = paid if row["day"][:7] == now else daily
+            target[category] += row["cost"]
+
+    for key, rows in debits(con, currency, oldest, now).items():
+        rule = saved.get(key)
+        kind = rule[1] if rule else None
+        past, posted = [], []
+        current = 0
+        for row in rows:
+            this_month = row["day"][:7] == now
+            if this_month:
+                spent += row["cost"]
+            if rule and row["source"] == "manual" and row["category"] != rule[0]:
+                # A one-off correction must not mark a different bill as paid.
+                everyday(row)
+            elif this_month:
+                posted.append(row)
+                current += row["cost"]
+            else:
+                past.append(row)
+        if not past:
+            for row in posted:
+                everyday(row, kind)
+            continue
+        totals = Counter()
+        for r in past:
+            totals[r["day"][:7]] += r["cost"]
+        cat = past[-1]["category"]
+        last_seen = latest_by_account.get(key[0]) in totals
+        active = last_seen and last_two_consecutive([*totals, now] if posted else totals)
+        regular = active and len(past) == len(totals)
+        unknown = not rule and unclear(past)
+        fixed = regular and max(totals.values())*100 <= min(totals.values())*115
+        is_bill = (kind == "bill" and last_seen) or (
+            not kind and regular and not unknown and cat in BILLS and prefs.get(cat, True))
+        if is_bill or (unknown and fixed):
+            typical = (sum(totals.values()) + len(totals)//2) // len(totals)
+            # A posted payment replaces the estimate, even when the bill varied.
+            due = 0 if current else typical
+            if unknown:
+                uncertain += due
+            else:
+                bills += due
+            day = median_low([int(r["day"][-2:]) for r in past])
+            day = min(day, monthrange(int(now[:4]), int(now[5:]))[1])
+            status = f"paid {fmt(current)}" if current else f"reserve {fmt(due)}"
+            prefix = "Unconfirmed" if unknown else cat.title()
+            details.append((bool(current), day, f"~{now}-{day:02} · {prefix} · {label(key[1])} ({key[0]}) · {status}"))
+            continue
+        for row in past + posted:
+            everyday(row, kind)
+
+    typical_needs = {k: (v + n//2)//n for k, v in daily.items()}
+    reserved = sum(max(0, cost-paid[k]) for k, cost in typical_needs.items())
+    budget = con.execute("SELECT cents FROM budgets WHERE currency=? AND month=?", (currency, now)).fetchone()
+    lines = [f"Forecast · {now} · {currency} · {n} past months ({oldest} to {newest})",
+             f"Average income excluding refunds {fmt(income)} · Already spent {fmt(spent)}",
+             f"Estimated bills still to cover {fmt(bills)}"]
+    lines.extend(text for _, _, text in sorted(details)[:8])
+    if len(details) > 8:
+        lines.append(f"Plus {len(details)-8} more charges included in totals.")
+    if uncertain:
+        lines.append(f"Also reserved for unconfirmed charges {fmt(uncertain)} · /recurring {currency}")
+    lines.append(f"Everyday necessities · typical {fmt(sum(typical_needs.values()))} · still needed {fmt(reserved)}")
+    if typical_needs:
+        lines.append(", ".join(f"{k} {fmt(v)}" for k, v in sorted(typical_needs.items())))
+    if budget:
+        lines.append(f"Monthly spending limit {fmt(budget[0])}")
+    base = income
+    if budget:
+        base = min(income, budget[0]) if income else budget[0]
+    if base:
+        left = base - spent - bills - reserved - uncertain
+        heading = "Estimated free money" if income else "Room in budget (no income history)"
+        conclusion = (heading if left >= 0 else "Estimated shortfall") + f" · {fmt(abs(left))} {currency}"
+    else:
+        conclusion = "No income history or spending limit. I can’t estimate free money yet."
+    if compact:
+        return (f"{now} estimate · Spent {fmt(spent)} · Reserve {fmt(bills+uncertain)} for bills "
+                f"and {fmt(reserved)} for necessities. {conclusion}")
+    lines.append(conclusion)
+    if not con.execute("SELECT 1 FROM entries WHERE currency=? AND substr(day,1,7)=? LIMIT 1",
+                       (currency, now)).fetchone():
+        lines.append("No entries for this month yet. This is a full-month plan.")
+    lines.append("Based on imported entries. Check partial months, transfers and payment dates.")
+    return "\n".join(lines)
 
 
 def categorize(labels, ask):
@@ -28,6 +249,7 @@ def categorize(labels, ask):
 
 
 def chart(job, currency, months, spending, groups):
+    import production
     try:
         from matplotlib.figure import Figure
         from matplotlib.ticker import FuncFormatter
@@ -64,14 +286,14 @@ def chart(job, currency, months, spending, groups):
 def answer(con, question, job, ask):
     q = question.lower().strip().rstrip(".!?")
     con.executescript("""
-        CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
         CREATE TABLE IF NOT EXISTS finance_chat(id INTEGER PRIMARY KEY, question TEXT, reply TEXT);
     """)
     if q == "forget me":
         with con:
             con.execute("DELETE FROM needs")
+            con.execute("DELETE FROM merchant_rules")
             con.execute("DELETE FROM finance_chat")
-        return "Cleared my conversation and category preferences. Entries and limits are unchanged."
+        return "Cleared my conversation, merchant rules and category preferences. Entries and limits are unchanged."
     history = [tuple(r) for r in con.execute("SELECT question,reply FROM finance_chat ORDER BY id")]
     prefs = dict(con.execute("SELECT category,essential FROM needs"))
     match = re.fullmatch(r"(?:remember (?:that )?)?(\w+) (?:is|are) (essential|flexible|optional)", q)
@@ -101,6 +323,12 @@ def analyse(con, question, q, job, ask, history, prefs):
     limit = int(span[1]) if span else 6
     if not 1 <= limit <= 24:
         return "Choose 1 to 24 recorded months."
+    chart_request = re.search(r"\b(graphs?|charts?|plot|visuali[sz]e)\b", q)
+    if not chart_request and re.search(
+            r"\b(forecast|extrapolate|free money|spare money|disposable|left over|left to spend|"
+            r"have left|can i spend|can i afford|left after|bills?|pay for|need to pay|recurring|necessities|"
+            r"monthly plan|summari[sz]e|summary|прогноз|обязательные|останется)\b", q):
+        return monthly(con, cur, now, limit)
     rows = con.execute("""SELECT substr(day,1,7) AS m, category, cents FROM entries
         WHERE currency=? AND category!='transfer' AND substr(day,1,7)<=?
         ORDER BY m DESC""", (cur, now))
@@ -120,7 +348,10 @@ def analyse(con, question, q, job, ask, history, prefs):
     months.reverse()
     n = len(months)
     budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (now, cur)).fetchone()
-    lines = [f"{now} · {cur} · Spent {fmt(spending[now])} so far in the ledger"]
+    count = con.execute("SELECT count(DISTINCT account) FROM entries WHERE currency=?", (cur,)).fetchone()[0]
+    coverage = f"{count} accounts" if count != 1 else "1 account"
+    lines = [f"{now} · {cur} · Combined budget · {coverage}",
+             f"Income {fmt(income[now])} · Spent {fmt(spending[now])} · Net {fmt(income[now]-spending[now])}"]
     if budget:
         left = budget[0] - spending[now]
         lines.append(f"Limit {fmt(budget[0])} · " + ("Remaining " if left >= 0 else "Over by ") + fmt(abs(left)))
@@ -154,9 +385,11 @@ def analyse(con, question, q, job, ask, history, prefs):
         lines.append("Your choices · " + ", ".join(
             f"{k} {'essential' if v else 'flexible'}" for k, v in sorted(prefs.items())))
     lines.append("Partial statements can skew averages. Tell me e.g. “Lorry, transport is flexible”.")
-    if re.search(r"\b(graphs?|charts?|plot|visuali[sz]e)\b", q):
+    if chart_request:
         lines.append(chart(job, cur, months, spending, totals) if spent else "No expenses to plot.")
-    elif q not in {"what's my budget", "what is my budget", "budget", "what spending can't i avoid"}:
+    elif re.fullmatch(r"(?:what(?:'s|’s| is) my |my )?budget(?: [a-z]{3})?", q):
+        lines.append(monthly(con, cur, now, limit))
+    elif q != "what spending can't i avoid":
         advice = ask("You are Lorry, a meticulous, frugal accountant. Answer briefly in the user's "
                      "language using current ledger facts and remembered replies. Past figures may be stale. "
                      "Never invent amounts or claim to make changes. No tools. If unsure ask a question.",

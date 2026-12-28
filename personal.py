@@ -14,14 +14,24 @@ import re
 import sqlite3
 import zipfile
 
+import lorry
+from lorry import RULES, fmt
+
 DB = Path.home() / ".local/share/ornith/personal.db"
-FINANCE = {"/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
+FINANCE = {"/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
+           "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
             "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/dismiss"}
 HELP = """Books open. Let’s see where every last penny went.
 Send Lorry USD checking, then attach a PDF or .xlsx without a caption.
 Use your currency and an account nickname. Telegram receives the entire file.
-/month 2026-12 USD · monthly totals and savings ideas
+/month 2026-12 USD · combined monthly totals and savings ideas
+/forecast RUB · bills, necessities and estimated free money
+/recurring · review unclear recurring charges
+/classify 42 utilities bill · remember a recurring expense
+/accounts · list accounts and statement coverage
+/transfer 17 29 · exclude both sides of a transfer
+/ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
 /category 17 transfer · correct an entry. Transfers are excluded.
@@ -29,18 +39,10 @@ Lorry, what's my budget?
 Lorry, graph spending for the last 6 months
 Lorry, transport is essential
 Lorry, forget me · clear finance chat and preferences"""
-RULES = {
-    "groceries": "grocery|groceries|supermarket|aldi|lidl|walmart|пятёроч|пятероч|магнит|перекрёст|продукт",
-    "dining": "restaurant|coffee|cafe|pizza|doordash|uber eats|кафе|ресторан|кофе|доставка еды",
-    "transport": "metro|train|taxi|uber|lyft|bus fare|fuel|транспорт|такси|метро|азс",
-    "housing": "rent|mortgage|аренда|ипотека",
-    "utilities": "utility|utilities|electric|internet|phone bill|связь|жкх|интернет",
-    "health": "pharmacy|hospital|clinic|аптек|здоровье",
-    "education": "tuition|school|university|textbook|обучение|образование",
-    "subscriptions": "subscription|spotify|netflix|подписк",
-    "shopping": "shopping|amazon|ozon|wildberries|одежда",
-    "fees": "bank fee|service charge|комиссия",
-    "entertainment": "cinema|theater|concert|кино|развлеч",
+CARD_CATEGORIES = {
+    "5411": "groceries", "5499": "groceries", "5812": "dining", "5814": "dining",
+    "4111": "transport", "4121": "transport", "5541": "transport", "5542": "transport",
+    "4814": "utilities", "4900": "utilities", "5912": "health",
 }
 CATEGORIES = set(RULES) | {"other", "transfer", "income", "salary", "refund"}
 HEADERS = {
@@ -67,8 +69,14 @@ def database():
     con.executescript("""
         CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE,
             day TEXT, currency TEXT, account TEXT, description TEXT, cents INTEGER, category TEXT);
+        CREATE TABLE IF NOT EXISTS imports(currency TEXT, digest TEXT, account TEXT,
+            PRIMARY KEY(currency,digest));
         CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
             PRIMARY KEY(month,currency));
+        CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
+        CREATE TABLE IF NOT EXISTS merchant_rules(currency TEXT, account TEXT, merchant TEXT,
+            category TEXT, kind TEXT, PRIMARY KEY(currency,account,merchant));
+        CREATE TABLE IF NOT EXISTS entry_sources(entry_id INTEGER PRIMARY KEY, source TEXT);
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
             title TEXT, due INTEGER, state TEXT, event TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS reminders(key TEXT PRIMARY KEY);
@@ -90,18 +98,19 @@ def money(value):
     return int(Decimal(raw.replace(",", ".")) * 100)
 
 
-def fmt(n):
-    return f"{Decimal(n) / 100:,.2f}"
-
-
 def classify(text, amount):
     text = text.casefold()
-    if re.search("own account|internal transfer|между своими", text):
+    if re.search("own account|internal transfer|между своими|перевод себе|между моими счетами", text):
         return "transfer"
     if amount > 0:
         if re.search("payroll|salary|зарплат", text):
             return "salary"
         return "refund" if re.search("refund|возврат", text) else "income"
+    mcc = re.search(r"\bmcc:\s*(\d{4})\b", text)
+    if mcc and "место совершения операции:" in text:
+        category = CARD_CATEGORIES.get(mcc[1])
+        if category:
+            return category
     return next((k for k, pattern in RULES.items() if re.search(pattern, text)), "other")
 
 
@@ -258,6 +267,8 @@ def workbook_rows(raw, currency=None, layout=None):
             raise InputError("Expanded workbook exceeds 32 MiB.")
     with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False,
                                        keep_links=False)) as book:
+        if book.sheetnames == ["Monthly budget", "Accounts", "Transactions"]:
+            raise InputError("This is Lorry’s combined workbook. Upload the bank statement instead.")
         found = False
         best = set()
         for index, sheet in enumerate(book.worksheets, 1):
@@ -376,6 +387,67 @@ def pdf_amount(text, currency):
     return money(text)
 
 
+def card_header(words):
+    labels = [w["text"].upper().replace("Ё", "Е") for w in words]
+    if not re.fullmatch(r"ДАТА ОПЕРАЦИИ(?: \(МСК\))? КАТЕГОРИЯ СУММА В ВАЛЮТЕ СЧЕТА ОСТАТОК СРЕДСТВ",
+                        " ".join(labels)):
+        return None
+    return tuple(words[labels.index(key)]["x0"] for key in ("КАТЕГОРИЯ", "СУММА", "ОСТАТОК"))
+
+
+def card_totals(lines, currency):
+    """Only apply unsigned debit semantics to this specific ruble statement."""
+    expected = {}
+    rubles = False
+    for words in lines:
+        text = " ".join(w["text"] for w in words)
+        if re.search(r"\bВалюта\s+(?:Российский рубль|RUB|RUR)\b", text, re.I):
+            rubles = True
+        match = re.search(r"\b(Пополнение|Списание)\s+([\d ]+,\d\d)$", text, re.I)
+        if match:
+            key = "credit" if match[1].casefold() == "пополнение" else "debit"
+            expected[key] = money(match[2])
+    if currency != "RUB" or not rubles:
+        raise InputError("Check the card account currency. This layout requires a RUB statement.")
+    if len(expected) != 2:
+        raise InputError("Cannot verify card statement. Include the first page with both totals.")
+    return expected
+
+
+def card_rows(lines, header, page):
+    """Pair each operation with its posting line, ignoring the separate running balance."""
+    category_x, amount_x, balance_x = card_header(lines[header])
+    pending = None
+    for number, words in enumerate(lines[header+1:], header+2):
+        location = f"PDF page {page}, line {number}"
+        left = " ".join(w["text"] for w in words if w["x0"] < category_x-4)
+        if not PDF_DATE.match(left):
+            if (pending and abs(words[0]["x0"] - category_x) <= 4
+                    and words[-1]["x0"] < amount_x and pending[1]["description"]):
+                pending[1]["description"] += " " + " ".join(w["text"] for w in words)
+            continue
+        if re.fullmatch(PDF_DATE.pattern + r" \d{2}:\d{2}", left):
+            if pending:
+                yield pending
+            category = " ".join(w["text"] for w in words if category_x-4 <= w["x0"] < amount_x-4)
+            amount = " ".join(w["text"] for w in words if amount_x-4 <= w["x0"] < balance_x-4)
+            if not re.fullmatch(r"[+−-]? *(?:\d{1,3}(?: \d{3})+|\d+),\d{2}", amount):
+                raise InputError(f"{location}. Unclear account amount. No rows imported.")
+            cents = abs(money(amount))
+            if not amount.startswith("+"):
+                cents = -cents
+            pending = (location, {"date": left.split()[0], "amount": Decimal(cents) / 100,
+                                  "category": category, "description": ""})
+        elif pending and not pending[1]["description"] and re.fullmatch(
+                PDF_DATE.pattern + r"(?: \d{6})?", left):
+            pending[1]["description"] = " ".join(
+                w["text"] for w in words if category_x-4 <= w["x0"] < balance_x-4)
+        else:
+            raise InputError(f"{location}. Unexpected card transaction line. No rows imported.")
+    if pending:
+        yield pending
+
+
 def pdf_rows(raw, currency, layout=None):
     candidate = None
     try:
@@ -387,13 +459,27 @@ def pdf_rows(raw, currency, layout=None):
         with pdfplumber.open(io.BytesIO(raw)) as pdf:
             if not 1 <= len(pdf.pages) <= 100:
                 raise InputError("Use a PDF with 1 to 100 pages.")
+            expected = None
+            actual = Counter()
             for page in pdf.pages:
                 lines = page.extract_text_lines(layout=False, return_chars=True)
                 if not lines:
                     raise InputError(f"Page {page.page_number} has no readable text. Scans need OCR first.")
-                for number, line in enumerate(lines, 1):
+                table = [pdfplumber.utils.extract_words(line["chars"], x_tolerance=2) for line in lines]
+                header = next((i for i, words in enumerate(table) if card_header(words)), None)
+                if page.page_number == 1 and header is not None:
+                    expected = card_totals(table[:header], currency)
+                if expected is not None:
+                    if header is None:
+                        raise InputError(f"Missing card table on page {page.page_number}.")
+                    for location, record in card_rows(table, header, page.page_number):
+                        cents = money(record["amount"])
+                        actual["credit" if cents > 0 else "debit"] += abs(cents)
+                        yield location, record
+                    page.close()
+                    continue
+                for number, words in enumerate(table, 1):
                     location = f"PDF page {page.page_number}, line {number}"
-                    words = pdfplumber.utils.extract_words(line["chars"], x_tolerance=2)
                     text = " ".join(w["text"] for w in words)
                     if layout:
                         match = re.fullmatch(r"(Total (?:credits|debits|deposits|withdrawals)|Поступления|Расходы)[: ]+([-+\d., ]+(?: [A-Z]{3})?)", text, re.I)
@@ -456,12 +542,106 @@ def pdf_rows(raw, currency, layout=None):
                         row.pop("id", None)
                     yield location, row
                 page.close()
-            if layout:
+            if expected is not None:
+                if any(actual[k] != v for k, v in expected.items()):
+                    raise InputError("Card statement totals do not match. Check for missing pages. No rows imported.")
+                if layout:
+                    layout.checked += len(expected)
+            elif layout:
                 layout.reconcile()
     except InputError:
         raise
     except Exception:
         raise InputError("Cannot read PDF. Use an unlocked PDF with selectable text.") from None
+
+
+def account_rows(con, month=None, currency=None):
+    return con.execute("""SELECT substr(day,1,7) AS period, currency, account,
+        sum(CASE WHEN category!='transfer' AND cents>0 THEN cents ELSE 0 END) AS income,
+        sum(CASE WHEN category!='transfer' AND cents<0 THEN -cents ELSE 0 END) AS spent
+        FROM entries WHERE (? IS NULL OR substr(day,1,7)=?) AND (? IS NULL OR currency=?)
+        GROUP BY period,currency,account ORDER BY period DESC,currency,account""",
+        (month, month, currency, currency))
+
+
+def write_ledger(con, output):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+    from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+    book = Workbook()
+    book.remove(book.active)
+
+    def sheet(name, headers, widths, money_columns, records):
+        tab = book.create_sheet(name)
+        tab.freeze_panes = "B2"
+        tab.sheet_view.showGridLines = False
+        tab.append(headers)
+        for cell, width in zip(tab[1], widths):
+            tab.column_dimensions[get_column_letter(cell.column)].width = width
+            cell.fill = PatternFill("solid", fgColor="164759")
+            cell.font = Font(bold=True, color="FFFFFF")
+        tab.row_dimensions[1].height = 22
+        for index, record in enumerate(records, 2):
+            if index > 1048576:
+                raise ValueError("Excel worksheet row limit")
+            clean = [ILLEGAL_CHARACTERS_RE.sub("", v) if isinstance(v, str) else v for v in record]
+            tab.append(clean)
+            for col, value in enumerate(clean, 1):
+                cell = tab.cell(index, col)
+                if isinstance(value, str):
+                    cell.data_type = "s"
+                elif col in money_columns and value is not None:
+                    cell.value = Decimal(value) / 100
+                    cell.number_format = '#,##0.00;[Red](#,##0.00);0.00'
+                if cell.row % 2 == 0:
+                    cell.fill = stripe
+        tab.auto_filter.ref = tab.dimensions
+
+    stripe = PatternFill("solid", fgColor="EEF6F7")
+    limits = {(m, c): n for m, c, n in con.execute("SELECT month,currency,cents FROM budgets")}
+    accounts = []
+    income, spent = Counter(), Counter()
+    for month, currency, account, credit, debit in account_rows(con):
+        accounts.append((month, currency, account, credit, debit, credit-debit))
+        income[month, currency] += credit
+        spent[month, currency] += debit
+    monthly = []
+    for key in sorted(income.keys() | limits.keys(), reverse=True):
+        left = limits[key] - spent[key] if key in limits else None
+        monthly.append((*key, income[key], spent[key], income[key]-spent[key], limits.get(key), left))
+    sheet("Monthly budget", ["Month", "Currency", "Income", "Spending", "Net", "Limit", "Remaining"],
+          [14, 14, 20, 20, 20, 20, 20], range(3, 8), monthly)
+    sheet("Accounts", ["Month", "Currency", "Account", "Income", "Spending", "Net"],
+          [14, 14, 32, 20, 20, 20], range(4, 7), accounts)
+    entries = con.execute("""SELECT id,day,account,currency,cents,category,description
+        FROM entries ORDER BY day DESC,id DESC""")
+    sheet("Transactions", ["ID", "Date", "Account", "Currency", "Amount", "Category", "Description"],
+          [12, 16, 32, 14, 20, 20, 65], {5}, entries)
+    book.save(output)
+
+
+def refresh_ledger(con):
+    """Keep the database authoritative even if the workbook cannot be replaced."""
+    import fcntl
+    import tempfile
+
+    target = DB.with_name("lorry.xlsx")
+    try:
+        with target.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            with tempfile.TemporaryDirectory(dir=DB.parent) as tmp:
+                staged = Path(tmp) / target.name
+                with con, staged.open("wb") as output:
+                    con.execute("BEGIN")
+                    write_ledger(con, output)
+                staged.chmod(0o600)
+                os.replace(staged, target)
+    except Exception as exc:
+        print("Ledger export failed", type(exc).__name__, flush=True)
+        return "Ledger saved in SQLite. Spreadsheet update failed. Check disk space and openpyxl, then retry /ledger."
+    return "Updated lorry.xlsx on the worker."
 
 
 def import_statement(con, raw, currency, account, suggest=None, ask=None):
@@ -476,6 +656,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
     months = set()
     inserted = total = holds = 0
     unknown = {}
+    saved = lorry.merchant_rules(con, currency)
     with con:
         for num, row in rows:
             try:
@@ -510,12 +691,16 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
                 key.append(duplicates[tuple(key)])
             fingerprint = sha256(json.dumps(key).encode()).hexdigest()
             category = classify(str(row.get("category", "")) + " " + desc, amount)
+            rule = saved.get((account, lorry.merchant(desc))) if amount < 0 else None
+            if rule:
+                category = rule[0]
             result = con.execute("""INSERT OR IGNORE INTO entries
                 (fingerprint,day,currency,account,description,cents,category) VALUES(?,?,?,?,?,?,?)""",
                 (fingerprint, day, currency, account, desc, amount, category))
             inserted += result.rowcount
-            if suggest and result.rowcount and category == "other" and amount < 0:
-                label = re.sub(r"\d+", "#", desc)[:64]
+            if suggest and not rule and result.rowcount and category == "other" and amount < 0:
+                merchant_name = lorry.merchant(desc) if "место совершения операции:" in desc.casefold() else desc
+                label = re.sub(r"\d+", "#", merchant_name)[:64]
                 if label in unknown or len(unknown) < 40:
                     unknown.setdefault(label, []).append(result.lastrowid)
             holds += str(row.get("posting")).strip().upper() == "HOLD"
@@ -523,15 +708,24 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
             total += 1
         if not total:
             raise InputError("No transactions found.")
+        digest = sha256(raw).hexdigest()
+        con.execute("INSERT OR IGNORE INTO imports VALUES(?,?,?)", (currency, digest, account))
+        original = con.execute("SELECT account FROM imports WHERE currency=? AND digest=?",
+                               (currency, digest)).fetchone()[0]
+        if original != account:
+            raise InputError(f"File already imported for {original}. No rows added to {account}.")
         con.executemany("INSERT OR IGNORE INTO statement_layouts VALUES(?,?)", layout.pending.items())
     if unknown:
         guesses = suggest(list(unknown))
         with con:
             con.executemany("UPDATE entries SET category=? WHERE id=? AND category='other'",
                             ((guesses[k], i) for k in unknown if k in guesses for i in unknown[k]))
+            con.executemany("INSERT OR IGNORE INTO entry_sources VALUES(?,'guess')",
+                            ((i,) for k in unknown if k in guesses for i in unknown[k]))
     ordered = sorted(months, reverse=True)
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
+    lines.extend([f"Account {account} · Combined totals across all {currency} accounts", refresh_ledger(con)])
     for mapping in layout.used[:4]:
         lines.append("Check inferred columns (from 1) · " + mapping)
     if layout.checked:
@@ -540,6 +734,14 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
         lines.append("No supported bank totals found. Verify amounts with /entries.")
     if holds:
         lines.append(f"Pending holds included in this statement: {holds}. Check for changes after settlement.")
+    if inserted:
+        question = lorry.review(con, currency, account)
+        if question:
+            lines.append(question)
+    projection = lorry.monthly(con, currency, compact=True)
+    if projection:
+        lines.append(projection)
+    lines.append(f"Check projected bills and free money with /forecast {currency}.")
     if len(months) > 3:
         lines.append(f"Ledger totals. For details use /month {ordered[0]} {currency}")
     size = len("\n".join(lines))
@@ -564,13 +766,17 @@ def summary(con, month, currency, compact=False):
         else:
             spending -= n
             groups[row["category"]] -= n
+    budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
     if compact:
-        return f"{month} · Income {fmt(income)} · Spending {fmt(spending)} · Net {fmt(income-spending)}"
+        status = ""
+        if budget:
+            left = budget[0] - spending
+            status = (" · Remaining " if left >= 0 else " · Over budget by ") + fmt(abs(left))
+        return f"{month} · Income {fmt(income)} · Spending {fmt(spending)} · Net {fmt(income-spending)}{status}"
     lines = [f"{month} · {currency}", f"Income {fmt(income)} · Spending {fmt(spending)}",
              f"Net {fmt(income-spending)}"]
     if not income and not spending:
         lines.append("No nonzero income or spending recorded. Check the statement import and currency.")
-    budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
     if budget:
         lines.append(f"Budget {fmt(budget[0])}")
         left = budget[0] - spending
@@ -585,6 +791,13 @@ def summary(con, month, currency, compact=False):
         if left > 0 and today.isoformat()[:7] == month:
             days = monthrange(today.year, today.month)[1] - today.day + 1
             lines.append(f"Daily allowance including today {fmt(left // days)}")
+    accounts = list(account_rows(con, month, currency))
+    if len(accounts) > 1:
+        lines.append(f"Across {len(accounts)} accounts")
+        for _, _, name, credits, debits in accounts[:10]:
+            lines.append(f"{name} · Income {fmt(credits)} · Spending {fmt(debits)}")
+        if len(accounts) > 10:
+            lines.append("See lorry.xlsx for all accounts.")
     lines.extend(f"{key.title()} {fmt(value)}" for key, value in groups.most_common())
     for key, value in groups.most_common():
         if key in ("dining", "entertainment", "shopping", "subscriptions") and value >= 10:
@@ -600,6 +813,55 @@ def summary(con, month, currency, compact=False):
 
 def accountant(con, args, fetch, suggest=None, ask=None):
     cmd, *parts = args
+    if cmd == "/recurring" and len(parts) <= 1:
+        return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
+    if cmd == "/forecast":
+        currencies = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
+        if not currencies:
+            return "Send /lorry and upload a statement first."
+        if not parts and len(currencies) == 1:
+            return lorry.monthly(con, currencies[0])
+        if len(parts) == 1 and parts[0].upper() in currencies:
+            return lorry.monthly(con, parts[0].upper())
+        return "Choose a currency with /forecast " + " or /forecast ".join(currencies)
+    if cmd == "/classify":
+        choices = set(RULES) | {"other", "transfer"}
+        help_text = ("Use /classify ID CATEGORY [bill|essential|flexible]. "
+                     "This applies to past and future matching charges on this account. "
+                     "Categories: " + ", ".join(sorted(choices)))
+        if len(parts) not in (2, 3) or not parts[0].isdigit():
+            return help_text
+        category = {"rent": "housing", "subscription": "subscriptions"}.get(parts[1].lower(), parts[1].lower())
+        if category not in choices:
+            return help_text
+        kind = parts[2].lower() if len(parts) == 3 else None
+        if kind not in (None, "bill", "essential", "flexible") or (category == "transfer" and kind):
+            return help_text
+        if not kind:
+            kind = ("bill" if category in lorry.BILLS else
+                    "essential" if category in lorry.DEFAULT_NEEDS else "flexible")
+        reply = lorry.remember_charge(con, parts[0], category, kind)
+        if not reply:
+            return "Choose a debit ID from /entries."
+        return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con)]))
+    if cmd == "/ledger" and not parts:
+        return refresh_ledger(con)
+    if cmd == "/accounts" and not parts:
+        rows = con.execute("""SELECT currency,account,min(day),max(day),count(*) FROM entries
+            GROUP BY currency,account ORDER BY currency,account""")
+        return "\n".join(f"{c} · {a} · {start} to {end} · {n} entries"
+                         for c,a,start,end,n in rows)[:3800] or "No accounts yet. Send /lorry to import a statement."
+    if cmd == "/transfer" and len(parts) == 2 and all(x.isdigit() for x in parts):
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            pair = con.execute("SELECT * FROM entries WHERE id IN (?,?)", parts).fetchall()
+            if (len(pair) != 2 or pair[0]["account"] == pair[1]["account"]
+                    or pair[0]["currency"] != pair[1]["currency"] or not pair[0]["cents"]
+                    or pair[0]["cents"] != -pair[1]["cents"]):
+                return "Choose equal and opposite amounts in the same currency from different accounts."
+            con.execute("UPDATE entries SET category='transfer' WHERE id IN (?,?)", parts)
+            con.executemany("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", [(i,) for i in parts])
+        return "Both entries excluded from income and spending. " + refresh_ledger(con)
     if cmd == "/statement" and len(parts) == 2:
         try:
             raw = base64.b64decode(fetch()["content"], validate=True)
@@ -620,7 +882,9 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             return "Choose " + ", ".join(sorted(CATEGORIES))
         with con:
             changed = con.execute("UPDATE entries SET category=? WHERE id=?", (parts[1], parts[0]))
-        return "Category updated." if changed.rowcount else "Entry not found."
+            if changed.rowcount:
+                con.execute("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", (parts[0],))
+        return "Category updated. " + refresh_ledger(con) if changed.rowcount else "Entry not found."
     if cmd not in ("/month", "/entries", "/budget") or len(parts) not in (2, 3):
         return HELP
     month, currency = parts[0], parts[1].upper()
@@ -631,13 +895,14 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             return HELP
         with con:
             con.execute("INSERT OR REPLACE INTO budgets VALUES(?,?,?)", (month, currency, limit))
+        return summary(con, month, currency) + "\n" + refresh_ledger(con)
     if cmd == "/entries":
         page = parts[2] if len(parts) == 3 else "1"
         if not re.fullmatch("[1-9][0-9]{0,5}", page):
             return HELP
         rows = con.execute("""SELECT * FROM entries WHERE substr(day,1,7)=? AND currency=?
             ORDER BY day DESC,id DESC LIMIT 15 OFFSET ?""", (month, currency, (int(page)-1)*15))
-        return "\n".join(f"#{r['id']} {r['day']} {fmt(r['cents'])} {r['category']} · {r['description'][:80]}"
+        return "\n".join(f"#{r['id']} {r['day']} {r['account']} {fmt(r['cents'])} {r['category']} · {r['description'][:80]}"
                          for r in rows) or "No entries on this page."
     return summary(con, month, currency)
 

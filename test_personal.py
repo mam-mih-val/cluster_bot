@@ -199,6 +199,53 @@ class Assistants(unittest.TestCase):
         self.assertIn("older months saved", reply)
         self.assertIn("Net -5.00", self.run_cmd("/month 2016-01 USD"))
 
+    def test_combined_budget_workbook(self):
+        import openpyxl
+        head = ["Date", "Description", "Amount"]
+        day = "2026-12-01"
+        first = workbook([head, [day, "Salary", 1500], [day, "Rent", -500], [day, "Move", -200]])
+        second = workbook([head, [day, "Move", 200], [day, "Coffee", -10.5]])
+        self.run_cmd("/budget 2026-12 RUB 600")
+        personal.import_statement(self.con, first, "RUB", "first")
+        reply = personal.import_statement(self.con, second, "RUB", "second")
+        self.assertIn("Across 2 accounts", reply)
+        self.assertIn("Over budget by 110.50", reply)
+        self.assertIn("second", self.run_cmd("/accounts"))
+        self.assertIn("first", self.run_cmd("/entries 2026-12 RUB"))
+        self.assertIn("Choose", self.run_cmd("/transfer 1 2"))
+        self.assertIn("Both entries", self.run_cmd("/transfer 3 4"))
+        self.assertIn("Remaining 89.50", self.run_cmd("/month 2026-12 RUB"))
+        personal.import_statement(self.con, second, "RUB", "second")
+        with self.assertRaisesRegex(personal.InputError, "already imported"):
+            personal.import_statement(self.con, second, "RUB", "wrong")
+        personal.import_statement(self.con, workbook([head, [day, "Salary", 42]]), "USD", "other")
+        path = personal.DB.with_name("lorry.xlsx")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with closing(openpyxl.load_workbook(path, read_only=True)) as book:
+            self.assertEqual(list(book["Monthly budget"].values)[1:], [
+                ("2026-12", "USD", 42, 0, 42, None, None),
+                ("2026-12", "RUB", 1500, 510.5, 989.5, 600, 89.5)])
+            self.assertEqual(book["Accounts"].max_row, 4)
+            self.assertEqual(book["Transactions"].max_row, 7)
+        with self.assertRaisesRegex(personal.InputError, "combined workbook"):
+            personal.import_statement(self.con, path.read_bytes(), "RUB", "copy")
+        self.run_cmd("/category 5 transfer")
+        self.run_cmd("/budget 2026-12 RUB 800")
+        with closing(openpyxl.load_workbook(path, read_only=True)) as book:
+            self.assertEqual(book["Monthly budget"]["G3"].value, 300)
+
+    def test_ledger_export_retry(self):
+        data = workbook(self.rows)
+        with patch.object(personal, "write_ledger", side_effect=OSError):
+            reply = personal.import_statement(self.con, data, "USD", "bank")
+        self.assertIn("retry /ledger", reply)
+        self.assertIn("Updated lorry.xlsx", self.run_cmd("/ledger"))
+        path = personal.DB.with_name("lorry.xlsx")
+        before = path.read_bytes()
+        with self.assertRaises(personal.InputError):
+            personal.import_statement(self.con, workbook(self.rows + [["bad", "date", -1]]), "USD", "other")
+        self.assertEqual(path.read_bytes(), before)
+
     def test_ledger(self):
         self.run_cmd("/budget 2026-12 USD 5")
         data = workbook(self.rows)
@@ -330,6 +377,54 @@ class Assistants(unittest.TestCase):
         self.assertIn("Dining 3.25", report)
         self.assertIn("Skipped 2", personal.import_statement(self.con, raw, "USD", "bank"))
 
+    def test_multiline_card_statement(self):
+        from reportlab.pdfgen.canvas import Canvas
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.ttfonts import TTFont
+        font = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+        if not font.exists():
+            self.skipTest("Requires DejaVu Sans for Cyrillic PDF text")
+        pdfmetrics.registerFont(TTFont("CardTest", str(font)))
+
+        def statement(pages):
+            buf = io.BytesIO()
+            pdf = Canvas(buf, pagesize=(600, 400))
+            for page in range(pages):
+                pdf.setFont("CardTest", 8)
+                if page == 0:
+                    pdf.drawString(45, 350, "Валюта Российский рубль")
+                    pdf.drawString(345, 330, "Пополнение 1 000,00")
+                    pdf.drawString(345, 310, "Списание 50,25")
+                for x, label in [(45, "ДАТА ОПЕРАЦИИ (МСК)"), (152, "КАТЕГОРИЯ"),
+                                 (370, "СУММА В ВАЛЮТЕ СЧЁТА"), (490, "ОСТАТОК СРЕДСТВ")]:
+                    pdf.drawString(x, 270, label)
+                pdf.drawString(45, 250, "Дата обработки")
+                pdf.drawString(152, 250, "Описание операции")
+                pdf.drawString(405, 250, "Сумма в валюте")
+                pdf.drawString(45, 220, ("01.12.2026" if page == 0 else "30.11.2026") + " 12:30")
+                pdf.drawString(152, 220, "Other")
+                pdf.drawRightString(470, 220, "50,25" if page == 0 else "+1 000,00")
+                pdf.drawRightString(560, 220, "949,75" if page == 0 else "1 000,00")
+                pdf.drawString(45, 205, "02.12.2026 123456")
+                pdf.drawString(152, 205, "Coffee" if page == 0 else "Salary")
+                pdf.drawString(152, 191, "details")
+                pdf.showPage()
+            pdf.save()
+            return buf.getvalue()
+
+        with self.assertRaisesRegex(personal.InputError, "totals do not match"):
+            personal.import_statement(self.con, statement(1), "RUB", "card")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM entries").fetchone()[0], 0)
+        raw = statement(2)
+        with self.assertRaisesRegex(personal.InputError, "currency"):
+            personal.import_statement(self.con, raw, "USD", "card")
+        receipt = personal.import_statement(self.con, raw, "RUB", "card")
+        self.assertIn("Matched 2 bank totals", receipt)
+        self.assertEqual([tuple(r) for r in self.con.execute(
+            "SELECT day, cents, description FROM entries ORDER BY day")],
+            [("2026-11-30", 100000, "Salary details"), ("2026-12-01", -5025, "Coffee details")])
+        self.assertIn("Skipped 2 duplicates", personal.import_statement(self.con, raw, "RUB", "card"))
+
     def test_pdf_split_amounts(self):
         raw = statement_pdf([[["Date","Description","Debit","Credit","Balance"],
                               ["2026-12-01","Salary","","100.00","100.00"],
@@ -370,9 +465,9 @@ class CaptionlessStatements(unittest.TestCase):
         relay.initialize()
         self.uid = 0
 
-    def send(self, text="", file=None, user=7):
+    def send(self, text="", file=None, user=7, reply_to=None):
         self.uid += 1
-        msg = {"from":{"id":user}, "chat":{"id":user,"type":"private"}}
+        msg = {"from":{"id":user}, "chat":{"id":user,"type":"private"}, "reply_to_message":reply_to}
         if file:
             msg["document"] = {"file_name":file, "file_id":f"id{self.uid}"}
             msg["caption"] = text
@@ -381,6 +476,14 @@ class CaptionlessStatements(unittest.TestCase):
         relay.ingest({"update_id":self.uid,"message":msg},7)
         with closing(relay.db()) as con:
             return con.execute("SELECT prompt,attachment,reply FROM jobs WHERE id=?", (self.uid,)).fetchone()
+
+    def test_recurring_reply(self):
+        original = {"from":{"id":123, "is_bot":True}, "text":"Lorry · Question\nReply /classify 26 CATEGORY TYPE here"}
+        with patch.dict(os.environ, BOT_TOKEN="123:test"):
+            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "/classify 26 utilities bill")
+            self.assertEqual(self.send("utilities bill")[0], "utilities bill")
+            original["from"]["id"] = 99
+            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "utilities bill")
 
     def test_ledger_with_spaces(self):
         self.assertIn("Books open", self.send(r"\lorry")[2])

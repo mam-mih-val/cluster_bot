@@ -164,6 +164,17 @@ def ingest(update, owner):
         prompt = msg.get("caption", "").strip()
     elif re.match(r"^\\lorry\b", prompt, re.I):
         prompt = "/lorry" + prompt[6:]
+    elif not callback and msg.get("reply_to_message"):
+        # Only a direct reply to this bot's recurring-charge question can use the short form.
+        original = msg["reply_to_message"]
+        sender = original.get("from", {})
+        bot_id = os.environ.get("BOT_TOKEN", "").split(":")[0]
+        question = re.search(r"(?m)^Reply /classify (\d+) CATEGORY TYPE ", original.get("text", ""))
+        answer = re.fullmatch(r"(?:(?:it|that)(?:['’]s| is) )?([a-z]+)(?: (bill|essential|flexible))?[.!]?",
+                              prompt.casefold())
+        if (sender.get("is_bot") and str(sender.get("id")) == bot_id and question and answer
+                and answer[1] in set(personal.RULES) | {"rent", "subscription", "other", "transfer"}):
+            prompt = f"/classify {question[1]} {answer[1]} {answer[2] or ''}".strip()
     attachment = None
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")

@@ -374,13 +374,20 @@ requests it. It holds the file in memory and clears its queued file ID
 after the worker returns a result. Telegram may retain the original file.
 
 **PDF statements.** Use a PDF with selectable text, up to 5 MiB and 100 pages.
-The reader expects a table with one header line and one line per transaction.
+For Russian debit card statements with “ДАТА ОПЕРАЦИИ (МСК)” and
+“СУММА В ВАЛЮТЕ СЧЁТА”, include all pages with the RUB account summary.
+Lorry pairs each transaction with its description and ignores the running
+balance. A plus sign marks a credit. Unsigned charges count as debits.
+Both totals must match “Пополнение” and “Списание”. Use a separate account
+nickname for each account, for example `Lorry RUB debit-card`.
+
+For other layouts, use one header line and one line per transaction.
 Each row must start with a date in YYYY-MM-DD or DD.MM.YYYY format.
 Use Description and a signed Amount, or separate Debit and Credit columns.
 The reader ignores a labelled Balance column. Positive amounts count as credits.
 Use the currency from the statement in your caption. Check the transaction
 count and totals against the original, especially on your first import.
-Bank layouts vary. Image-only scans, locked files and multiline tables
+Bank layouts vary. Image-only scans, locked files and other multiline tables
 are unsupported. Use a local OCR tool first for scans and verify the text.
 If you already installed the Excel reader, rerun `bash ~/cluster_bot/enable-personal.sh`
 after updating the PC and relay.
@@ -420,12 +427,85 @@ within the file. Check identical purchases when importing partial statements.
 | `/budget 2026-12 USD 750` | Set a spending limit for that month. Check the balance after imports or with `/month`. |
 | `/entries 2026-12 USD 1` | Review 15 transactions. Increase the page number to see more. |
 | `/category 17 groceries` | Correct the category of transaction 17. |
-| `/category 18 transfer` | Exclude a transfer between your accounts from both totals. |
+| `/category 18 transfer` | Exclude one transfer entry from both totals. |
+| `/transfer 18 29` | Mark both sides of a transfer. Use equal and opposite amounts in the same currency from different accounts. |
+| `/accounts` | List account names, dates and transaction counts. |
+| `/ledger` | Rebuild the private Excel workbook on the worker PC. |
 
 Categories use keywords. Check the results, especially transfers and refunds.
 Refunds count as credits. Net income is credits minus spending. The budget
 uses gross spending. The summary combines accounts in one currency and never
 converts between currencies. Balances reflect only the statements you import.
+
+### Use one budget for several accounts
+
+1. Send `/lorry RUB main-alfa` and attach the first account statement.
+2. Send `/lorry RUB debit-card` and attach the second account statement.
+3. Send `/month 2026-12 RUB` to check the combined totals and account breakdown.
+4. Set one monthly limit for both accounts with `/budget 2026-12 RUB 75000`.
+
+Use the same nickname every time you import from that account. `/lorry`
+reuses the last selection. Check the account name before sending a file.
+Lorry rejects an identical file already imported with this feature under a
+different nickname in the same currency. Review transfers with `/entries`.
+Only entries marked as transfers are excluded. The remaining budget is the
+monthly limit minus recorded spending. It does not represent your bank balance.
+
+After each import, budget change or category correction, Lorry replaces
+`~/.local/share/ornith/lorry.xlsx` on the worker. The workbook has three
+sheets for monthly budgets, account totals and individual transactions.
+It includes all existing records from the local database. Use `/ledger`
+to refresh it without uploading another statement. The file stays on the PC
+and is unencrypted. Edits to the workbook are overwritten on the next refresh.
+Make corrections through the bot. If the export fails, the database keeps
+the changes and the previous workbook stays in place.
+
+### Forecast bills and money left to spend
+
+Send `/forecast RUB` or ask `Lorry, how much free money do I have?`.
+Lorry also shows a short forecast after a statement import when a past
+month is available. The forecast combines all accounts in one currency.
+
+Lorry averages income over the last six recorded past months. Refunds
+and internal transfers do not count as income. A lower monthly budget
+limits the amount available. Lorry subtracts current spending, estimated
+unpaid bills and the remaining cost of necessities in each category.
+He shows a shortfall if these costs exceed the amount available.
+Without income history, a saved limit shows only room in the budget.
+
+Estimated payment dates use past transaction days. Lorry looks for charges
+in consecutive months. A matching payment this month counts as paid. Check
+the dates and amounts against your bills. Partial statements, one-time
+income, missed transfers and changes in your payment schedule can affect the
+estimate. It does not show the balance available in your bank accounts.
+
+### Answer a question about a recurring charge
+
+After importing a statement, Lorry may ask about one repeated charge.
+The question includes a shortened merchant name, account nickname and
+typical amount. Telegram and the VPS can see these details. Tap **Reply**
+on the question and type one of these answers.
+
+| Answer | How Lorry will treat matching charges |
+| --- | --- |
+| `utilities bill` | Reserve a monthly payment and show the estimated date. |
+| `groceries essential` | Include the cost in everyday necessities. |
+| `shopping flexible` | Count actual spending without reserving future payments. |
+| `transfer` | Exclude matching outgoing transfers. Review incoming entries separately. |
+
+Use `/recurring RUB` to review later, including charges from earlier
+imports. For example, `/classify 42 utilities bill` uses transaction 42
+to identify the merchant. Send `/classify` for all categories. You can
+change an answer by classifying the same ID again. The rule applies to
+matching debits on that account in that currency, including earlier
+entries. Individual corrections made with `/category` or `/transfer`
+after this update take priority. Lorry refreshes the workbook after each
+answer. Use `/forecast RUB` to see the revised estimate.
+
+Until you answer, Lorry reserves an unconfirmed charge if it appears once
+per month and the largest amount is within 15% of the smallest. Check
+variable charges with `/recurring`. Merchant names can change and two
+purchases at the same merchant can serve different purposes.
 
 ### Ask Lorry about your budget
 
@@ -450,7 +530,8 @@ It never changes a saved limit. Housing, utilities, health, groceries and
 transport start as likely essentials. Your category choices apply across
 accounts and currencies until you change them. Lorry keeps the last eight
 finance exchanges on the worker. Send `Lorry, forget me` to clear that history
-and those choices. Entries and budget limits stay in place.
+and those choices, including merchant rules. Existing entry categories and
+budget limits stay in place.
 
 **Learning statement layouts.** Lorry tries the built-in readers first.
 For an unfamiliar table in a Telegram upload, local Ollama can map candidate

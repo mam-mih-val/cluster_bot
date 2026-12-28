@@ -437,7 +437,7 @@ def route_voice(prompt):
     if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
         return "Lorry", prompt[1:]
     prompt = re.sub(r"^(?:so|hey|hi|ok(?:ay)?)[,\s]+(?=(?:lorry|jane)[:,])", "", prompt, flags=re.I)
-    prompt = re.sub(r"^jane\s+", "Jane, ", prompt, flags=re.I)
+    prompt = re.sub(r"^(jane|lorry)\s+", r"\1, ", prompt, flags=re.I)
     match = re.fullmatch(r"(?:/(austin|lorry|jane)\b|(austin|lorry|jane)(?:[:,]|$))\s*(.*)",
                          prompt, re.I | re.S)
     voice = None
@@ -450,6 +450,7 @@ def route_voice(prompt):
             # Slash commands must go through the normal relay allowlist.
             return voice, ""
         shortcuts = {
+            "Lorry": {"show my accounts": "/accounts", "list my accounts": "/accounts"},
             "Jane": {"show my tasks": "/tasks", "what's on my calendar": "/agenda",
                      "show my agenda": "/agenda", "check my mail": "/mail"},
             "Austin": {"show my jobs": "/jobs", "what failed": "/failed", "show my projects": "/projects"},
@@ -465,6 +466,9 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
         prompt = shortcuts.get(voice, {}).get(phrase, prompt)
         month = re.fullmatch(r"(?:show my spending|how did i do) (?:in|for) (\d{4}-\d{2}) ([a-z]{3})", phrase)
+        charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?([a-z]+(?: (?:bill|essential|flexible))?)", phrase)
+        if voice == "Lorry" and charge:
+            return voice, f"/classify {charge[1]} {charge[2]}"
         if voice == "Lorry" and month:
             prompt = f"/month {month[1]} {month[2].upper()}"
     key = prompt.split()[0]
