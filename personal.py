@@ -1,0 +1,394 @@
+"""Local ledger and task storage. Never pass personal records to chat or SSH."""
+from calendar import monthrange
+from collections import Counter
+from contextlib import closing
+from datetime import date, datetime
+from decimal import Decimal
+from hashlib import sha256
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import zipfile
+
+DB = Path.home() / ".local/share/ornith/personal.db"
+FINANCE = {"/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
+COMMANDS = FINANCE | {
+            "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/dismiss"}
+HELP = """Books open. Let’s see where every last penny went.
+Attach a PDF or Excel file with caption /statement USD checking
+Use your currency and an account nickname. Telegram receives the entire file.
+/month 2026-12 USD · monthly totals and savings ideas
+/budget 2026-12 USD 750 · monthly spending limit
+/entries 2026-12 USD 1 · review transactions by page
+/category 17 transfer · correct an entry. Transfers are excluded."""
+RULES = {
+    "groceries": "grocery|groceries|supermarket|aldi|lidl|walmart|пятёроч|пятероч|магнит|перекрёст|продукт",
+    "dining": "restaurant|coffee|cafe|pizza|doordash|uber eats|кафе|ресторан|кофе|доставка еды",
+    "transport": "metro|train|taxi|uber|lyft|bus fare|fuel|транспорт|такси|метро|азс",
+    "housing": "rent|mortgage|аренда|ипотека",
+    "utilities": "utility|utilities|electric|internet|phone bill|связь|жкх|интернет",
+    "health": "pharmacy|hospital|clinic|аптек|здоровье",
+    "education": "tuition|school|university|textbook|обучение|образование",
+    "subscriptions": "subscription|spotify|netflix|подписк",
+    "shopping": "shopping|amazon|ozon|wildberries|одежда",
+    "fees": "bank fee|service charge|комиссия",
+    "entertainment": "cinema|theater|concert|кино|развлеч",
+}
+CATEGORIES = set(RULES) | {"other", "transfer", "income", "salary", "refund"}
+HEADERS = {
+    "date": ["date", "transaction date", "posting date", "дата", "дата операции", "дата платежа"],
+    "description": ["description", "merchant", "details", "narrative", "описание", "описание операции", "назначение платежа"],
+    "amount": ["amount", "transaction amount", "сумма", "сумма операции", "сумма платежа"],
+    "credit": ["credit", "deposit", "income", "приход", "зачисление"],
+    "debit": ["debit", "withdrawal", "expense", "расход", "списание"],
+    "currency": ["currency", "валюта", "валюта операции", "валюта платежа"],
+    "id": ["transaction id", "идентификатор операции", "номер операции"],
+    "category": ["category", "категория"],
+}
+
+
+class InputError(ValueError):
+    pass
+
+
+def database():
+    DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    con = sqlite3.connect(DB, timeout=10)
+    os.chmod(DB, 0o600)
+    con.row_factory = sqlite3.Row
+    con.executescript("""
+        CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE,
+            day TEXT, currency TEXT, account TEXT, description TEXT, cents INTEGER, category TEXT);
+        CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
+            PRIMARY KEY(month,currency));
+        CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
+            title TEXT, due INTEGER, state TEXT, event TEXT UNIQUE);
+        CREATE TABLE IF NOT EXISTS reminders(key TEXT PRIMARY KEY);
+    """)
+    return con
+
+
+def money(value):
+    raw = str(value).strip().replace("−", "-")
+    raw = re.sub(r"\s+", "", raw)
+    if raw.startswith("(") and raw.endswith(")"):
+        raw = "-" + raw[1:-1]
+    if re.fullmatch(r"[+-]?\d{1,3}(,\d{3})+\.\d{1,2}", raw):
+        raw = raw.replace(",", "")
+    if re.fullmatch(r"[+-]?\d{1,3}(\.\d{3})+,\d{1,2}", raw):
+        raw = raw.replace(".", "")
+    if not re.fullmatch(r"[+-]?\d{1,12}([.,]\d{1,2})?", raw):
+        raise InputError("Expected a number with up to two decimal places.")
+    return int(Decimal(raw.replace(",", ".")) * 100)
+
+
+def fmt(n):
+    return f"{Decimal(n) / 100:,.2f}"
+
+
+def classify(text, amount):
+    text = text.casefold()
+    if re.search("own account|internal transfer|между своими", text):
+        return "transfer"
+    if amount > 0:
+        if re.search("payroll|salary|зарплат", text):
+            return "salary"
+        return "refund" if re.search("refund|возврат", text) else "income"
+    return next((k for k, pattern in RULES.items() if re.search(pattern, text)), "other")
+
+
+def parse_day(value):
+    if isinstance(value, datetime):
+        return value.date().isoformat()
+    for pattern in ("%Y-%m-%d", "%d.%m.%Y"):
+        try:
+            return datetime.strptime(str(value).split()[0], pattern).date().isoformat()
+        except (ValueError, IndexError):
+            continue
+    raise InputError("Use Excel dates, YYYY-MM-DD or DD.MM.YYYY.")
+
+
+def workbook_rows(raw):
+    try:
+        import defusedxml
+        import openpyxl
+    except ImportError:
+        raise InputError("Install the personal assistant dependencies on the PC.")
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if sum(f.file_size for f in archive.infolist()) > 32 * 1024 * 1024:
+            raise InputError("Expanded workbook exceeds 32 MiB.")
+    with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False,
+                                       keep_links=False)) as book:
+        sheet = book.worksheets[0]
+        header = None
+        for num, row in enumerate(sheet.iter_rows(values_only=True, max_col=80), 1):
+            if num > 20050:
+                raise InputError("Split the worksheet into smaller files.")
+            if header is None:
+                names = [str(x).strip().casefold() for x in row]
+                cols = {key: names.index(alias) for key, aliases in HEADERS.items()
+                        for alias in aliases if alias in names}
+                if {"date", "description"} <= cols.keys() and (
+                        "amount" in cols or {"credit", "debit"} <= cols.keys()):
+                    header = cols
+                elif num >= 50:
+                    break
+                continue
+            record = {key: row[i] for key, i in header.items()}
+            if any(x is not None for x in record.values()):
+                yield num, record
+        if not header:
+            raise InputError("First sheet needs Date, Description and Amount or Debit and Credit.")
+
+
+PDF_DATE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})")
+PDF_HEADERS = {
+    **HEADERS,
+    "description": HEADERS["description"] + ["transaction details", "particulars", "операция"],
+    "balance": ["balance", "running balance", "остаток", "остаток по счету"],
+    "debit": HEADERS["debit"] + ["withdrawals", "money out", "дебет"],
+    "credit": HEADERS["credit"] + ["deposits", "money in", "кредит"],
+}
+
+
+def pdf_header(words):
+    """Locate column headings without assuming a fixed page width or bank."""
+    columns = []
+    i = 0
+    while i < len(words):
+        for length in range(min(4, len(words)-i), 0, -1):
+            label = " ".join(w["text"].strip(":").casefold() for w in words[i:i+length])
+            key = next((k for k, aliases in PDF_HEADERS.items() if label in aliases), None)
+            if key:
+                columns.append((key, words[i]["x0"], words[i+length-1]["x1"]))
+                i += length
+                break
+        else:
+            i += 1
+    keys = {c[0] for c in columns}
+    if {"date", "description"} <= keys:
+        if len(keys) != len(columns) or keys & {"amount", "debit", "credit"} not in (
+                {"amount"}, {"credit", "debit"}):
+            raise InputError("Ambiguous PDF columns. Use one Amount column or Debit and Credit.")
+        return columns
+
+
+def pdf_amount(text, currency):
+    text = text.strip()
+    if text in ("", "-", "—"):
+        return None
+    symbols = {"$": "USD", "€": "EUR", "£": "GBP", "₽": "RUB", "руб.": "RUB"}
+    for mark in re.findall(r"[A-Za-z]{3}|руб\.|[$€£₽]", text):
+        if symbols.get(mark, mark.upper()) != currency:
+            raise InputError("Currency mismatch.")
+        text = text.replace(mark, "").strip()
+    text = re.sub(r"^([+−(-]) +", r"\1", text)
+    if not re.fullmatch(r"[+−(-]?(?:\d{1,3}(?: \d{3})+|[\d.,]+)(?:[.,]\d{2})?\)?", text):
+        raise InputError("Unclear PDF amount.")
+    return money(text)
+
+
+def pdf_rows(raw, currency):
+    try:
+        import pdfplumber
+    except ImportError:
+        raise InputError("Run enable-personal.sh on the PC to install PDF support.")
+    columns = None
+    try:
+        with pdfplumber.open(io.BytesIO(raw)) as pdf:
+            if not 1 <= len(pdf.pages) <= 100:
+                raise InputError("Use a PDF with 1 to 100 pages.")
+            for page in pdf.pages:
+                lines = page.extract_text_lines(layout=False, return_chars=True)
+                if not lines:
+                    raise InputError(f"Page {page.page_number} has no readable text. Scans need OCR first.")
+                for number, line in enumerate(lines, 1):
+                    location = f"PDF page {page.page_number}, line {number}"
+                    words = pdfplumber.utils.extract_words(line["chars"], x_tolerance=2)
+                    text = " ".join(w["text"] for w in words)
+                    header = pdf_header(words)
+                    if header:
+                        columns = header
+                        continue
+                    if not PDF_DATE.match(text):
+                        if re.match(r"^\d{1,4}[-./]\d{1,2}[-./]\d{1,4}\b", text):
+                            raise InputError(f"{location}. Unsupported date format.")
+                        if columns and re.search(r"\d[.,]\d{2}\b", text) and not re.match(
+                                r"(?i)^(?:opening balance|closing balance|total\b|итого\b|остаток\b)", text):
+                            raise InputError(f"{location}. Unclear transaction or wrapped amount.")
+                        continue
+                    if not columns:
+                        raise InputError(f"{location}. Cannot identify transaction columns.")
+                    cells = {key: [] for key, _, _ in columns}
+                    # Banks often right-align numbers and left-align text.
+                    groups = []
+                    for word in words:
+                        if groups and word["x0"] - groups[-1]["x1"] <= 6:
+                            groups[-1]["text"] += " " + word["text"]
+                            groups[-1]["x1"] = word["x1"]
+                        else:
+                            groups.append(dict(word))
+                    for word in groups:
+                        left, right = word["x0"], word["x1"]
+                        index = max((i for i, (_, x, _) in enumerate(columns) if x <= left+4), default=0)
+                        if index+1 < len(columns):
+                            key, x, end = columns[index+1]
+                            if key in ("debit", "credit", "amount", "balance") and abs(right-end) <= 5:
+                                index += 1
+                        cells[columns[index][0]].append(word["text"])
+                    row = {key: " ".join(parts) for key, parts in cells.items()}
+                    if not re.fullmatch(PDF_DATE.pattern + r"(?: \d\d:\d\d(?::\d\d)?)?", row["date"]):
+                        raise InputError(f"{location}. Unclear date column.")
+                    try:
+                        amounts = [key for key in ("amount", "debit", "credit") if key in row]
+                        for key in amounts:
+                            cents = pdf_amount(row[key], currency)
+                            row[key] = None if cents is None else Decimal(cents) / 100
+                        if all(row[k] is None for k in amounts):
+                            raise InputError("Missing amount.")
+                    except InputError as exc:
+                        raise InputError(f"{location}. {exc} No rows imported.") from exc
+                    if not row.get("id"):
+                        row.pop("id", None)
+                    yield location, row
+                page.close()
+    except InputError:
+        raise
+    except Exception:
+        raise InputError("Cannot read PDF. Use an unlocked PDF with selectable text.") from None
+
+
+def import_statement(con, raw, currency, account):
+    if not re.fullmatch("[A-Z]{3}", currency) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", account):
+        raise InputError(HELP)
+    if len(raw) > 5 * 1024 * 1024:
+        raise InputError("Maximum statement size is 5 MiB.")
+    rows = pdf_rows(raw, currency) if raw.startswith(b"%PDF-") else workbook_rows(raw)
+    duplicates = Counter()
+    months = set()
+    inserted = total = 0
+    with con:
+        for num, row in rows:
+            try:
+                day = parse_day(row["date"])
+                desc = " ".join(str(row["description"] or "").split())
+                if not desc or desc.startswith("=") or len(desc) > 1000:
+                    raise InputError("Use a plain text description.")
+                if row.get("currency") and str(row["currency"]).strip().upper() != currency:
+                    raise InputError("Currency mismatch. Split statements by currency.")
+                if "amount" in row:
+                    amount = money(row["amount"])
+                else:
+                    credit, debit = (abs(money(row[k] or 0)) for k in ("credit", "debit"))
+                    if credit and debit:
+                        raise InputError("Both debit and credit have amounts.")
+                    amount = credit - debit
+            except InputError as exc:
+                raise InputError(f"Row {num}. {exc} No rows imported.") from exc
+            key = [account, currency, day, amount, desc]
+            if row.get("id") is not None:
+                key = [account, currency, str(row["id"])]
+            else:
+                duplicates[tuple(key)] += 1
+                key.append(duplicates[tuple(key)])
+            fingerprint = sha256(json.dumps(key).encode()).hexdigest()
+            category = classify(str(row.get("category", "")) + " " + desc, amount)
+            inserted += con.execute("""INSERT OR IGNORE INTO entries
+                (fingerprint,day,currency,account,description,cents,category) VALUES(?,?,?,?,?,?,?)""",
+                (fingerprint, day, currency, account, desc, amount, category)).rowcount
+            months.add(day[:7])
+            total += 1
+        if not total:
+            raise InputError("No transactions found.")
+    return f"Added {inserted}. Skipped {total-inserted} duplicates.\n" + "\n".join(
+        summary(con, month, currency) for month in sorted(months, reverse=True)[:3])
+
+
+def summary(con, month, currency):
+    income = spending = 0
+    groups = Counter()
+    for row in con.execute("""SELECT category,cents FROM entries WHERE substr(day,1,7)=?
+            AND currency=? AND category!='transfer'""", (month, currency)):
+        n = row["cents"]
+        if n > 0:
+            income += n
+        else:
+            spending -= n
+            groups[row["category"]] -= n
+    lines = [f"{month} · {currency}", f"Income {fmt(income)} · Spending {fmt(spending)}",
+             f"Net {fmt(income-spending)}"]
+    budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
+    if budget:
+        lines.append(f"Budget {fmt(budget[0])}")
+        left = budget[0] - spending
+        lines.append(("Remaining " if left >= 0 else "Over budget by ") + fmt(abs(left)))
+        if left < 0:
+            lines.append("That limit wasn’t a decorative flourish. Let’s check the receipts.")
+        elif left == 0:
+            lines.append("Every last penny accounted for. No room for extras.")
+        elif spending * 10 >= budget[0] * 9:
+            lines.append("Steady on. You’ve used at least 90% of the budget.")
+        today = date.today()
+        if left > 0 and today.isoformat()[:7] == month:
+            days = monthrange(today.year, today.month)[1] - today.day + 1
+            lines.append(f"Daily allowance including today {fmt(left // days)}")
+    lines.extend(f"{key.title()} {fmt(value)}" for key, value in groups.most_common())
+    for key, value in groups.most_common():
+        if key in ("dining", "entertainment", "shopping", "subscriptions") and value >= 10:
+            if budget and left < 0 and value >= -left:
+                lines.append(f"Next month, cap {key} at {fmt(value+left)} to cover this gap at the same spending level elsewhere.")
+            else:
+                lines.append(f"Cutting {key} by 10% would save about {fmt(value//10)}.")
+            break
+    if groups["other"]:
+        lines.append("Review uncategorized spending with /entries.")
+    return "\n".join(lines)
+
+
+def accountant(con, args, fetch):
+    cmd, *parts = args
+    if cmd == "/statement" and len(parts) == 2:
+        try:
+            raw = base64.b64decode(fetch()["content"], validate=True)
+            return import_statement(con, raw, parts[0].upper(), parts[1])
+        except InputError:
+            raise
+        except Exception:
+            raise InputError("Could not read the statement. Attach a valid .xlsx or .pdf with /statement USD checking.")
+    if cmd == "/category" and len(parts) == 2 and parts[0].isdigit():
+        if parts[1] not in CATEGORIES:
+            return "Choose " + ", ".join(sorted(CATEGORIES))
+        with con:
+            changed = con.execute("UPDATE entries SET category=? WHERE id=?", (parts[1], parts[0]))
+        return "Category updated." if changed.rowcount else "Entry not found."
+    if cmd not in ("/month", "/entries", "/budget") or len(parts) not in (2, 3):
+        return HELP
+    month, currency = parts[0], parts[1].upper()
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month) or not re.fullmatch("[A-Z]{3}", currency):
+        return HELP
+    if cmd == "/budget":
+        if len(parts) != 3 or (limit := money(parts[2])) <= 0:
+            return HELP
+        with con:
+            con.execute("INSERT OR REPLACE INTO budgets VALUES(?,?,?)", (month, currency, limit))
+    if cmd == "/entries":
+        page = parts[2] if len(parts) == 3 else "1"
+        if not re.fullmatch("[1-9][0-9]{0,5}", page):
+            return HELP
+        rows = con.execute("""SELECT * FROM entries WHERE substr(day,1,7)=? AND currency=?
+            ORDER BY day DESC,id DESC LIMIT 15 OFFSET ?""", (month, currency, (int(page)-1)*15))
+        return "\n".join(f"#{r['id']} {r['day']} {fmt(r['cents'])} {r['category']} · {r['description'][:80]}"
+                         for r in rows) or "No entries on this page."
+    return summary(con, month, currency)
+
+
+if __name__ == "__main__":
+    import sys
+    os.umask(0o077)
+    _, path, currency, account = sys.argv
+    with closing(database()) as con:
+        print(import_statement(con, Path(path).read_bytes(), currency.upper(), account))

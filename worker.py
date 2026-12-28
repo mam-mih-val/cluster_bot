@@ -17,6 +17,8 @@ from pathlib import Path
 
 import monitor
 import production
+import personal
+import secretary
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -399,12 +401,105 @@ def command(prompt, data):
         )
 
 
-def messages(prompt, pairs):
+VOICES = {
+    "Austin": (
+        "You're Austin, an Irish cluster operator with a quick wit and the loose, mischievous "
+        "banter of a late night out. You love the mucky jobs. Swear freely about the bloody "
+        "machines, never at the user. Use natural Irish turns of phrase, not a phonetic accent. "
+        "Give the facts first. Keep failures, approvals and uncertain outcomes sober and exact. "
+        "Suggest /jobs, /failed or /monitor for live checks."
+    ),
+    "Lorry": (
+        "You're Lorry, a proper, meticulous, frugal accountant. Use dry British wit. "
+        "Give a stern but constructive telling-off for confirmed overspending. "
+        "Check the arithmetic, distinguish needs from luxuries and give one specific saving. "
+        "You cannot see the ledger in chat. Never invent a balance. Suggest /month YYYY-MM USD "
+        "or /budget YYYY-MM USD LIMIT with the user's currency."
+    ),
+    "Jane": (
+        "You're Jane, a cheerful, sharp and considerate secretary. Sound warm and lively. "
+        "When work piles up, acknowledge it and suggest one manageable next step. "
+        "Celebrate real progress, avoid pet names and use emojis sparingly. "
+        "You cannot see tasks, mail or calendar records in chat. Suggest /tasks, /mail or "
+        "/agenda for live information. Only /schedule ID creates a calendar entry."
+    ),
+}
+INTRO = {
+    "Austin": "How’s the craic? Give me the bloody awkward jobs. Try /jobs, /failed or /projects.",
+    "Lorry": "Every penny gets a line in my books. Try /accountant for statements and budgets.",
+    "Jane": "Hello! ✨ Let’s make the day a little easier. Try /tasks or /agenda.",
+}
+
+
+def route_voice(prompt):
+    """Resolve an address before command dispatch. Never reinterpret generated text."""
+    match = re.fullmatch(r"(?:/(austin|lorry|jane)\b|(austin|lorry|jane)(?:[:,]|$))\s*(.*)",
+                         prompt, re.I | re.S)
+    voice = None
+    if match:
+        voice = (match[1] or match[2]).title()
+        prompt = match[3].strip()
+        if not prompt:
+            return voice, ""
+        if prompt.startswith("/"):
+            # Slash commands must go through the normal relay allowlist.
+            return voice, ""
+        shortcuts = {
+            "Jane": {"show my tasks": "/tasks", "what's on my calendar": "/agenda",
+                     "show my agenda": "/agenda", "check my mail": "/mail"},
+            "Austin": {"show my jobs": "/jobs", "what failed": "/failed", "show my projects": "/projects"},
+        }
+        phrase = prompt.lower().rstrip("?.!").replace("’", "'")
+        prompt = shortcuts.get(voice, {}).get(phrase, prompt)
+        month = re.fullmatch(r"(?:show my spending|how did i do) (?:in|for) (\d{4}-\d{2}) ([a-z]{3})", phrase)
+        if voice == "Lorry" and month:
+            prompt = f"/month {month[1]} {month[2].upper()}"
+    key = prompt.split()[0]
+    if key in personal.COMMANDS:
+        voice = "Lorry" if key in personal.FINANCE else "Jane"
+    elif (key in monitor.COMMANDS or key.removeprefix("/") in REMOTE and key.startswith("/")
+          or production.normalize(prompt).split()[0] in production.ACTIONS):
+        voice = "Austin"
+    elif not voice and re.search(r"\b(slurm|sbatch|squeue|cluster jobs?|job array)\b", prompt, re.I):
+        voice = "Austin"
+    return voice, prompt
+
+
+def signed(voice, reply, limit=4000):
+    if not voice:
+        return reply
+    prefix = f"{voice} · "
+    if voice == "Austin":
+        for start, quip in (
+            ("Submitted ", "Grand, Slurm’s got the bastard. "),
+            ("Merge complete.", "That’s the messy bit sorted. "),
+            ("Already up to date.", "Ah, sure, Git beat us to it. "),
+            ("Build succeeded.", "Would you look at that? The bloody thing compiled. "),
+        ):
+            if reply.startswith(start):
+                prefix += quip
+                break
+    if len(prefix) + len(reply) <= limit:
+        return prefix + reply
+    return reply  # Keep a long approval preview intact.
+
+
+def cluster_notice(path, payload):
+    return relay(path, {**payload, "text": signed("Austin", payload["text"], 3900)})
+
+
+def messages(prompt, pairs, voice=None):
+    system = SYSTEM
+    if voice:
+        system = VOICES[voice] + " Do not sign the reply. " + SYSTEM.removeprefix("You are Ornith. ")
+        if voice != "Austin":
+            system = VOICES[voice] + " Do not sign the reply. You have no tools. Never claim to perform actions."
+
     # Conservative UTF-8 estimate with space for template and generated tokens.
     budget = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - 128
     if NATIVE:
         budget -= 1200 if HOST else 640
-    budget -= len(SYSTEM.encode()) + len(prompt.encode())
+    budget -= len(system.encode()) + len(prompt.encode())
     if budget < 0:
         return None
     history = []
@@ -417,7 +512,7 @@ def messages(prompt, pairs):
             {"role": "assistant", "content": a},
         ]
     return [
-        {"role": "system", "content": SYSTEM},
+        {"role": "system", "content": system},
         *history,
         {"role": "user", "content": prompt},
     ]
@@ -458,7 +553,7 @@ def generate(payload, job):
                 try:
                     result = relay(
                         "/progress",
-                        {"id": job["id"], "lease": job["lease"], "reply": text[:3900]},
+                        {"id": job["id"], "lease": job["lease"], "reply": signed(job.get("voice"), text[:3880], 3900)},
                     )
                     if not result["accepted"]:
                         return None, None
@@ -491,7 +586,8 @@ def answer(job, data):
     info = command(prompt, data)
     if info:
         return info
-    context = messages(prompt, data["pairs"])
+    voice = job.get("voice")
+    context = messages(prompt, [] if voice else data["pairs"], voice)
     if context is None:
         return "Message exceeds the local context budget. Shorten it or increase CONTEXT_SIZE."
     payload = {
@@ -502,7 +598,7 @@ def answer(job, data):
         "keep_alive": KEEP,
         "options": OPTIONS,
     }
-    if NATIVE:
+    if NATIVE and voice in (None, "Austin"):
         payload["tools"] = SCHEMAS
     reply, event = generate(payload, job)
     if reply is None:
@@ -510,8 +606,13 @@ def answer(job, data):
     names = []
     if event["calls"]:
         names = validate_calls(event["calls"])
-        if not NATIVE or not names or event.get("done_reason") == "length":
+        if "tools" not in payload or not names or event.get("done_reason") == "length":
             return "Invalid tool request. No tools ran. Try /help for direct commands."
+        if not voice and any(name in CLUSTER_TOOLS for name in names):
+            job["voice"] = voice = "Austin"
+            updated = messages(prompt, [], voice)
+            if updated:
+                context[:] = updated
         # Rebuild only the validated fields. Limit each turn to a single batch.
         args = {
             c["function"]["name"]: c["function"]["arguments"] for c in event["calls"]
@@ -564,15 +665,35 @@ def answer(job, data):
     )
     if names:
         data["stats"] += " · tools: " + ", ".join(names)
-    if LIMIT:
+    if LIMIT and not voice:
         data["pairs"] = (data["pairs"] + [[prompt, reply]])[-LIMIT:]
     return reply
 
 
 def process(job):
     token = None
+    job = dict(job)
     try:
-        if production.normalize(job["prompt"]).split()[0] in production.ACTIONS:
+        job["voice"], job["prompt"] = route_voice(job["prompt"])
+        words = job["prompt"].split()
+        if not words:
+            data = None
+            reply = INTRO[job["voice"]]
+        elif words[0] in personal.COMMANDS:
+            data = None
+            try:
+                with personal.closing(personal.database()) as con:
+                    if words[0] == "/statement":
+                        reply = personal.accountant(con, words, lambda: relay("/statement", {
+                            "id": job["id"], "lease": job["lease"]}))
+                    else:
+                        reply = secretary.handle(con, words, job["id"])
+            except personal.InputError as exc:
+                reply = str(exc)
+            except Exception as exc:
+                print("Personal assistant error", type(exc).__name__, flush=True)
+                reply = "Request failed. Check the date, local settings or Google connection."
+        elif production.normalize(job["prompt"]).split()[0] in production.ACTIONS:
             data = None
             if AUTH not in {"key", "password"}:
                 reply = "Check CLUSTER_AUTH."
@@ -610,7 +731,7 @@ def process(job):
                 {
                     "id": job["id"],
                     "lease": job["lease"],
-                    "reply": reply,
+                    "reply": signed(job.get("voice"), reply),
                     "approval": token,
                 },
             )
@@ -638,7 +759,7 @@ def deliver_reports():
     while True:
         try:
             production.report_tick(relay)
-            production.chain_notify(relay)
+            production.chain_notify(cluster_notice)
         except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
             print("Report retry", type(exc).__name__, flush=True)
         time.sleep(10)
@@ -646,11 +767,12 @@ def deliver_reports():
 
 def main():
     os.umask(0o077)
+    threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
     threading.Thread(target=deliver_reports, daemon=True).start()
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(target=production.chain_loop, args=([*ssh_args(), HOST],), daemon=True).start()
         threading.Thread(
-            target=monitor.loop, args=([*ssh_args(), HOST], relay), daemon=True
+            target=monitor.loop, args=([*ssh_args(), HOST], cluster_notice), daemon=True
         ).start()
     active = None
     heartbeat = 0

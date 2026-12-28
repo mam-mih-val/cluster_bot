@@ -1,6 +1,8 @@
 """Single-owner, single-process Telegram relay."""
 
 import asyncio
+import base64
+import personal
 import os
 import re
 import secrets
@@ -34,6 +36,7 @@ def initialize():
 
         columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
         for name, kind in (
+            ("attachment", "TEXT"),
             ("preview", "TEXT"),
             ("mid", "INTEGER"),
             ("approval", "TEXT"),
@@ -93,7 +96,12 @@ def ingest(update, owner):
             value if re.fullmatch(r"/(approve|reject) [a-f0-9]{32}", value) else ""
         )
     chat = msg.get("chat", {})
+    document = msg.get("document") if not callback else None
     prompt = msg.get("text", "").strip()
+    if document:
+        caption = msg.get("caption", "").strip()
+        prompt = caption if caption.startswith("/statement ") else "/accountant"
+    attachment = None
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
         if uid < con.execute("SELECT cursor FROM state").fetchone()[0]:
@@ -108,11 +116,18 @@ def ingest(update, owner):
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
             answer = approval = None
-            if callback or prompt.split()[0] == "/updatebot":
+            if document and prompt.startswith("/statement "):
+                if count >= 25:
+                    answer = "Queue full. Try later."
+                elif not document.get("file_name", "").lower().endswith((".xlsx", ".pdf")) or document.get("file_size", 0) > 5242880:
+                    answer = "Lorry · Attach an .xlsx or .pdf up to 5 MiB."
+                else:
+                    attachment = document.get("file_id")
+            elif callback or prompt.split()[0] == "/updatebot":
                 answer, approval = update_command(con, prompt, callback)
 
             elif prompt in ("/start", "/help"):
-                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -129,7 +144,8 @@ def ingest(update, owner):
                     answer = "Use /job 12345 or /job 12345_7."
                 elif count >= 25:
                     answer = "Queue full. Try later."
-            elif callback or prompt.split()[0] in {
+            elif callback or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
+                "/austin", "/lorry", "/jane",
                 "/projects",
                 "/addproject",
                 "/removeproject",
@@ -173,8 +189,8 @@ def ingest(update, owner):
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
             con.execute(
-                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval) VALUES(?,?,?,?)",
-                (uid, prompt if answer is None else "", answer, approval),
+                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment) VALUES(?,?,?,?,?)",
+                (uid, prompt if answer is None else "", answer, approval, attachment),
             )
         con.execute("UPDATE state SET cursor=?", (uid + 1,))
         con.commit()
@@ -349,7 +365,7 @@ async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
         changed = con.execute(
-            """UPDATE jobs SET reply=?,approval=?,prompt='',lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,prompt='',attachment=NULL,lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
             (item.reply, item.approval, item.id, item.lease),
         ).rowcount
@@ -429,7 +445,7 @@ async def document(token: str, filename: str, request: Request,
             try:
                 async with httpx.AsyncClient(timeout=100) as client:
                     response = await client.post(
-                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": "Ornith report"},
+                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": "Austin · Report ready. That’s the paperwork sorted."},
                         files={"document": (filename, bytes(data), "application/pdf")},
                     )
                 if not response.is_success or not response.json().get("ok"):
@@ -470,3 +486,36 @@ async def finish_update(role: str, item: UpdateResult, authorization: str = Head
                         (-notice.lastrowid, f"Ornith update · {role} · {status}"))
         con.commit()
     return {"accepted": True}
+
+
+class StatementRequest(BaseModel):
+    id: int
+    lease: str
+
+
+@app.post("/statement")
+async def statement(item: StatementRequest, authorization: str = Header("")):
+    authorize(authorization)
+    with closing(db()) as con:
+        row = con.execute("""SELECT attachment FROM jobs WHERE id=? AND lease=?
+            AND until_ts>? AND reply IS NULL""", (item.id, item.lease, time.time())).fetchone()
+    if not row or not row[0]:
+        raise HTTPException(404)
+    token = os.environ["BOT_TOKEN"]
+    try:
+        async with httpx.AsyncClient(timeout=10, trust_env=False) as client:
+            response = await client.post(f"https://api.telegram.org/bot{token}/getFile",
+                                         json={"file_id": row[0]})
+            path = response.json()["result"]["file_path"]
+            if not re.fullmatch(r"documents/[a-zA-Z0-9_.-]+\.(?:xlsx|pdf)", path, re.I):
+                raise HTTPException(400)
+            data = bytearray()
+            async with client.stream("GET", f"https://api.telegram.org/file/bot{token}/{path}") as stream:
+                stream.raise_for_status()
+                async for chunk in stream.aiter_bytes():
+                    data.extend(chunk)
+                    if len(data) > 5242880:
+                        raise HTTPException(413)
+    except (httpx.HTTPError, KeyError, TypeError, ValueError):
+        raise HTTPException(502, "Statement unavailable") from None
+    return {"content": base64.b64encode(data).decode()}

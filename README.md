@@ -12,7 +12,8 @@ connects to the cluster over SSH.
 | Install Ornith for the first time | Set up the [VPS relay](#vps-relay), then the [worker PC](#worker-pc). |
 | Move to another PC | Keep the relay. Follow the [worker PC instructions](#worker-pc). |
 | Maintain the bot | [Troubleshooting](#troubleshooting) · [Manual updates](#manual-bot-updates) · [Automatic updates](#optional-automatic-updates) |
-| Use the bot | [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
+| Use the bot | [Meet the team](#meet-the-team) · [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
+| Manage personal information | [Accountant and secretary](#accountant-and-secretary) |
 | Use a cluster | [SSH setup](#optional-slurm-access) · [Projects and builds](#optional-bmn-production-workflow) · [NCX](#ncx-monitor-experimental) |
 | Process data | [Run 8 with flo_env](#flo_env-run-8-via-telegram) · [Job alerts](#watch-slurm-jobs) · [ROOT merges](#merge-root-files-with-approval) · [PDF reports](#run-a-report-over-ssh) |
 
@@ -287,6 +288,175 @@ imports. The VPS builds the new image before it replaces the relay, then checks
 HTTP and SQLite. These checks do not test SSH, Telegram or Ollama.
 If startup fails, the updater tries to restore the previous modules or image.
 It retries at the next check. Service may stop briefly during an update.
+
+## Meet the team
+
+Use a name followed by a comma or the matching slash command. Send the
+slash command alone for an introduction. You can still use the original
+commands directly.
+
+| Agent | Role | Try it |
+| --- | --- | --- |
+| Austin (`/austin`) | Irish cluster operator with a sharp sense of humour and a foul mouth | “Austin, show my jobs” or “Austin, update the ncx-flo project from git” |
+| Lorry (`/lorry`) | A meticulous accountant who calls out overspending | “Lorry, show my spending for 2026-12 USD” |
+| Jane (`/jane`) | A cheerful secretary who helps you plan a busy day | “Jane, show my tasks” or “Jane, what’s on my calendar?” |
+
+Austin also recognizes “what failed” and “show my projects”. Jane recognizes
+“show my agenda” and “check my mail”. These shortcuts use the same checks
+and approvals as the corresponding commands. The agent name appears on
+replies and alerts. The worker formats financial totals, reminders and
+approval previews directly.
+
+For general advice, try `/jane Help me break a big project into three steps`.
+Named chat uses local Ollama without loading or saving chat history. Lorry
+and Jane cannot look up personal records in free-form chat. Use the commands
+or the specific phrases above. Do not paste account details or private mail
+into chat. Regular chat without a name still uses Ornith.
+
+## Accountant and secretary
+
+Both assistants run on the worker PC. They work without Ollama and SSH.
+Send `/accountant` or `/secretary` for examples. Use the commands below so
+the worker keeps personal records out of the chat model and chat history.
+
+### Install on the worker PC
+
+Update the relay and worker first. If upgrading from a version that only
+installs three Python modules, pull the new installer before starting it.
+Run as the worker user with Python 3.12 or later and the Python venv package.
+
+```bash
+cd ~/cluster_bot
+git pull --ff-only origin work
+bash install-worker.sh
+bash enable-personal.sh
+```
+
+The last command creates a private Python environment and restarts the
+worker. Repeat it if `personal-requirements.txt` changes. Set `PERSONAL_TZ`
+in `~/.config/ornith/worker.env` to an IANA time zone such as `Europe/Paris`.
+Restart the worker after changes. The default is the PC's local time.
+
+**Privacy.** The PC stores entries, budgets, task titles and reminder records
+in `~/.local/share/ornith/personal.db`. This file is private to the user but
+is not encrypted. Protect the PC and backups. The chat command `/clear` does
+not remove this database. Telegram and the VPS see bot messages, including
+summaries, task titles, calendar reminders and any attached files. Telegram
+bot chats have no end-to-end encryption. Never send bank logins or Google
+credentials. Use a local import if the statement contains sensitive data.
+
+### Import a PDF or Excel statement
+
+Use an unlocked, text-based `.pdf` or a plain `.xlsx` file. Use one account and one currency per file.
+Choose a short nickname for the account instead of its account number.
+For a private import, run this on the worker PC with your own path and currency.
+
+```bash
+~/.local/share/ornith/personal-venv/bin/python ~/cluster_bot/personal.py ~/Downloads/statement.xlsx USD checking
+```
+
+Replace `statement.xlsx` with `statement.pdf` for a PDF.
+To use Telegram, attach the statement as a document with the caption
+`/statement USD checking`. The relay downloads the file when the worker
+requests it. It holds the file in memory and clears its queued file ID
+after the worker returns a result. Telegram may retain the original file.
+
+**PDF statements.** Use a PDF with selectable text, up to 5 MiB and 100 pages.
+The reader expects a table with one header line and one line per transaction.
+Each row must start with a date in YYYY-MM-DD or DD.MM.YYYY format.
+Use Description and a signed Amount, or separate Debit and Credit columns.
+The reader ignores a labelled Balance column. Positive amounts count as credits.
+Use the currency from the statement in your caption. Check the transaction
+count and totals against the original, especially on your first import.
+Bank layouts vary. Image-only scans, locked files and multiline tables
+are unsupported. Use a local OCR tool first for scans and verify the text.
+If you already installed the Excel reader, rerun `bash ~/cluster_bot/enable-personal.sh`
+after updating the PC and relay.
+
+**Excel statements.** Use the first worksheet. Put the header in the first 50 rows and the data
+in the first 80 columns. Keep the workbook below 5 MiB and 20,000 entries.
+Remove totals, footers and formulas. English and common Russian column names
+are supported. This example uses sample data.
+
+| Date | Description | Amount | Currency | Transaction ID |
+| --- | --- | ---: | --- | --- |
+| 2026-12-01 | Salary | 1200.00 | USD | t1 |
+| 2026-12-02 | Supermarket | -46.25 | USD | t2 |
+
+Use Excel dates, YYYY-MM-DD or DD.MM.YYYY. Positive amounts are credits.
+Negative amounts are spending. You can replace Amount with Debit and Credit.
+Use up to two decimal places. Currency and Transaction ID are optional.
+Keep the same account nickname when importing overlapping statements.
+Without transaction IDs, matching uses date, amount, description and occurrence
+within the file. Check identical purchases when importing partial statements.
+
+| Command | Action |
+| --- | --- |
+| `/month 2026-12 USD` | Show income, spending by category, net income and a possible saving. |
+| `/budget 2026-12 USD 750` | Set a spending limit for that month. Check the balance after imports or with `/month`. |
+| `/entries 2026-12 USD 1` | Review 15 transactions. Increase the page number to see more. |
+| `/category 17 groceries` | Correct the category of transaction 17. |
+| `/category 18 transfer` | Exclude a transfer between your accounts from both totals. |
+
+Categories use keywords. Check the results, especially transfers and refunds.
+Refunds count as credits. Net income is credits minus spending. The budget
+uses gross spending. The summary combines accounts in one currency and never
+converts between currencies. Balances reflect only the statements you import.
+
+### Manage tasks and reminders
+
+Local tasks work without Google. Keep the worker awake and connected.
+Reminders run about once a minute. Do not rely on the bot as your only
+alarm. A sleeping PC can miss meetings.
+
+| Command | Action |
+| --- | --- |
+| `/task 2027-01-15 14:00 Send the draft` | Create a local task. Replace the date and time as needed. |
+| `/tasks` or `/tasks 2` | Show open tasks, calendar tasks and email suggestions by page. |
+| `/done 3` | Complete a task and stop its local reminders. |
+| `/dismiss 4` | Hide an unwanted suggestion. |
+| `/mail` | Check the Gmail label now. |
+| `/schedule 3` | Confirm the displayed task time and create a private 30-minute event on your primary Google Calendar. |
+| `/schedule 3 2027-01-15 15:30` | Confirm a different time and create the event immediately. |
+| `/agenda` | Show up to 20 Google events for the next seven days. |
+
+Tasks have reminders within 24 hours, within 15 minutes and when due.
+Timed meetings have reminders up to 15 minutes before the start and while
+in progress. All-day events appear in the agenda. Edit or delete existing
+calendar events in Google Calendar. Completing a local task does not delete
+the event.
+
+### Connect Gmail and Google Calendar
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), enable the
+   Gmail API and Google Calendar API. Configure OAuth consent. Add your
+   account as a test user if the app is in testing.
+2. Create an OAuth client of type **Desktop app**. Save its JSON file on
+   the PC as `~/.config/ornith/google-client.json`. Keep it out of Git.
+3. Run these commands on the PC. Sign in through the local browser.
+
+```bash
+chmod 600 ~/.config/ornith/google-client.json
+~/.local/share/ornith/personal-venv/bin/python ~/cluster_bot/secretary.py
+```
+
+4. Review the permissions. Google grants read access to Gmail and permission
+   to manage events on calendars you own. Ornith queries only messages with
+   the label `Ornith` from the last 30 days and uses the primary calendar.
+   The worker stores the refresh token in `~/.config/ornith/google-token.json`.
+   Reconnect if Google expires the grant.
+5. Create the Gmail label **Ornith**. Apply it manually or with a Gmail
+   filter. The worker checks every five minutes and imports up to 20 new
+   suggestions per scan. Each labelled email becomes one suggestion.
+6. Read the suggestion with `/tasks`. Check the subject and time against the
+   original message. Only `/schedule` creates an event. No guests are invited.
+
+The worker looks for one date in the subject and plain text or snippet.
+Examples include `2027-01-15 14:00`, `15.01.2027` and `January 15, 2027 at 2 PM`.
+A date without a time defaults to 09:00. Check time zones yourself.
+For missing or ambiguous dates, give the time in `/schedule`.
+Email bodies are not saved in the local task database. To disconnect,
+revoke access in your Google account and remove the local token file.
 
 ## Settings and privacy
 
@@ -746,7 +916,7 @@ Use a Python 3.12 virtual environment. Install CMake to include the build test.
 Run these commands in the repository.
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt -r personal-requirements.txt reportlab
 python -m unittest -v
 ```
 

@@ -160,7 +160,7 @@ def tick(ssh, relay):
                     misses = 0 if active else misses + 1
                     notice = approval = None
                     if misses >= 2:
-                        notice = f"{ssh[-1]} · {target} · All {len(ids)} watched jobs have left the active queue. Success is unverified. Check /failed and /history."
+                        notice = f"{ssh[-1]} · {target} · All {len(ids)} watched jobs have left the active queue. Success is unverified. Slurm’s gone quiet. Let’s check the bloody receipts with /failed and /history."
                         if request:
                             spec = json.loads(request)
                             try:

@@ -4,3 +4,8 @@ __pycache__/
 .venv/
 *.db*
 projects.json
+
+google-client.json
+google-token.json
+*.xlsx
+*.pdf
