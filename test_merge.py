@@ -19,7 +19,7 @@ class MergeTests(unittest.TestCase):
         for name, body in {
             "ssh": 'exec bash -c "$2"',
             "sbatch": 'cat > batch.sh; echo 123',
-            "hadd": '[[ "$1 $2 $3" == "-j 4 -f" ]]; shift 3; while read -r file; do cat "$file"; done < "${2#@}" > "$1"',
+            "hadd": '[[ "$1 $2 $3" == "-j 32 -f" ]]; shift 3; while read -r file; do cat "$file"; done < "${2#@}" > "$1"',
         }.items():
             path = root / name
             path.write_text("#!/bin/bash\nset -e\n" + body)

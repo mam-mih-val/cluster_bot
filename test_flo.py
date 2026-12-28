@@ -33,10 +33,11 @@ echo task > "$out/{file}"
             "sbatch": """if [[ $2 == --array=1-2 ]]; then
   for i in 1 2; do SLURM_ARRAY_TASK_ID=$i bash "$3" "$4"; done
 else
+  [[ $2 == --cpus-per-task=32 ]]
   bash
 fi
 echo 123""",
-            "hadd": 'cat $(cat "${4#@}") > "$3"',
+            "hadd": '[[ "$1 $2" == "-j 32" ]] && cat $(cat "${4#@}") > "$3"',
             "process": """test -s "$1" && test -s "$2"
 mkdir "$3"
 echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,

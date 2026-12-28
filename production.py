@@ -17,7 +17,7 @@ CONFIG = Path.home() / ".config/ornith/projects.json"
 DB = Path.home() / ".local/share/ornith/approvals.db"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-ACTIONS = {"/flo", "/report", "/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
+ACTIONS = {"/flo", "/report", "/merge", "/projects", "/gitstatus", "/pull", "/build", "/submit", "/approve", "/reject"}
 
 
 class PreflightError(ValueError):
@@ -213,7 +213,7 @@ cd -- "$1"
 [[ $(git rev-parse --show-toplevel) == "$PWD" ]] || exit 10
 branch=$(git symbolic-ref --short HEAD)
 head=$(git rev-parse HEAD)
-if [[ $3 == submit ]]; then
+if [[ $3 != gitstatus ]]; then
     dirty=$(git status --porcelain --untracked-files=no)
 else
     dirty=$(git status --porcelain)
@@ -226,6 +226,15 @@ fi
 if [[ $3 == pull ]]; then
     target=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
     snapshot="$branch $head $target"
+elif [[ $3 == build ]]; then
+    [[ ! -L build && -f build/CMakeCache.txt && ! -L build/CMakeCache.txt ]] || exit 16
+    grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" build/CMakeCache.txt || exit 16
+    digest=$(
+        { sha256sum build/CMakeCache.txt
+          if [[ -n $7 ]]; then sha256sum "$7"; fi
+        } | sha256sum | cut -d' ' -f1
+    )
+    snapshot="$branch $head $digest"
 else
     [[ -f $2 && ! -L $2 && $(realpath "$2") == "$PWD/$2" ]] || exit 12
     tmp=$(mktemp -d)
@@ -262,8 +271,18 @@ fi
 if [[ $3 == pull ]]; then
     git fetch --quiet origin "refs/heads/$branch"
     [[ $(git rev-parse FETCH_HEAD) == "$target" ]] || exit 15
-    git merge --ff-only --quiet "$target" >&2
+    git merge --ff-only --no-overwrite-ignore --quiet "$target" >&2 || exit 17
     git rev-parse HEAD
+elif [[ $3 == build ]]; then
+    if [[ -n $7 ]]; then
+        set +u
+        source "$7" >&2
+        set -euo pipefail
+        cd -- "$1"
+    fi
+    log=$(mktemp build/ornith-build.XXXXXXXX)
+    echo "$log"
+    cmake --build build -j4 > "$log" 2>&1 || exit 18
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
@@ -288,23 +307,33 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
         out,
         snapshot,
         exclude,
+        p.get("setup", "") if action == "build" else "",
     ]
     try:
         run = subprocess.run(
             [*ssh, shlex.join(args)],
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=540 if action == "build" and snapshot else 45,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
+    if action == "build" and snapshot:
+        log = run.stdout.strip()
+        if run.returncode in (0, 18) and re.fullmatch(r"build/ornith-build\.[a-zA-Z0-9]{8}", log):
+            status = "Build failed" if run.returncode else "Build succeeded"
+            return f"{status}. Log: {p['directory']}/{log}"
+        return None
     if run.returncode:
+        if run.returncode == 17:
+            raise PreflightError("Fast-forward refused. Check for conflicting local files or divergent history.")
         if snapshot:
             return None
         raise PreflightError(
             {
-                11: "Working tree is dirty. Review it locally first.",
+                11: "Tracked files have local changes. Review them locally first.",
+                16: "Check build/CMakeCache.txt. Configure build/ for this project first.",
                 12: "Check the script path, symlinks and tracked file contents.",
                 13: "Check the output directory and symlinks.",
                 14: "Existing task or submission marker. Choose another output name.",
@@ -542,7 +571,7 @@ def handle(prompt, host, ssh):
             re.fullmatch(NAME, w) for w in words[1:]
         ):
             return (
-                "Use /gitstatus NAME, /pull NAME or /submit NAME FILE.sh OUTPUT. Use one simple output name.",
+                "Use /gitstatus NAME, /pull NAME, /build NAME or /submit NAME FILE.sh OUTPUT. Use one simple output name.",
                 None,
             )
         name = words[1]
@@ -553,12 +582,19 @@ def handle(prompt, host, ssh):
                 return "Choose one .sh filename from batch/.", None
     projects = profiles()
     p = settings(projects, name, host, script)
+    if action == "build":
+        setup = p.get("setup", os.getenv("REPORT_SETUP", ""))
+        if not isinstance(setup, str) or (setup and not re.fullmatch("/" + PATH, setup)):
+            raise PreflightError("Use an absolute setup script path.")
+        p["setup"] = setup
     if plan:
         if p != plan["profile"]:
             return "Profile changed. Request a new preview.", None
         if plan.get("nodes") is not None and unhealthy(ssh) != plan["nodes"]:
             return "NCX health changed. No submission. Request a fresh preview.", None
         result = query(ssh, p, action, out, plan["snapshot"], plan.get("exclude", ""))
+        if action == "build":
+            return result or "Build unconfirmed. Check HEAD, setup and build/ornith-build.* before retrying.", None
         pattern = (
             r"[0-9]+(?:;[A-Za-z0-9_.-]+)?" if action == "submit" else r"[0-9a-f]{40,64}"
         )
@@ -601,6 +637,9 @@ def handle(prompt, host, ssh):
             text += f"\nNCX inspector · {len(nodes)} unhealthy. Rechecked on approval."
         if len(text) > 3800:
             return "Exclusion preview too long. No submission.", None
+    elif action == "build":
+        text += (f"cmake --build build -j4 via SSH\nSetup {p['setup'] or 'none'}\n"
+                 f"Cache and setup SHA256 {target}\nApprove only trusted build files.")
     else:
         if head == target:
             return "Already up to date.", None
@@ -655,7 +694,7 @@ fi
 [[ $summary == "$4" ]] || exit 14
 if [[ $5 == submit ]]; then
     printf '#!/bin/bash\nexec bash -c %q ornith %q %q %q %q run %q unused %q\n' "$7" "$1" "$2" "$3" "$4" "$6" "$dest" |
-        sbatch --parsable --cpus-per-task=4 --job-name=ornith-hadd --output=ornith-hadd-%j.log
+        sbatch --parsable --cpus-per-task=32 --job-name=ornith-hadd --output=ornith-hadd-%j.log
     exit
 fi
 if [[ -n $6 ]]; then
@@ -667,7 +706,7 @@ fi
 tmp=$(mktemp -d .ornith-hadd.XXXXXXXX)
 trap 'rm -f -- "$tmp/result.root" "$tmp/list"; rmdir -- "$tmp"' EXIT
 printf '%s\n' "${files[@]}" > "$tmp/list"
-hadd -j 4 -f "$tmp/result.root" "@$tmp/list"
+hadd -j 32 -f "$tmp/result.root" "@$tmp/list"
 [[ -s $tmp/result.root ]]
 [[ $(destination_state) == "$before" ]] || exit 14
 if [[ $before == absent ]]; then
@@ -730,7 +769,7 @@ def merge(ssh, request, expected="", watched=()):
     operation = "Create" if lines[0].endswith(" absent") else "OVERWRITE existing"
     pending(token, {"merge": request, "expected": lines[0]})
     return (f"{ssh[-1]} · {name} · {request['root']}/output/{out}\n"
-            f"SLURM hadd -j 4 -f · all {len(tasks)} numeric directories · */{filename}\n{operation} {dest}\n"
+            f"SLURM hadd -j 32 -f · all {len(tasks)} numeric directories · */{filename}\n{operation} {dest}\n"
             "Check completeness. Job success is unverified. Approve within 10 minutes?"), token
 
 
@@ -981,11 +1020,11 @@ case $stage in
         queue=$work/.$stage
         mkdir "$queue"
         printf '%s\n' "${files[@]}" > "$queue/list"
-        sbatch "${opts[@]}" --cpus-per-task=4 --job-name=flo-$stage --output="$work/$stage-%j.log" <<EOF
+        sbatch "${opts[@]}" --cpus-per-task=32 --job-name=flo-$stage --output="$work/$stage-%j.log" <<EOF
 #!/bin/bash
 set -euo pipefail
 [[ \$(xargs -d '\n' stat -c '%n %i %s %y %z' < "$queue/list" | { echo "$base"; cat; } | sha256sum | cut -d' ' -f1) == "$snapshot" ]]
-hadd -j 4 "$queue/result.root" "@$queue/list"
+hadd -j 32 "$queue/result.root" "@$queue/list"
 [[ -s "$queue/result.root" ]]
 ln -T "$queue/result.root" "$dest"
 EOF
@@ -1002,9 +1041,9 @@ esac
 def flo_handle(ssh, args, plan=None):
     stages = {
         "fill": "sbatch run_fill.sh → fill",
-        "calibrate": "sbatch hadd -j 4 fill/*/calib.root → calib.root",
+        "calibrate": "sbatch hadd -j 32 fill/*/calib.root → calib.root",
         "correlations": "sbatch run_correlations.sh with calib.root → correlations",
-        "merge": "sbatch hadd -j 4 correlations/*/correlations.root → correlations.root",
+        "merge": "sbatch hadd -j 32 correlations/*/correlations.root → correlations.root",
         "report": "./process correlations.root MODEL report → Telegram report.pdf",
     }
     if (len(args) != 3 or args[2] not in stages

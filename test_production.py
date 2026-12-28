@@ -1,6 +1,7 @@
 import json
 import os
 import subprocess
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,7 +101,41 @@ class ProductionTest(unittest.TestCase):
         self.request("/approve " + token)
         self.assertFalse(self.log.exists())
 
+    @unittest.skipUnless(shutil.which("cmake"), "requires cmake")
+    def test_build(self):
+        (self.repo / "CMakeLists.txt").write_text(
+            "cmake_minimum_required(VERSION 3.15)\nproject(test NONE)\n"
+            "add_custom_target(marker ALL COMMAND ${CMAKE_COMMAND} -E touch built)\n"
+        )
+        subprocess.run(["cmake", "-S", ".", "-B", "build"], cwd=self.repo,
+                       check=True, capture_output=True)
+        text, token = self.request("/build bmn")
+        self.assertIn("cmake --build build -j4", text)
+        marker = self.repo / "build/built"
+        self.assertFalse(marker.exists())
+        self.assertIn("Build succeeded", self.request("/approve " + token)[0])
+        self.assertTrue(marker.exists())
+        _, token = self.request("/build bmn")
+        marker.unlink()
+        self.git("commit", "--allow-empty", "-qm", "new head")
+        self.assertIn("unconfirmed", self.request("/approve " + token)[0])
+        self.assertFalse(marker.exists())
+
+    def test_pull_collision(self):
+        upstream = self.repo.parent / "upstream"
+        self.git("clone", "-q", str(self.repo), str(upstream))
+        self.git("remote", "add", "origin", str(upstream))
+        (upstream / "data").write_text("remote")
+        self.git("-C", str(upstream), "add", "data")
+        self.git("-C", str(upstream), "commit", "-qm", "update")
+        (self.repo / "data").write_text("local")
+        _, token = self.request("/pull bmn")
+        with self.assertRaisesRegex(prod.PreflightError, "Fast-forward refused"):
+            self.request("/approve " + token)
+        self.assertEqual((self.repo / "data").read_text(), "local")
+
     def test_pull(self):
+        (self.repo / "notes").write_text("keep")
         upstream = self.repo.parent / "upstream"
         self.git("clone", "-q", str(self.repo), str(upstream))
         self.git("remote", "add", "origin", str(upstream))
@@ -113,6 +148,8 @@ class ProductionTest(unittest.TestCase):
             self.git("rev-parse", "HEAD"),
             self.git("-C", str(upstream), "rev-parse", "HEAD"),
         )
+
+        self.assertEqual((self.repo / "notes").read_text(), "keep")
 
     def test_registration(self):
         prod.CONFIG.unlink()

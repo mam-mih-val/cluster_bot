@@ -255,7 +255,7 @@ For example, `/merge ncx_flo prod043 correlations` writes `prod043.root`.
 These two modes explicitly flag overwrites in the approval preview.
 Other filenames produce `merged-<filename>` and refuse overwrites.
 
-Approval submits a separate four-CPU sbatch job using `hadd -j 4 -f`. Input names, sizes,
+Approval submits a separate 32-CPU sbatch job using `hadd -j 32 -f`. Input names, sizes,
 inode numbers and timestamps are checked again before submission and at job
 startup. Keep inputs unchanged during the merge. The job publishes
 the temporary result inside the production directory only after hadd succeeds
@@ -364,10 +364,17 @@ script names pass through Telegram and the VPS. Only register trusted checkouts.
 Manual configuration via projects.example.json remains supported.
 
 1. Check /projects and /gitstatus bmn. Keep generated files and output ignored by
-   Git. Resolve any uncommitted changes locally.
+   Git. Resolve changes to tracked files locally.
 2. Optionally use /pull bmn. Check the branch and target SHA before approving.
    Uses origin and the current branch, with noninteractive Git on the cluster.
    Only fast-forward merges are attempted. Fetch can change remote tracking refs.
+   Untracked files are fine. Git refuses to overwrite conflicting local files.
+   After pulling, optionally send `/build bmn` and approve the displayed revision.
+   This runs `cmake --build build -j4` over SSH in the project root, even if
+   Git was already up to date. Configure build/ first. The worker sources the
+   project setup script if configured (otherwise REPORT_SETUP if set).
+   Only approve trusted build trees. Check build/ornith-build.* for logs.
+   The worker waits up to nine minutes for the build.
 3. Verify any inputs your script requires. The output directory can be new or
    contain staged inputs. Ornith does not require a specific calibration file.
 4. Send /submit bmn run.sh run42, replacing run.sh with one regular file directly in
@@ -529,9 +536,9 @@ Use `/monitor ID` with the returned job number for completion notices.
 | Telegram command | Result under output/run42/ |
 | --- | --- |
 | `/flo flo run42 fill` | One task per visible regular list file, producing fill/ID/calib.root |
-| `/flo flo run42 calibrate` | Four-CPU hadd job producing calib.root |
+| `/flo flo run42 calibrate` | 32-CPU hadd job producing calib.root |
 | `/flo flo run42 correlations` | Second array using that calibration, producing correlations/ID/correlations.root |
-| `/flo flo run42 merge` | Four-CPU hadd job producing correlations.root |
+| `/flo flo run42 merge` | 32-CPU hadd job producing correlations.root |
 | `/flo flo run42 report` | Direct SSH execution of ./process, then report/report.pdf queued for the Telegram owner |
 
 Use a fresh run name. Keep the checkout, build, lists and data unchanged
