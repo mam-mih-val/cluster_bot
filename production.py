@@ -17,7 +17,7 @@ CONFIG = Path.home() / ".config/ornith/projects.json"
 DB = Path.home() / ".local/share/ornith/approvals.db"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-ACTIONS = {"/report", "/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
+ACTIONS = {"/flo", "/report", "/merge", "/projects", "/gitstatus", "/pull", "/submit", "/approve", "/reject"}
 
 
 class PreflightError(ValueError):
@@ -518,6 +518,8 @@ def handle(prompt, host, ssh):
             )
         if action == "reject":
             return "Rejected. Nothing executed.", None
+        if "flo" in plan:
+            return flo_handle(ssh, plan["flo"], plan)
         if "report" in plan:
             return report_handle(ssh, plan["report"][0], plan)
         if "merge" in plan:
@@ -525,6 +527,8 @@ def handle(prompt, host, ssh):
         if "registration" in plan:
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
+    elif action == "flo":
+        return flo_handle(ssh, words[1:])
     elif action == "report":
         return report_handle(ssh, words[1:])
     elif action == "merge":
@@ -871,7 +875,10 @@ def report_handle(ssh, args, plan=None):
         return (f"{host} · Direct SSH in {work}\n{runner} {root}/{script}\n"
                 f"SHA256 {value}\nSetup {setup or 'none'}\n"
                 f"Send {pdf} via Telegram? Approve trusted code only within 10 minutes."), token
-    data = result.stdout
+    return queue_pdf(token, pdf, result.stdout, log)
+
+
+def queue_pdf(token, pdf, data, log):
     if not (data.startswith(b"%PDF-") and len(data) <= REPORT_LIMIT and b"%%EOF" in data[-1024:]):
         raise PreflightError(f"Invalid PDF or unexpected SSH output. Check {log}")
     with closing(report_database()) as con:
@@ -886,3 +893,172 @@ def report_tick(relay):
             token, filename, data = row
             if relay(f"/document/{token}/{filename}", data).get("accepted"):
                 con.execute("DELETE FROM report_outbox WHERE token=?", (token,))
+
+
+# Run 8 uses generated scripts and a different calibration layout from /merge.
+FLO = r"""
+set -euo pipefail
+root=$1 run=$2 stage=$3 lists=$4 model=$5 efficiency=$6 setup=$7 expected=$8 exclude=$9
+work=$root/output/$run
+cd -P -- "$root"
+[[ $PWD == "$root" && ! -L output && ! -L $work ]] || exit 11
+[[ -z $(git status --porcelain --untracked-files=no) ]] || exit 11
+revision=$(git rev-parse HEAD)
+export LC_ALL=C
+shopt -s nullglob
+inputs=()
+for f in "$lists"/*; do
+    [[ -f $f ]] && inputs+=("$f")
+done
+n=${#inputs[@]}
+(( n )) || exit 12
+[[ -x build/flo && -x process && -s $efficiency && -s $model && -s calib/geometry/full_geometry.root ]] || exit 12
+base=$(
+    {
+        echo "$revision"
+        sha256sum batch/run_{fill,correlations}.sh process build/flo
+        if [[ -n $setup ]]; then sha256sum "$setup"; fi
+        stat -Lc '%n %i %s %y %z' "$efficiency" "$model" calib/geometry/full_geometry.root
+        printf '%s\0' "${inputs[@]}" | xargs -0 sha256sum
+    } | sha256sum | cut -d' ' -f1
+)
+if [[ $stage == fill ]]; then
+    [[ ! -e $work ]] || exit 13
+else
+    [[ $(cat "$work/.flo") == "$base" ]] || exit 14
+fi
+files=()
+case $stage in
+    fill|correlations)
+        dest=$work/$stage
+        script=batch/run_$stage.sh
+        [[ ! -L $script && ! -e $dest && ! -L $dest ]] || exit 13
+        grep -Fxq "project='$root'" "$script" || exit 12
+        if [[ $stage == correlations ]]; then files+=("$work/calib.root"); fi ;;
+    calibrate|merge)
+        src=fill file=calib.root
+        if [[ $stage == merge ]]; then src=correlations file=correlations.root; fi
+        dest=$work/$file
+        [[ ! -e $dest && ! -L $dest && ! -L $work/$src ]] || exit 13
+        for ((i=1;i<=n;i++)); do
+            dir=$work/$src/$i
+            [[ ! -L $dir && -f $dir/.done ]] || exit 15
+            files+=("$dir/$file")
+        done ;;
+    report)
+        [[ ! -e $work/report && ! -L $work/report ]] || exit 13
+        files+=("$work/correlations.root") ;;
+esac
+for f in "${files[@]}"; do [[ -f $f && ! -L $f && -s $f ]] || exit 15; done
+snapshot=$(
+    { echo "$base"; if (( ${#files[@]} )); then
+        printf '%s\0' "${files[@]}" | xargs -0 stat -c '%n %i %s %y %z'
+    fi; } | sha256sum | cut -d' ' -f1
+)
+if [[ -z $expected ]]; then echo "$n $snapshot $revision"; exit; fi
+[[ $snapshot == "$expected" ]] || exit 14
+if [[ -n $setup ]]; then
+    set +u
+    source "$setup" >&2
+    set -eu -o pipefail
+    cd "$root"
+fi
+export FLO_LIST_DIR="$lists" FLO_CALIB_FILE="$work/calib.root" FLO_EFFICIENCY_FILE="$efficiency"
+export LD_LIBRARY_PATH="$root/build:$root/build/_deps/qntools-build/src/base:$root/build/_deps/qntools-build/src/correction:${LD_LIBRARY_PATH:-}"
+opts=(--parsable)
+if [[ -n $exclude ]]; then opts+=("--exclude=$exclude"); fi
+case $stage in
+    fill|correlations)
+        mkdir -p output batch/log
+        if [[ $stage == fill ]]; then mkdir "$work"; echo "$base" > "$work/.flo"; fi
+        mkdir "$dest"
+        # Retain generated SBATCH headers and mark only successful tasks.
+        copy=$(mktemp "$dest/.script.XXXXXXXX")
+        cat "$script" > "$copy"
+        printf '\ntouch -- "$out/.done"\n' >> "$copy"
+        sbatch "${opts[@]}" --array=1-"$n" "$copy" "$run/$stage" ;;
+    calibrate|merge)
+        queue=$work/.$stage
+        mkdir "$queue"
+        printf '%s\n' "${files[@]}" > "$queue/list"
+        sbatch "${opts[@]}" --cpus-per-task=4 --job-name=flo-$stage --output="$work/$stage-%j.log" <<EOF
+#!/bin/bash
+set -euo pipefail
+[[ \$(xargs -d '\n' stat -c '%n %i %s %y %z' < "$queue/list" | { echo "$base"; cat; } | sha256sum | cut -d' ' -f1) == "$snapshot" ]]
+hadd -j 4 "$queue/result.root" "@$queue/list"
+[[ -s "$queue/result.root" ]]
+ln -T "$queue/result.root" "$dest"
+EOF
+        ;;
+    report)
+        ./process "$work/correlations.root" "$model" "$work/report" > "$work/process.log" 2>&1
+        pdf=$work/report/report.pdf
+        [[ -f $pdf && ! -L $pdf ]] || exit 16
+        head -c 20971521 "$pdf" ;;
+esac
+"""
+
+
+def flo_handle(ssh, args, plan=None):
+    stages = {
+        "fill": "sbatch run_fill.sh → fill",
+        "calibrate": "sbatch hadd -j 4 fill/*/calib.root → calib.root",
+        "correlations": "sbatch run_correlations.sh with calib.root → correlations",
+        "merge": "sbatch hadd -j 4 correlations/*/correlations.root → correlations.root",
+        "report": "./process correlations.root MODEL report → Telegram report.pdf",
+    }
+    if (len(args) != 3 or args[2] not in stages
+            or not all(re.fullmatch(NAME, w) for w in args[:2])):
+        raise PreflightError("Use /flo PROJECT RUN " + "|".join(stages))
+    name, run, stage = args
+    host = ssh[-1]
+    profile = settings(profiles(), name, host, "")
+    root = profile["directory"]
+    paths = [profile.get("lists"), profile.get("model"),
+             profile.get("efficiency", root + "/calib/efficiency/efficiency_pT_y.2026.12.14.root")]
+    setup = profile.get("setup", os.getenv("REPORT_SETUP", ""))
+    if any(not isinstance(p, str) or not re.fullmatch("/" + PATH, p)
+           or {".", ".."} & set(p.split("/")) for p in paths + ([setup] if setup != "" else [])):
+        raise PreflightError("Configure absolute lists, model and optional efficiency/setup paths in projects.json.")
+    exclude = ""
+    if (stage != "report" and host == os.getenv("NCX_HOST", "ncx")
+            and os.getenv("NCX_AUTO_EXCLUDE", "false").lower() == "true"):
+        exclude = exclusions([], unhealthy(ssh))
+    spec = [host, root, *paths, setup, exclude]
+    if plan and plan["spec"] != spec:
+        raise PreflightError("Configuration or exclusions changed. Preview again.")
+    command = ["bash", "-c", FLO, "ornith", root, run, stage, *paths, setup,
+               plan["snapshot"] if plan else "", exclude]
+    try:
+        result = subprocess.run([*ssh, shlex.join(command)], capture_output=True,
+                                timeout=360 if plan and stage == "report" else 60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
+    work = f"{root}/output/{run}"
+    if result.returncode:
+        raise PreflightError({
+            11: "Check project path, symlinks and tracked changes.",
+            12: "Check generated scripts, build, lists, model, geometry and efficiency.",
+            13: "Output already exists. Refusing to overwrite.",
+            14: "Run inputs or build changed. Check the run and preview again.",
+            15: "Incomplete stage. Check job logs and all task outputs.",
+        }.get(result.returncode, f"flo_env failed ({result.returncode}). Check /jobs and {work} including process.log."))
+    token = secrets.token_hex(16)
+    if plan and stage == "report":
+        return queue_pdf(token, "report.pdf", result.stdout, work + "/process.log")
+    value = result.stdout.decode(errors="replace").strip()
+    if plan:
+        if not re.fullmatch(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?", value):
+            raise PreflightError("Submission unconfirmed. Check /jobs.")
+        return f"Submitted {stage} job {value}. Track with /monitor {value.split(';')[0]}", None
+    if not re.fullmatch(r"[1-9]\d* [a-f0-9]{64} [a-f0-9]{40,64}", value):
+        raise PreflightError("Unexpected flo_env preview.")
+    n, snapshot, head = value.split()
+    preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage]}\n"
+               f"Tasks 1–{n} · lists {paths[0]}\nModel {paths[1]}\nEfficiency {paths[2]}\n"
+               f"Setup {setup or 'none'} · exclude {exclude or 'none'}\n"
+               f"Snapshot {snapshot}\nApprove trusted code within 10 minutes?")
+    if len(preview) > 3800:
+        raise PreflightError("Preview too long.")
+    pending(token, {"flo": args, "spec": spec, "snapshot": snapshot})
+    return preview, token

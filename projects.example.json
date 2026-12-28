@@ -2,5 +2,12 @@
   "bmn": {
     "host": "hpc",
     "directory": "/path/to/qntools_macros"
+  },
+  "flo": {
+    "host": "hpc",
+    "directory": "/path/to/flo_env",
+    "lists": "/data/run8/lists",
+    "model": "/data/run8/jam2_model.root",
+    "setup": "/path/to/root-setup.sh"
   }
 }

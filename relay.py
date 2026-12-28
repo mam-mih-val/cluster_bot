@@ -72,7 +72,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = None
             if prompt in ("/start", "/help"):
-                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -99,6 +99,7 @@ def ingest(update, owner):
                 "/pull",
                 "/submit",
                 "/unhealthy",
+                "/flo",
                 "/report",
                 "/merge",
                 "/monitor",

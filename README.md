@@ -510,6 +510,39 @@ Set STREAMING=false for final replies only. SYSTEM_PROMPT adds style instruction
 Keep your existing secrets private. No firewall settings are changed.
 
 
+## flo_env Run 8 via Telegram
+
+Update both relay and worker. On the worker, copy the `flo` entry from
+`projects.example.json` into `~/.config/ornith/projects.json`. Set the host to
+the configured SSH alias. All paths refer to the cluster. Use a clean tracked
+checkout configured and built in place with CMake, a directory of input lists
+containing absolute data paths and a combined v1/v2 truth model. The optional
+`setup` script (default `REPORT_SETUP`) should activate ROOT including hadd
+on the login node and export the environment for Slurm. Optional `efficiency`
+overrides the toolkit's default efficiency file. Only use trusted projects and
+scripts. Approving a stage permits execution under your cluster account.
+
+Send each command separately and approve its preview within ten minutes.
+Wait for each Slurm job to succeed before requesting the next stage.
+Use `/monitor ID` with the returned job number for completion notices.
+
+| Telegram command | Result under output/run42/ |
+| --- | --- |
+| `/flo flo run42 fill` | One task per visible regular list file, producing fill/ID/calib.root |
+| `/flo flo run42 calibrate` | Four-CPU hadd job producing calib.root |
+| `/flo flo run42 correlations` | Second array using that calibration, producing correlations/ID/correlations.root |
+| `/flo flo run42 merge` | Four-CPU hadd job producing correlations.root |
+| `/flo flo run42 report` | Direct SSH execution of ./process, then report/report.pdf queued for the Telegram owner |
+
+Use a fresh run name. Keep the checkout, build, lists and data unchanged
+throughout. The bot records the input fingerprint in .flo and requires a
+.done marker from every successful array task before merging. Existing
+standalone runs lack these markers. Failed submissions can leave reserved
+directories. Inspect /jobs, batch/log, the run's Slurm logs and process.log
+before starting a fresh run. Report execution has a 360-second SSH timeout
+and delivery has a 20 MiB limit. The existing /merge fill alias is for
+legacy corr.root files, so use /flo for this entire workflow.
+
 ## Development
 
 In a Python 3.12 virtual environment run `pip install -r requirements.txt`
