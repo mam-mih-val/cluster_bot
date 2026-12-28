@@ -434,6 +434,9 @@ INTRO = {
 
 def route_voice(prompt):
     """Resolve an address before command dispatch. Never reinterpret generated text."""
+    if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
+        return "Lorry", prompt[1:]
+    prompt = re.sub(r"^(?:so|hey|hi|ok(?:ay)?)[,\s]+(?=lorry[:,])", "", prompt, flags=re.I)
     match = re.fullmatch(r"(?:/(austin|lorry|jane)\b|(austin|lorry|jane)(?:[:,]|$))\s*(.*)",
                          prompt, re.I | re.S)
     voice = None

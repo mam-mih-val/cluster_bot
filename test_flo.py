@@ -60,6 +60,13 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         _, token = self.request("/flo flo run " + action)
         return self.request("/approve " + token)[0]
 
+    def test_missing_paths(self):
+        config = json.loads(prod.CONFIG.read_text())
+        del config["flo"]["model"]
+        prod.CONFIG.write_text(json.dumps(config))
+        with self.assertRaisesRegex(prod.PreflightError, "invalid for flo: model.*projects.json"):
+            prod.flo_config(["test"], "flo", "fill")
+
     def test_pipeline(self):
         self.stage("fill")
         marker = self.root / "output/run/fill/2/.done"

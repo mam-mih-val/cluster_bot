@@ -392,7 +392,10 @@ stable transaction IDs. Hidden sheets and sheets without recognized headers
 are skipped. Put the header in the first 50 rows and the data
 in the first 80 columns. Keep the workbook below 5 MiB and 20,000 entries.
 Remove totals, footers and formulas. English and common Russian column names
-are supported. This example uses sample data.
+are supported. For Alfa Bank exports, Lorry uses the operation date and the
+amount in account currency. Leave the bank signature and page number in place.
+Lorry includes pending HOLD charges in spending and shows their count. Check
+for reversals or changed amounts after settlement. This example uses sample data.
 
 | Date | Description | Amount | Currency | Transaction ID |
 | --- | --- | ---: | --- | --- |

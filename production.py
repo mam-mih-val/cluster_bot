@@ -520,6 +520,9 @@ def project_command(words, host, ssh, plan=None):
                 :3800
             ] + "\n[truncated]", None
         if action == "project":
+            for key in ("lists", "model", "efficiency", "setup"):
+                if profile.get(key):
+                    summary += f"\n{key} = {profile[key]}"
             return summary, None
         summary = "Register project?\n" + summary
     if plan:
@@ -1219,9 +1222,18 @@ def flo_config(ssh, name, stage):
     paths = [profile.get("lists"), profile.get("model"),
              profile.get("efficiency", root + "/calib/efficiency/efficiency_pT_y.2026.12.14.root")]
     setup = profile.get("setup", os.getenv("REPORT_SETUP", ""))
-    if any(not isinstance(p, str) or not re.fullmatch("/" + PATH, p)
-           or {".", ".."} & set(p.split("/")) for p in paths + ([setup] if setup != "" else [])):
-        raise PreflightError("Configure absolute lists, model and optional efficiency/setup paths in projects.json.")
+    inputs = dict(zip(("lists", "model", "efficiency"), paths))
+    if setup != "":
+        inputs["setup"] = setup
+    invalid = [key for key, p in inputs.items() if not isinstance(p, str)
+               or not re.fullmatch("/" + PATH, p) or {".", ".."} & set(p.split("/"))]
+    if invalid:
+        raise PreflightError(
+            f"Missing or invalid for {name}: {', '.join(invalid)}. "
+            f"On the worker PC edit ~/.config/ornith/projects.json under \"{name}\". "
+            "Use absolute cluster paths without spaces. lists is the input list directory, "
+            "model is the truth ROOT file. Optional efficiency is a ROOT file and setup "
+            f"is a Bash script. Check /project {name} and retry. No restart needed.")
     exclude = ""
     if (stage in ("fill", "correlations") and host == os.getenv("NCX_HOST", "ncx")
             and os.getenv("NCX_AUTO_EXCLUDE", "false").lower() == "true"):

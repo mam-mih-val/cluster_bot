@@ -39,6 +39,33 @@ class Assistants(unittest.TestCase):
     def run_cmd(self, text):
         return secretary.handle(self.con, text.split(), 42)
 
+    def test_alfa_footer_and_holds(self):
+        rows = [["Поступления", "2 000,00 RUR"], ["Расходы", "1 020,50 RUR"],
+                ["Дата операции", "Дата проводки", "Описание", "Сумма в\xa0валюте\xa0счета"],
+                ["31.01.2025", "31.01.2025", "Salary", "2 000"],
+                ["01.02.2025", "HOLD", "Metro", "-1\xa0020,50"],
+                ["(подпись сотрудника АО «АЛЬФА-БАНК»)"], ["Страница 1 из 1"]]
+        raw = workbook(rows)
+        with self.assertRaisesRegex(personal.InputError, "totals use RUB"):
+            personal.import_statement(self.con, raw, "USD", "bank")
+        result = personal.import_statement(self.con, raw, "RUB", "bank")
+        self.assertIn("Added 2.", result)
+        self.assertIn("Pending holds included in this statement: 1", result)
+        self.assertIn("Spending 1,020.50", result)
+        self.assertIn("Skipped 2 duplicates", personal.import_statement(self.con, raw, "RUB", "bank"))
+        with self.assertRaisesRegex(personal.InputError, "Row 8"):
+            personal.import_statement(self.con, workbook(rows + [["bad", None, "Metro", -20]]), "RUB", "second")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
+
+    def test_russian_statement_headers(self):
+        data = workbook([["Выписка"], ["Дата\nоперации", "Наименование операции",
+                         "Сумма операции", "Сумма в валюте счёта, руб.", "Валюта счета"],
+                         ["28.12.2026", "Метро", -1, -80, "RUB"]])
+        result = personal.import_statement(self.con, data, "RUB", "main-alfa")
+        self.assertIn("Spending 80.00", result)
+        with self.assertRaisesRegex(personal.InputError, "Recognized fields: date"):
+            personal.import_statement(self.con, workbook([["Дата", "Private"]]), "RUB", "main")
+
     def test_year_across_excel_and_pdf(self):
         header = ["Date", "Description", "Amount"]
         months = [f"2026-{m:02}" for m in range(7, 13)] + [f"2027-{m:02}" for m in range(1, 7)]
@@ -248,6 +275,11 @@ class CaptionlessStatements(unittest.TestCase):
         relay.ingest({"update_id":self.uid,"message":msg},7)
         with closing(relay.db()) as con:
             return con.execute("SELECT prompt,attachment,reply FROM jobs WHERE id=?", (self.uid,)).fetchone()
+
+    def test_ledger_with_spaces(self):
+        self.assertIn("Books open", self.send(r"\lorry")[2])
+        self.send(file="one.xlsx")
+        self.assertEqual(self.send("RUB main alfa")[0], "/statement RUB main-alfa")
 
     def test_first_import_and_switch(self):
         self.assertIn("without a caption", self.send("Lorry")[2])

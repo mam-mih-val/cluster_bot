@@ -131,6 +131,9 @@ def statement_message(con, owner, prompt, document, count):
             return ("Lorry · Which ledger? Reply with currency and account nickname, e.g. RUB checking. "
                     "I’ll remember this for next time. Never send your account number."), "", None
     elif waiting and waiting[1] and not prompt.startswith("/"):
+        # Normalize multi-word replies only while waiting for a ledger.
+        if re.fullmatch(r"[A-Z]{3}\s+[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+)*", prompt):
+            prompt = prompt[:3] + " " + "-".join(prompt.split()[1:])
         if not re.fullmatch(details, prompt):
             return "Lorry · Use a three-letter currency in capitals and a nickname, e.g. RUB checking. Or /cancel.", "", None
         ledger, file_id = " ".join(prompt.split()), waiting[1]
@@ -159,6 +162,8 @@ def ingest(update, owner):
     prompt = msg.get("text", "").strip()
     if document:
         prompt = msg.get("caption", "").strip()
+    elif re.match(r"^\\lorry\b", prompt, re.I):
+        prompt = "/lorry" + prompt[6:]
     attachment = None
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")

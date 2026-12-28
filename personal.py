@@ -116,31 +116,70 @@ def parse_day(value):
     raise InputError("Use Excel dates, YYYY-MM-DD or DD.MM.YYYY.")
 
 
-def workbook_rows(raw):
+EXCEL_HEADERS = {
+    **HEADERS,
+    "posting": ["дата проводки"],
+    "date": HEADERS["date"] + ["дата и время операции", "дата проведения операции",
+                               "дата проводки", "дата транзакции", "дата и время"],
+    "description": HEADERS["description"] + ["детали операции", "назначение", "операция",
+                      "описание транзакции", "информация об операции", "наименование операции"],
+    "amount": ["сумма в валюте счета", "сумма операции в валюте счета",
+               "сумма по счету", "сумма в валюте карты"] + HEADERS["amount"],
+    "currency": ["валюта счета", "валюта карты"] + HEADERS["currency"],
+    "credit": HEADERS["credit"] + ["кредит", "сумма зачисления", "поступление",
+                                    "зачислено", "по кредиту", "приход по счету"],
+    "debit": HEADERS["debit"] + ["дебет", "сумма списания", "списано", "по дебету",
+                                  "расход по счету"],
+}
+
+
+def excel_columns(row, currency):
+    names = []
+    for value in row:
+        name = " ".join(str(value).casefold().replace("ё", "е").split()).strip(" .:")
+        if currency == "RUB":
+            name = re.sub(r"[\s,]+[(]?(?:руб\.?|rub|₽)[)]?$", "", name)
+        names.append(name)
+    return {key: names.index(alias) for key, aliases in EXCEL_HEADERS.items()
+            for alias in reversed(aliases) if alias in names}
+
+
+def workbook_rows(raw, currency=None):
     try:
         import defusedxml
         import openpyxl
     except ImportError:
-        raise InputError("Install the personal assistant dependencies on the PC.")
+        raise InputError("On the worker PC run bash ~/cluster_bot/enable-personal.sh, then resend the file via /lorry.")
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         if sum(f.file_size for f in archive.infolist()) > 32 * 1024 * 1024:
             raise InputError("Expanded workbook exceeds 32 MiB.")
     with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False,
                                        keep_links=False)) as book:
         found = False
+        best = set()
         for index, sheet in enumerate(book.worksheets, 1):
             if sheet.sheet_state != "visible":
                 continue
             header = None
+            statement_currency = None
             for num, row in enumerate(sheet.iter_rows(values_only=True, max_col=80), 1):
                 if num > 20050:
                     raise InputError("Split the worksheet into smaller files.")
                 if header is None:
-                    names = [str(x).strip().casefold() for x in row]
-                    cols = {key: names.index(alias) for key, aliases in HEADERS.items()
-                            for alias in aliases if alias in names}
+                    # Alfa prints the currency next to the totals above the table.
+                    if any(str(v).strip() in ("Поступления", "Расходы") for v in row):
+                        for value in row:
+                            unit = re.fullmatch(r"[-+\d\s.,]+\s+([A-Z]{3})", str(value).strip())
+                            if unit:
+                                statement_currency = "RUB" if unit[1] == "RUR" else unit[1]
+                    cols = excel_columns(row, currency)
+                    if len(cols) > len(best):
+                        best = set(cols)
                     if {"date", "description"} <= cols.keys() and (
                             "amount" in cols or {"credit", "debit"} <= cols.keys()):
+                        if ("posting" in cols and currency and statement_currency
+                                and currency != statement_currency):
+                            raise InputError(f"Statement totals use {statement_currency}. Check the selected currency.")
                         header = cols
                         header_date, header_desc = row[cols['date']], row[cols['description']]
                     elif num >= 50:
@@ -150,10 +189,18 @@ def workbook_rows(raw):
                 if any(x is not None for x in record.values()):
                     if record["date"] == header_date and record["description"] == header_desc:
                         continue
+                    # Signature and pagination occupy the date column in Alfa exports.
+                    if ("posting" in header
+                            and all(v is None for k, v in record.items() if k != "date")
+                            and re.fullmatch(r"\(подпись сотрудника АО «АЛЬФА-БАНК»\)|Страница \d+ из \d+",
+                                             str(record["date"]).strip(), re.I)):
+                        continue
                     yield f"{num} on sheet {index}", record
             found |= header is not None
         if not found:
-            raise InputError("A visible sheet needs Date, Description and Amount or Debit and Credit.")
+            raise InputError("No transaction header found in the first 50 rows of a visible sheet. "
+                             "Recognized fields: " + (", ".join(sorted(best)) or "none") +
+                             ". Rename columns to Date, Description and Amount (or Debit and Credit), then retry.")
 
 
 PDF_DATE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})")
@@ -278,10 +325,10 @@ def import_statement(con, raw, currency, account, suggest=None):
         raise InputError(HELP)
     if len(raw) > 5 * 1024 * 1024:
         raise InputError("Maximum statement size is 5 MiB.")
-    rows = pdf_rows(raw, currency) if raw.startswith(b"%PDF-") else workbook_rows(raw)
+    rows = pdf_rows(raw, currency) if raw.startswith(b"%PDF-") else workbook_rows(raw, currency)
     duplicates = Counter()
     months = set()
-    inserted = total = 0
+    inserted = total = holds = 0
     unknown = {}
     with con:
         for num, row in rows:
@@ -317,6 +364,7 @@ def import_statement(con, raw, currency, account, suggest=None):
                 label = re.sub(r"\d+", "#", desc)[:64]
                 if label in unknown or len(unknown) < 40:
                     unknown.setdefault(label, []).append(result.lastrowid)
+            holds += str(row.get("posting")).strip().upper() == "HOLD"
             months.add(day[:7])
             total += 1
         if not total:
@@ -329,6 +377,8 @@ def import_statement(con, raw, currency, account, suggest=None):
     ordered = sorted(months, reverse=True)
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
+    if holds:
+        lines.append(f"Pending holds included in this statement: {holds}. Check for changes after settlement.")
     if len(months) > 3:
         lines.append(f"Ledger totals. For details use /month {ordered[0]} {currency}")
     size = len("\n".join(lines))
@@ -357,6 +407,8 @@ def summary(con, month, currency, compact=False):
         return f"{month} · Income {fmt(income)} · Spending {fmt(spending)} · Net {fmt(income-spending)}"
     lines = [f"{month} · {currency}", f"Income {fmt(income)} · Spending {fmt(spending)}",
              f"Net {fmt(income-spending)}"]
+    if not income and not spending:
+        lines.append("No nonzero income or spending recorded. Check the statement import and currency.")
     budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
     if budget:
         lines.append(f"Budget {fmt(budget[0])}")
@@ -390,11 +442,18 @@ def accountant(con, args, fetch, suggest=None):
     if cmd == "/statement" and len(parts) == 2:
         try:
             raw = base64.b64decode(fetch()["content"], validate=True)
+        except (OSError, KeyError, ValueError, TypeError):
+            raise InputError("Statement download failed. Send /lorry and attach the file again.")
+        try:
             return import_statement(con, raw, parts[0].upper(), parts[1], suggest)
         except InputError:
             raise
-        except Exception:
-            raise InputError("Could not read the statement. Send Lorry again, then attach a valid .xlsx or .pdf.")
+        except zipfile.BadZipFile:
+            raise InputError("Cannot open this Excel file. Save an unencrypted .xlsx copy and retry.")
+        except sqlite3.Error:
+            raise InputError("Check the worker’s personal database and available disk space.")
+        except Exception as exc:
+            raise InputError(f"Statement processing failed ({type(exc).__name__}). Check the file format and /entries before retrying.")
     if cmd == "/category" and len(parts) == 2 and parts[0].isdigit():
         if parts[1] not in CATEGORIES:
             return "Choose " + ", ".join(sorted(CATEGORIES))

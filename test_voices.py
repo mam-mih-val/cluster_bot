@@ -8,6 +8,9 @@ import production
 class Voices(unittest.TestCase):
     def test_direct_requests(self):
         cases = {
+            "So, lorry, tell me what are my spendings?": ("Lorry", "tell me what are my spendings?"),
+            "/budget": ("Lorry", "budget"),
+            "/budget 2026-12 RUB 500": ("Lorry", "/budget 2026-12 RUB 500"),
             "/jane check the emails please": ("Jane", "/mail"),
             "Jane, could you check my inbox?": ("Jane", "/mail"),
             "/jobs": ("Austin", "/jobs"),
