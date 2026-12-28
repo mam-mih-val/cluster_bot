@@ -20,6 +20,8 @@ def db():
 def initialize():
     with closing(db()) as con:
         con.executescript("""
+        CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS state (
@@ -45,6 +47,40 @@ def state():
         return con.execute("SELECT cursor,seen FROM state").fetchone()
 
 
+def update_command(con, prompt, callback):
+    now = int(time.time())
+    con.execute("DELETE FROM bot_plans WHERE expires<=?", (now,))
+    con.execute("UPDATE bot_updates SET status='expired' WHERE status='queued' AND expires<=?", (now,))
+    con.execute("UPDATE bot_updates SET status='unconfirmed' WHERE status='running' AND expires<=?", (now,))
+    if callback:
+        decision, token = prompt.split()
+        plan = con.execute("DELETE FROM bot_plans WHERE token=? RETURNING target", (token,)).fetchone()
+        if not plan:
+            return None, None
+        if decision == "/reject":
+            return "Bot update rejected.", None
+        roles = ("vps", "pc") if plan[0] == "both" else (plan[0],)
+        if any(con.execute("SELECT 1 FROM bot_updates WHERE role=? AND status IN ('queued','running')",
+                           (role,)).fetchone() for role in roles):
+            return "Update already pending. Check /updatebot status.", None
+        for role in roles:
+            con.execute("INSERT OR REPLACE INTO bot_updates VALUES(?,?,'queued',?)",
+                        (role, secrets.token_hex(16), now + 600))
+        return f"Queued bot update for {plan[0]}. Check /updatebot status.", None
+    args = prompt.split()[1:]
+    if args == ["status"]:
+        rows = con.execute("SELECT role,status FROM bot_updates ORDER BY role").fetchall()
+        return "\n".join(f"{role} · {status}" for role, status in rows) or "No bot updates requested.", None
+    if args not in ([], ["both"], ["vps"], ["pc"]):
+        return "Use /updatebot [both|vps|pc|status]", None
+    target = args[0] if args else "both"
+    token = secrets.token_hex(16)
+    con.execute("DELETE FROM bot_plans")
+    con.execute("INSERT INTO bot_plans VALUES(?,?,?)", (token, target, now + 600))
+    return (f"Update Ornith on {target} from the latest origin/work? Changed services will restart. "
+            "Wait for active work to finish. Approve within 10 minutes.", token)
+
+
 def ingest(update, owner):
     uid = update["update_id"]
     msg = update.get("message", {})
@@ -59,7 +95,8 @@ def ingest(update, owner):
     chat = msg.get("chat", {})
     prompt = msg.get("text", "").strip()
     with closing(db()) as con:
-        if uid < state()[0]:
+        con.execute("BEGIN IMMEDIATE")
+        if uid < con.execute("SELECT cursor FROM state").fetchone()[0]:
             return
         if (
             chat.get("type") == "private"
@@ -70,9 +107,12 @@ def ingest(update, owner):
             count = con.execute(
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
-            answer = None
-            if prompt in ("/start", "/help"):
-                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+            answer = approval = None
+            if callback or prompt.split()[0] == "/updatebot":
+                answer, approval = update_command(con, prompt, callback)
+
+            elif prompt in ("/start", "/help"):
+                answer = "Ornith 0.6 · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -133,10 +173,11 @@ def ingest(update, owner):
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
             con.execute(
-                "INSERT OR IGNORE INTO jobs(id,prompt,reply) VALUES(?,?,?)",
-                (uid, prompt if answer is None else "", answer),
+                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval) VALUES(?,?,?,?)",
+                (uid, prompt if answer is None else "", answer, approval),
             )
         con.execute("UPDATE state SET cursor=?", (uid + 1,))
+        con.commit()
 
 
 async def telegram():
@@ -371,7 +412,7 @@ async def document(token: str, filename: str, request: Request,
                    authorization: str = Header("")):
     authorize(authorization)
     if not (re.fullmatch("[a-f0-9]{32}", token)
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,74}\.pdf", filename)):
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename)):
         raise HTTPException(400, "Invalid document metadata")
     data = bytearray()
     async for chunk in request.stream():
@@ -396,4 +437,36 @@ async def document(token: str, filename: str, request: Request,
             except (httpx.HTTPError, ValueError):
                 raise HTTPException(502, "Telegram upload failed") from None
             con.execute("INSERT INTO documents VALUES(?)", (token,))
+    return {"accepted": True}
+
+
+@app.post("/bot-update/{role}/claim")
+async def claim_update(role: str, authorization: str = Header("")):
+    authorize(authorization)
+    now = int(time.time())
+    with closing(db()) as con:
+        row = con.execute("""UPDATE bot_updates SET status='running', expires=?
+            WHERE role=? AND status='queued' AND expires>? RETURNING token""",
+            (now + 1200, role, now)).fetchone()
+        return {"token": row[0]} if row else {}
+
+
+class UpdateResult(BaseModel):
+    token: str = Field(pattern=r"^[a-f0-9]{32}$")
+    revision: str = Field(pattern=r"^(failed|[a-f0-9]{40,64})$")
+
+
+@app.post("/bot-update/{role}/finish")
+async def finish_update(role: str, item: UpdateResult, authorization: str = Header("")):
+    authorize(authorization)
+    status = "failed" if item.revision == "failed" else "installed " + item.revision[:12]
+    with closing(db()) as con:
+        con.execute("BEGIN IMMEDIATE")
+        changed = con.execute("""UPDATE bot_updates SET status=?
+            WHERE role=? AND token=? AND status='running'""", (status, role, item.token))
+        if changed.rowcount:
+            notice = con.execute("INSERT INTO notices VALUES(?)", (item.token,))
+            con.execute("INSERT INTO jobs(id,prompt,reply) VALUES(?,'',?)",
+                        (-notice.lastrowid, f"Ornith update · {role} · {status}"))
+        con.commit()
     return {"accepted": True}

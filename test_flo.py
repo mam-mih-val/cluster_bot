@@ -25,7 +25,7 @@ project='{root}'
 out=$project/output/$1/$SLURM_ARRAY_TASK_ID
 mkdir -p "$out"
 test -d "$FLO_LIST_DIR"
-if [[ {stage} == correlations ]]; then test -s "$FLO_CALIB_FILE"; fi
+if [[ {stage} == correlations ]]; then test -s "$FLO_CALIB_FILE"; [[ $FLO_CALIB_FILE == */CnSn.h16.root ]]; fi
 echo task > "$out/{file}"
 """)
         scripts = {
@@ -33,12 +33,12 @@ echo task > "$out/{file}"
             "sbatch": """if [[ $2 == --array=1-2 ]]; then
   for i in 1 2; do SLURM_ARRAY_TASK_ID=$i bash "$3" "$4"; done
 else
-  [[ $2 == --cpus-per-task=32 ]]
-  bash
+  exit 42
 fi
 echo 123""",
             "hadd": '[[ "$1 $2" == "-j 32" ]] && cat $(cat "${4#@}") > "$3"',
-            "process": """test -s "$1" && test -s "$2"
+            "process": """run=$(basename "$(dirname "$1")")
+[[ $1 == "$PWD/output/$run/$run.root" && -s $1 && -s $2 ]]
 mkdir "$3"
 echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         }
@@ -68,13 +68,33 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
             self.stage("calibrate")
         marker.touch()
         for action in ("calibrate", "correlations", "merge", "report"):
-            self.stage(action)
+            with patch.object(prod.subprocess, "run", wraps=subprocess.run) as run:
+                reply = self.stage(action)
+            if action in ("calibrate", "merge"):
+                self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+                self.assertIn("Merge complete", reply)
+        work = self.root / "output/run"
+        for name in ("CnSn.h16.root", "run.root", "report.run.pdf"):
+            self.assertGreater((work / name).stat().st_size, 0)
         sent = []
         prod.report_tick(lambda url, data: sent.append((url, data)) or {"accepted": True})
-        self.assertTrue(sent[0][0].endswith("/report.pdf"))
+        self.assertTrue(sent[0][0].endswith("/report.run.pdf"))
         self.assertTrue(sent[0][1].startswith(b"%PDF-"))
         with self.assertRaisesRegex(prod.PreflightError, "already exists"):
             self.stage("fill")
+
+    def test_merge_failure_and_retry(self):
+        self.stage("fill")
+        hadd = self.root / "hadd"
+        original = hadd.read_text()
+        hadd.write_text('#!/bin/bash\necho partial > "$3"\nexit 1\n')
+        with self.assertRaisesRegex(prod.PreflightError, "Merge failed"):
+            self.stage("calibrate")
+        self.assertFalse((self.root / "output/run/CnSn.h16.root").exists())
+        hadd.write_text(original)
+        self.stage("calibrate")
+        with self.assertRaisesRegex(prod.PreflightError, "already exists"):
+            self.stage("calibrate")
 
     def test_changed_list(self):
         _, token = self.request("/flo flo run fill")
@@ -82,3 +102,104 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         with self.assertRaisesRegex(prod.PreflightError, "changed"):
             self.request("/approve " + token)
         self.assertFalse((self.root / "output").exists())
+
+    ssh = ["bash", "-c", 'bash -c "$1"', "test"]
+
+    def automation_setup(self):
+        root = self.root
+        (root / "build/CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={root}\n")
+        for binary, script in {
+            "cmake": '[[ "$*" == "--build build -j4" ]] && touch rebuilt',
+            "sacct": 'cat accounting',
+        }.items():
+            path = root / binary
+            path.write_text("#!/bin/bash\ncd " + str(root) + "\n" + script + "\n")
+            path.chmod(0o700)
+        (root / "accounting").write_text("123_1|COMPLETED|0:0\n123_2|COMPLETED|0:0\n")
+        subprocess.run(["git", "clone", "-q", ".", "upstream"], cwd=root, check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(root/"upstream")], cwd=root, check=True)
+        subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.org",
+                        "commit", "--allow-empty", "-qm", "new"], cwd=root/"upstream", check=True)
+
+    def automate(self, run, mode=""):
+        preview, token = self.request(f"/flo flo {run} auto {mode}")
+        self.assertIn("cmake --build", preview)
+        self.assertIn("Queued", self.request("/approve " + token)[0])
+
+    def tick_until(self, run, state):
+        for _ in range(14):
+            prod.chain_tick(self.ssh)
+            status = self.request(f"/flo flo {run} status")[0]
+            if f" · {state} · " in status:
+                return status
+        self.fail(status)
+
+    def test_auto(self):
+        self.automation_setup()
+        self.automate("first")
+        self.tick_until("first", "complete")
+        self.assertTrue((self.root / "rebuilt").exists())
+        self.assertTrue((self.root / "output/first/report.first.pdf").exists())
+        for mode in ("from", "from-fill", "only"):
+            self.automate(mode, mode + " first")
+            self.tick_until(mode, "complete")
+            work = self.root / "output" / mode
+            self.assertTrue((work / (mode + ".root")).exists())
+            self.assertEqual((work / "report").exists(), mode != "only")
+            self.assertEqual((work / "fill").exists(), mode == "from-fill")
+
+    def test_auto_accounting(self):
+        self.automation_setup()
+        self.automate("first")
+        self.tick_until("first", "waiting")
+        (self.root / "accounting").write_text("123_1|COMPLETED|0:0\n")
+        self.assertEqual(prod.chain_tick(self.ssh), 60)
+        (self.root / "accounting").write_text("123_1|FAILED|1:0\n123_2|FAILED|1:0\n")
+        self.assertIn("FAILED", self.tick_until("first", "failed"))
+        self.assertFalse((self.root / "output/first/CnSn.h16.root").exists())
+
+    def test_auto_stop(self):
+        self.automation_setup()
+        self.automate("first")
+        self.tick_until("first", "waiting")
+        self.assertIn("Stopped", self.request("/flo flo first stop")[0])
+        prod.chain_tick(self.ssh)
+        self.assertIn("stopped", self.request("/flo flo first status")[0])
+
+    def test_interrupted_write_is_not_replayed(self):
+        self.automation_setup()
+        self.automate("first")
+        with prod.closing(prod.chain_db()) as con:
+            con.execute("UPDATE chains SET state='running'")
+        self.assertIn("Interrupted", self.tick_until("first", "failed"))
+        self.assertFalse((self.root / "rebuilt").exists())
+
+    def test_changed_automation_inputs(self):
+        self.automation_setup()
+        _, token = self.request("/flo flo first auto")
+        (self.root / "lists/a").write_text("different")
+        with self.assertRaisesRegex(prod.PreflightError, "changed"):
+            self.request("/approve " + token)
+
+    def test_partial_array_excludes_even_existing_files(self):
+        self.automation_setup()
+        (self.root / "accounting").write_text("123_1|COMPLETED|0:0\n123_2|FAILED|1:0\n")
+        self.automate("partial")
+        status = self.tick_until("partial", "complete")
+        self.assertIn("fill tasks [2]", status)
+        self.assertIn("correlations tasks [2]", status)
+        work = self.root / "output/partial"
+        for name in ("CnSn.h16.root", "partial.root"):
+            self.assertEqual((work / name).read_text(), "task\n")
+        self.assertTrue((work / "report.partial.pdf").exists())
+
+    def test_array_failure_limit(self):
+        rows = ["123_1|FAILED|1:0", "123_2|TIMEOUT|0:0", "123_3|COMPLETED|0:0"]
+        with patch.object(prod.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            run.return_value.stdout = "\n".join(rows)
+            self.assertEqual(prod.array_failures(self.ssh, "123", 3), [1, 2])
+            self.assertIsNone(prod.array_failures(self.ssh, "123", 4))
+            run.return_value.stdout += "\n123_4|FAILED|1:0"
+            with self.assertRaisesRegex(prod.PreflightError, "3/4"):
+                prod.array_failures(self.ssh, "123", 4)

@@ -352,3 +352,26 @@ class ProductionTest(unittest.TestCase):
             run.return_value.stdout = b"<html>Login</html>"
             with self.assertRaises(prod.PreflightError):
                 prod.unhealthy(["ssh", "ncx"])
+
+    def test_english_pull_preview(self):
+        upstream = self.repo.parent / "upstream"
+        self.git("clone", "-q", str(self.repo), str(upstream))
+        self.git("remote", "add", "origin", str(upstream))
+        self.git("-C", str(upstream), "commit", "--allow-empty", "-qm", "update")
+        prod.CONFIG.write_text(json.dumps({"ncx_flo": prod.profiles()["bmn"]}))
+        old = self.git("rev-parse", "HEAD")
+        text = "Update the ncx-flo project on the cluster from git"
+        self.assertEqual(prod.normalize(text), "/pull ncx-flo")
+        reply, token = self.request(text)
+        self.assertIn("Fast-forward", reply)
+        self.assertTrue(token)
+        self.assertEqual(old, self.git("rev-parse", "HEAD"))
+        self.request("/approve " + token)
+        self.assertNotEqual(old, self.git("rev-parse", "HEAD"))
+
+    def test_english_requests(self):
+        self.assertEqual(prod.normalize("Please rebuild the bmn project."), "/build bmn")
+        self.assertEqual(prod.normalize("Start the full pipeline for bmn as run43 from run42"),
+                         "/flo bmn run43 auto from run42")
+        for prompt in ("Don't update bmn", "Update bmn and delete files", "How do I pull bmn?"):
+            self.assertEqual(prod.normalize(prompt), prompt)

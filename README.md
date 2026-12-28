@@ -11,7 +11,7 @@ connects to the cluster over SSH.
 | --- | --- |
 | Install Ornith for the first time | Set up the [VPS relay](#vps-relay), then the [worker PC](#worker-pc). |
 | Move to another PC | Keep the relay. Follow the [worker PC instructions](#worker-pc). |
-| Maintain the bot | [Troubleshooting](#troubleshooting) · [Automatic updates](#optional-automatic-updates) |
+| Maintain the bot | [Troubleshooting](#troubleshooting) · [Manual updates](#manual-bot-updates) · [Automatic updates](#optional-automatic-updates) |
 | Use the bot | [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
 | Use a cluster | [SSH setup](#optional-slurm-access) · [Projects and builds](#optional-bmn-production-workflow) · [NCX](#ncx-monitor-experimental) |
 | Process data | [Run 8 with flo_env](#flo_env-run-8-via-telegram) · [Job alerts](#watch-slurm-jobs) · [ROOT merges](#merge-root-files-with-approval) · [PDF reports](#run-a-report-over-ssh) |
@@ -160,6 +160,7 @@ On the old PC, stop the update timer first. An update can restart the worker.
 
 ```bash
 systemctl --user disable --now ornith-update@worker.timer
+systemctl --user disable --now ornith-manual@worker.timer
 systemctl --user disable --now ornith.service
 ```
 
@@ -193,6 +194,62 @@ Check `/projects`. Register missing projects again or transfer
 | /health works but worker logs HTTPError | Compare WORKER_TOKEN privately with the VPS value. An unauthenticated /poll returns 401 by design. |
 | Worker online but no model | Check the local /api/tags port and MODEL spelling, then restart ornith.service. |
 | Replies come from the wrong PC | Disable the old worker and its update timer. Both PCs consume the same queue. |
+
+## Manual bot updates
+
+Use these commands to update Ornith itself from `origin/work`.
+Use `/pull PROJECT` for a cluster project. Anyone with push access to
+`work` can run code on both hosts. Check the remote and protect the branch.
+Wait for active work to finish before you restart services.
+
+### Update from a terminal
+
+Run as the checkout owner in a clean `~/cluster_bot` checkout on branch
+`work`. Git must work without a password prompt. The VPS user needs Docker
+access and Compose v2 with `--wait`. These commands work without timers.
+
+| Machine | Run on that machine |
+| --- | --- |
+| VPS first | `bash ~/cluster_bot/update.sh vps` |
+| Active PC | `bash ~/cluster_bot/update.sh worker` |
+
+### Enable Telegram updates once
+
+Install this version on both hosts first. Run the terminal commands above
+after this version reaches Git. Then run each setup command once.
+
+| Machine | Setup command |
+| --- | --- |
+| VPS | `bash ~/cluster_bot/enable-manual.sh vps` |
+| Active PC | `bash ~/cluster_bot/enable-manual.sh worker` |
+
+The installer uses the existing user service for updates. It starts a
+separate user timer that checks the relay every 30 seconds for requests.
+This timer only checks Git after approval. The automatic update timer
+remains independent. The VPS uses a link from `~/.config/ornith/vps.env`
+to the existing Compose `.env`. The PC uses its own `worker.env`.
+Keep the user services running after logout as described below.
+
+### Request an update in Telegram
+
+| Owner command | Target |
+| --- | --- |
+| `/updatebot` or `/updatebot both` | Both machines independently |
+| `/updatebot vps` | VPS relay only |
+| `/updatebot pc` | Active worker PC only |
+| `/updatebot status` | Last request on each machine |
+
+Approve within ten minutes. Each host has ten minutes after approval to
+claim the request. The PC waits while an automated stage is ready or running.
+A restart during a Slurm wait preserves the job ID. The updater installs
+the latest revision available when each host fetches Git. Check the reported
+revisions. If the relay is offline, use the terminal command on the VPS.
+
+If a request expires, check the timer and network connection. For an
+unconfirmed or failed request, check the logs before you retry.
+Use `journalctl --user -u ornith-manual@worker.service -u ornith-update@worker.service -n 40`
+on the PC. Use `@vps` on the server. To stop Telegram updates on one host,
+run `systemctl --user disable --now ornith-manual@worker.timer` or its VPS equivalent.
 
 ## Optional automatic updates
 
@@ -394,6 +451,24 @@ You still need to approve the request. For manual setup, see
 To remove a registration, send `/removeproject bmn` and approve it.
 This works even when SSH is offline. The cluster keeps the files and jobs.
 
+### Ask in English
+
+The worker recognizes these requests before it calls the chat model.
+Use your registered project name. The worker checks the exact spelling
+first. It can also match case and hyphen or underscore differences if
+only one project matches.
+
+| Request | Command |
+| --- | --- |
+| Update the ncx-flo project on the cluster from git | `/pull ncx-flo` |
+| Please rebuild the ncx-flo project | `/build ncx-flo` |
+| Check git status for ncx-flo | `/gitstatus ncx-flo` |
+| Start the full pipeline for ncx-flo as run42 | `/flo ncx-flo run42 auto` |
+| Run the pipeline for ncx-flo as run43 from run42 | `/flo ncx-flo run43 auto from run42` |
+
+Changes still require approval. For other wording, use the slash command
+if the bot answers in chat instead of showing a preview.
+
 ### Update and build a project
 
 | Step | Telegram command | What to check |
@@ -441,8 +516,8 @@ while jobs wait or run. The checks cannot prevent later changes.
 
 ## flo_env Run 8 via Telegram
 
-Use `/flo` for all five stages. The older `/merge` command uses a different
-calibration filename.
+Use `/flo` for all five stages. The older `/merge` command expects a different
+input directory layout.
 
 ### Prepare the project
 
@@ -459,7 +534,50 @@ All file paths point to the cluster.
 | `setup` | Optional Bash script that loads ROOT and `hadd` and exports the environment for Slurm. The default is `REPORT_SETUP` if set. |
 | `efficiency` | Optional path to use in place of the default efficiency file. |
 
-### Run the five stages
+### Automate a run
+
+Choose **one** command. Replace `flo` after the command with your project
+name. Use a new output name for each run. The examples use `run42` as a
+source for later runs.
+
+| Telegram command | Actions after the Git update and build |
+| --- | --- |
+| `/flo flo run42 auto` | Submit fill tasks, merge calibration, submit correlations, merge results and send the PDF. |
+| `/flo flo run43 auto from run42` | Copy `run42/CnSn.h16.root`, submit correlations, merge results and send the PDF. |
+| `/flo flo run44 auto only run42` | Copy the calibration, submit correlations and merge into `run44/run44.root`. Skip the PDF. |
+| `/flo flo run45 auto from-fill run42` | Copy completed fill files, merge calibration and run all remaining stages through PDF delivery. |
+
+1. Configure CMake and the project settings first. Check that the SSH host
+   has access to Slurm accounting with `sacct -X --array`. For reuse, check
+   that the source calibration or fill files match your inputs and analysis.
+   Keep the source files unchanged. Copying fill files needs extra disk space.
+2. Check the Git target, input paths and listed actions. Approve once within
+   ten minutes. The worker updates the current branch from origin by fast-forward,
+   runs `cmake --build build -j4` even if Git was current, then runs the
+   approved stages in the background. This approval includes the new revision
+   and the scripts it generates. Only approve a trusted project.
+3. Keep one worker running. It runs one automated sequence at a time.
+   Avoid manual changes, pulls, builds or submissions in the same project
+   during a run. Use `/flo flo run42 status` to check progress.
+4. The worker sends job numbers and completion or failure notices.
+   It checks Slurm accounting every minute. It waits for a final record
+   for every task. Only `COMPLETED` tasks with exit code `0:0` contribute
+   files. Both merges run on the interactive SSH host with `hadd -j 32`.
+
+**Partial results.** Each automated array can have up to two failed tasks.
+At least one task must succeed. The worker skips failed tasks even if they
+left files behind. It lists their IDs in Telegram notices and run status.
+Check those IDs before using the results. More than two failures in one
+array or no successful tasks stop the run. Missing accounting records keep
+the worker waiting. A missing output from a successful task stops the merge.
+
+Use `/flo flo run42 stop` while the sequence is queued or waiting to stop
+future stages. Submitted jobs continue. If the worker restarts during an
+array wait, it resumes checking the saved job ID. If it restarts during a
+write, it marks the run as interrupted. Check the files and job status before
+starting another run. The PDF delivery queue retries failed uploads separately.
+
+### Run the five stages manually
 
 In these commands, the first `flo` is part of the command. The second is
 the project name. Replace `run42` with a new run name. Use that same name
@@ -468,17 +586,28 @@ for all five stages. The table shows paths under `output/run42/`.
 | Stage | Telegram command | Result |
 | --- | --- | --- |
 | 1 | `/flo flo run42 fill` | One task per visible regular list file writes `fill/ID/calib.root`. |
-| 2 | `/flo flo run42 calibrate` | A 32-CPU job merges the task files into `calib.root`. |
+| 2 | `/flo flo run42 calibrate` | The worker runs `hadd -j 32` over SSH to create `CnSn.h16.root`. |
 | 3 | `/flo flo run42 correlations` | Each task uses the calibration and writes `correlations/ID/correlations.root`. |
-| 4 | `/flo flo run42 merge` | A 32-CPU job merges the results into `correlations.root`. |
-| 5 | `/flo flo run42 report` | The worker runs `./process` over SSH and queues `report/report.pdf` for the Telegram owner. |
+| 4 | `/flo flo run42 merge` | The worker runs `hadd -j 32` over SSH to create `run42.root`. |
+| 5 | `/flo flo run42 report` | The worker runs `./process` over SSH and saves `report.run42.pdf` in the run directory and queues it for the Telegram owner. |
 
 Send one command at a time. Approve each preview within ten minutes.
-Use `/monitor ID` with the job number. **Verify that the job succeeded before
+Use `/monitor ID` for the fill and correlations arrays only. **Verify that the job succeeded before
 you start the next stage.** A queue alert alone does not confirm success.
 
+Set the project SSH alias to the interactive node. The worker runs both
+merges there in an automated SSH session. Check that the node permits
+32 parallel processes. Wait for the merge confirmation before continuing.
+The worker waits up to 30 minutes per merge. Check `calibrate.*.log` or
+`merge.*.log` in the run directory if a merge fails or times out.
+
+The report reads `output/run42/run42.root`. The original PDF stays in
+`report/report.pdf`. The worker links it to `output/run42/report.run42.pdf`
+and uses that name in Telegram. Choose a run name other than `CnSn.h16`
+to keep the two ROOT filenames distinct.
+
 Keep the project, build, lists and data unchanged. Ornith saves a fingerprint
-in `.flo`. Each successful task creates a `.done` marker. Both merges require
+in `.flo`. Each successful task creates a `.done` marker. Manual merges require
 all task markers. Runs started outside Ornith lack these markers.
 
 A failed submission can leave a reserved directory. Check `/jobs`, `batch/log`,

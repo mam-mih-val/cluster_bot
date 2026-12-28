@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for requested Ornith %i updates
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/cluster_bot
+EnvironmentFile=%h/.config/ornith/%i.env
+ExecStart=/usr/bin/python3 -B %h/cluster_bot/manual_update.py %i
+TimeoutStartSec=19min

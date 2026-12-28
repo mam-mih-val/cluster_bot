@@ -347,6 +347,27 @@ ACTIONS.update("/" + op for op in PROJECT_OPS)
 
 
 def normalize(prompt):
+    # Match the whole owner request. Never interpret model output as a command.
+    text = " ".join(prompt.split()).rstrip(".!?")
+    text = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", text, flags=re.I)
+    project = rf"(?:the )?(?:project )?({NAME})(?: project)?"
+    cluster = r" on (?:the |my )?cluster"
+    git = r" from (?:git|github|origin)"
+    patterns = [
+        (rf"(?:update|pull|git pull|pull updates for) {project}(?:{cluster}(?:{git})?|{git}(?:{cluster})?)?", "pull"),
+        (rf"(?:build|rebuild) {project}(?:{cluster})?", "build"),
+        (rf"(?:check |show )?(?:the )?git status (?:of |for )?{project}(?:{cluster})?", "gitstatus"),
+    ]
+    for pattern, action in patterns:
+        match = re.fullmatch(pattern, text, re.I)
+        if match and (match[1].lower() not in {"the", "project", "it", "me"}):
+            return f"/{action} {match[1]}"
+    match = re.fullmatch(
+        rf"(?:run|start) (?:the )?(?:full )?(?:flo_env |flo )?(?:pipeline|production|workflow) "
+        rf"for {project} (?:as |run |with run name )({NAME})(?: from ({NAME}))?", text, re.I)
+    if match:
+        name, run, source = match.groups()
+        return f"/flo {name} {run} auto" + (f" from {source}" if source else "")
     match = re.fullmatch(
         rf"(?:please )?(?:register|add) (?:a )?project (?:called |named )?({NAME}) (?:located )?at (/\S+?)(?: on my cluster)?[.]?",
         prompt,
@@ -521,7 +542,18 @@ def project_command(words, host, ssh, plan=None):
 
 
 def handle(prompt, host, ssh):
-    words = normalize(prompt).split()
+    normalized = normalize(prompt)
+    words = normalized.split()
+    if normalized != prompt and words[0] in ("/pull", "/build", "/gitstatus", "/flo"):
+        # Prefer the exact registered spelling. Never guess between two aliases.
+        projects = profiles()
+        if words[1] not in projects:
+            key = words[1].lower().replace("-", "_")
+            matches = [n for n in projects if n.lower().replace("-", "_") == key]
+            if len(matches) == 1:
+                words[1] = matches[0]
+            elif matches:
+                raise PreflightError("Ambiguous project. Use /projects and specify the exact name.")
     action = words[0][1:]
     if action == "unhealthy":
         nodes = unhealthy(ssh)
@@ -547,6 +579,8 @@ def handle(prompt, host, ssh):
             )
         if action == "reject":
             return "Rejected. Nothing executed.", None
+        if "chain" in plan:
+            return chain_request(ssh, plan["chain"], plan)
         if "flo" in plan:
             return flo_handle(ssh, plan["flo"], plan)
         if "report" in plan:
@@ -557,6 +591,8 @@ def handle(prompt, host, ssh):
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
     elif action == "flo":
+        if len(words) > 3 and words[3] in ("auto", "status", "stop"):
+            return chain_request(ssh, words[1:])
         return flo_handle(ssh, words[1:])
     elif action == "report":
         return report_handle(ssh, words[1:])
@@ -935,7 +971,7 @@ def report_tick(relay):
 
 
 # Run 8 uses generated scripts and a different calibration layout from /merge.
-FLO = r"""
+FLO_INPUTS = r"""
 set -euo pipefail
 root=$1 run=$2 stage=$3 lists=$4 model=$5 efficiency=$6 setup=$7 expected=$8 exclude=$9
 work=$root/output/$run
@@ -951,6 +987,45 @@ for f in "$lists"/*; do
 done
 n=${#inputs[@]}
 (( n )) || exit 12
+mode=${12:-full}
+prior=$root/output/${13:-unused}
+calibration=$prior/CnSn.h16.root
+if [[ $mode != full && ( $stage == inspect || $stage == seed ) ]]; then
+    [[ -d $prior && ! -L $prior ]] || exit 12
+    if [[ $mode == from-fill ]]; then
+        [[ -d $prior/fill && ! -L $prior/fill ]] || exit 12
+        tasks=("$prior"/fill/[0-9]*)
+        (( ${#tasks[@]} == n )) || exit 15
+        for ((i=1;i<=n;i++)); do
+            [[ ! -L $prior/fill/$i && -f $prior/fill/$i/.done && -s $prior/fill/$i/calib.root && ! -L $prior/fill/$i/calib.root ]] || exit 15
+        done
+    else
+        [[ -f $calibration && -s $calibration && ! -L $calibration ]] || exit 12
+    fi
+fi
+if [[ $stage == inspect || -n ${10:-} ]]; then
+    signature=$(
+        {
+            printf '%s\0' "${inputs[@]}" | xargs -0 sha256sum
+            if [[ -n $setup ]]; then sha256sum "$setup"; fi
+            stat -Lc '%n %i %s %y %z' "$model" "$efficiency"
+            if [[ $mode == from-fill ]]; then
+                for ((i=1;i<=n;i++)); do printf '%s\0' "$prior/fill/$i/calib.root"; done |
+                    xargs -0 stat -c '%n %i %s %y %z'
+            elif [[ $mode != full ]]; then
+                stat -c '%n %i %s %y %z' "$calibration"
+            fi
+        } | sha256sum | cut -d' ' -f1
+    )
+    if [[ $stage == inspect ]]; then
+        [[ ! -e $work ]] || exit 13
+        echo "$n $signature"
+        exit
+    fi
+    [[ $revision == "${10}" && $signature == "${11}" ]] || exit 14
+fi
+"""
+FLO = FLO_INPUTS + r"""
 [[ -x build/flo && -x process && -s $efficiency && -s $model && -s calib/geometry/full_geometry.root ]] || exit 12
 base=$(
     {
@@ -961,7 +1036,7 @@ base=$(
         printf '%s\0' "${inputs[@]}" | xargs -0 sha256sum
     } | sha256sum | cut -d' ' -f1
 )
-if [[ $stage == fill ]]; then
+if [[ $stage == fill || $stage == seed ]]; then
     [[ ! -e $work ]] || exit 13
 else
     [[ $(cat "$work/.flo") == "$base" ]] || exit 14
@@ -973,20 +1048,26 @@ case $stage in
         script=batch/run_$stage.sh
         [[ ! -L $script && ! -e $dest && ! -L $dest ]] || exit 13
         grep -Fxq "project='$root'" "$script" || exit 12
-        if [[ $stage == correlations ]]; then files+=("$work/calib.root"); fi ;;
+        if [[ $stage == correlations ]]; then files+=("$work/CnSn.h16.root"); fi ;;
     calibrate|merge)
         src=fill file=calib.root
         if [[ $stage == merge ]]; then src=correlations file=correlations.root; fi
-        dest=$work/$file
+        dest=$work/CnSn.h16.root
+        if [[ $stage == merge ]]; then dest=$work/$run.root; fi
         [[ ! -e $dest && ! -L $dest && ! -L $work/$src ]] || exit 13
         for ((i=1;i<=n;i++)); do
+            # Only automation supplies task IDs with confirmed terminal failures.
+            [[ ,${14:-}, == *",$i,"* ]] && continue
             dir=$work/$src/$i
             [[ ! -L $dir && -f $dir/.done ]] || exit 15
             files+=("$dir/$file")
-        done ;;
+        done
+        (( ${#files[@]} > 0 )) || exit 15 ;;
     report)
         [[ ! -e $work/report && ! -L $work/report ]] || exit 13
-        files+=("$work/correlations.root") ;;
+        published=$work/report.$run.pdf
+        [[ ! -e $published && ! -L $published ]] || exit 13
+        files+=("$work/$run.root") ;;
 esac
 for f in "${files[@]}"; do [[ -f $f && ! -L $f && -s $f ]] || exit 15; done
 snapshot=$(
@@ -1002,11 +1083,26 @@ if [[ -n $setup ]]; then
     set -eu -o pipefail
     cd "$root"
 fi
-export FLO_LIST_DIR="$lists" FLO_CALIB_FILE="$work/calib.root" FLO_EFFICIENCY_FILE="$efficiency"
+export FLO_LIST_DIR="$lists" FLO_CALIB_FILE="$work/CnSn.h16.root" FLO_EFFICIENCY_FILE="$efficiency"
 export LD_LIBRARY_PATH="$root/build:$root/build/_deps/qntools-build/src/base:$root/build/_deps/qntools-build/src/correction:${LD_LIBRARY_PATH:-}"
 opts=(--parsable)
 if [[ -n $exclude ]]; then opts+=("--exclude=$exclude"); fi
 case $stage in
+    seed)
+        mkdir -p output
+        mkdir "$work"
+        echo "$base" > "$work/.flo"
+        if [[ $mode == from-fill ]]; then
+            mkdir "$work/fill"
+            for ((i=1;i<=n;i++)); do
+                mkdir "$work/fill/$i"
+                cp -- "$prior/fill/$i/calib.root" "$work/fill/$i/calib.root"
+                touch "$work/fill/$i/.done"
+            done
+        else
+            cp -- "$calibration" "$work/.calibration.tmp"
+            mv -T "$work/.calibration.tmp" "$work/CnSn.h16.root"
+        fi ;;
     fill|correlations)
         mkdir -p output batch/log
         if [[ $stage == fill ]]; then mkdir "$work"; echo "$base" > "$work/.flo"; fi
@@ -1017,39 +1113,106 @@ case $stage in
         printf '\ntouch -- "$out/.done"\n' >> "$copy"
         sbatch "${opts[@]}" --array=1-"$n" "$copy" "$run/$stage" ;;
     calibrate|merge)
-        queue=$work/.$stage
-        mkdir "$queue"
-        printf '%s\n' "${files[@]}" > "$queue/list"
-        sbatch "${opts[@]}" --cpus-per-task=32 --job-name=flo-$stage --output="$work/$stage-%j.log" <<EOF
-#!/bin/bash
-set -euo pipefail
-[[ \$(xargs -d '\n' stat -c '%n %i %s %y %z' < "$queue/list" | { echo "$base"; cat; } | sha256sum | cut -d' ' -f1) == "$snapshot" ]]
-hadd -j 32 "$queue/result.root" "@$queue/list"
-[[ -s "$queue/result.root" ]]
-ln -T "$queue/result.root" "$dest"
-EOF
-        ;;
+        tmp=$(mktemp -d "$work/.$stage.XXXXXXXX")
+        trap 'rm -f -- "$tmp/result.root" "$tmp/list"; rmdir -- "$tmp"' EXIT
+        printf '%s\n' "${files[@]}" > "$tmp/list"
+        log=$(mktemp "$work/$stage.XXXXXXXX.log")
+        hadd -j 32 "$tmp/result.root" "@$tmp/list" > "$log" 2>&1 || exit 17
+        [[ -s $tmp/result.root ]] || exit 17
+        ln -T "$tmp/result.root" "$dest"
+        echo "$dest" ;;
     report)
-        ./process "$work/correlations.root" "$model" "$work/report" > "$work/process.log" 2>&1
+        ./process "$work/$run.root" "$model" "$work/report" > "$work/process.log" 2>&1
         pdf=$work/report/report.pdf
         [[ -f $pdf && ! -L $pdf ]] || exit 16
-        head -c 20971521 "$pdf" ;;
+        ln -T "$pdf" "$published"
+        head -c 20971521 "$published" ;;
 esac
 """
 
 
-def flo_handle(ssh, args, plan=None):
+def flo_handle(ssh, args, plan=None, chain=None):
     stages = {
         "fill": "sbatch run_fill.sh → fill",
-        "calibrate": "sbatch hadd -j 32 fill/*/calib.root → calib.root",
-        "correlations": "sbatch run_correlations.sh with calib.root → correlations",
-        "merge": "sbatch hadd -j 32 correlations/*/correlations.root → correlations.root",
-        "report": "./process correlations.root MODEL report → Telegram report.pdf",
+        "calibrate": "SSH hadd -j 32 fill/*/calib.root → CnSn.h16.root",
+        "correlations": "sbatch run_correlations.sh with CnSn.h16.root → correlations",
+        "merge": "SSH hadd -j 32 correlations/*/correlations.root → {run}.root",
+        "report": "SSH ./process {run}.root MODEL report → Telegram report.{run}.pdf",
     }
+    if chain:
+        stages["seed"] = "Reuse previous calibration or fill files"
     if (len(args) != 3 or args[2] not in stages
             or not all(re.fullmatch(NAME, w) for w in args[:2])):
         raise PreflightError("Use /flo PROJECT RUN " + "|".join(stages))
     name, run, stage = args
+    if run == "CnSn.h16":
+        raise PreflightError("Choose another run name to avoid the calibration filename.")
+    merging = stage in ("calibrate", "merge")
+    host, root, *config = flo_config(ssh, name, stage)
+    paths, setup, exclude = config[:3], config[3], config[4]
+    if chain:
+        approved = chain["config"]
+        if [host, root, *paths, setup] != approved[:-1] or (
+                stage in ("fill", "correlations") and exclude != approved[-1]):
+            raise PreflightError("Project configuration or NCX exclusions changed.")
+    spec = [host, root, *paths, setup, exclude, stages[stage]]
+    if plan and plan["spec"] != spec:
+        raise PreflightError("Configuration or exclusions changed. Preview again.")
+    command = ["bash", "-c", FLO, "ornith", root, run, stage, *paths, setup,
+               plan["snapshot"] if plan else "", exclude]
+    if chain:
+        source_stage = {"calibrate": "fill", "merge": "correlations"}.get(stage)
+        skipped = chain.get("skipped", {}).get(source_stage, [])
+        command.extend([chain["target"], chain["inputs"], chain["mode"], chain["source"],
+                        ",".join(map(str, skipped))])
+    try:
+        result = subprocess.run([*ssh, shlex.join(command)], capture_output=True,
+                                timeout=1800 if plan and merging else 360 if plan and stage == "report" else 60)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
+    work = f"{root}/output/{run}"
+    if result.returncode:
+        raise PreflightError({
+            11: "Check project path, symlinks and tracked changes.",
+            12: "Check generated scripts, build, lists, model, geometry and efficiency.",
+            13: "Output already exists. Refusing to overwrite.",
+            14: "Run inputs or build changed. Check the run and preview again.",
+            17: f"Merge failed. Check {work}/{stage}.*.log.",
+            15: "Incomplete stage. Check job logs and all task outputs.",
+        }.get(result.returncode, f"flo_env failed ({result.returncode}). Check /jobs and {work} including process.log."))
+    token = secrets.token_hex(16)
+    if plan and stage == "report":
+        return queue_pdf(token, f"report.{run}.pdf", result.stdout, work + "/process.log")
+    value = result.stdout.decode(errors="replace").strip()
+    if plan and stage == "seed":
+        return "Prepared run", None
+    if plan and merging:
+        filename = "CnSn.h16.root" if stage == "calibrate" else f"{run}.root"
+        if value != f"{work}/{filename}":
+            raise PreflightError(f"Merge unconfirmed. Check {work} before retrying.")
+        return f"Merge complete. Saved {value}", None
+    if plan:
+        if not re.fullmatch(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?", value):
+            raise PreflightError("Submission unconfirmed. Check /jobs.")
+        if chain:
+            return value.split(";")[0], None
+        return f"Submitted {stage} job {value}. Track with /monitor {value.split(';')[0]}", None
+    if not re.fullmatch(r"[1-9]\d* [a-f0-9]{64} [a-f0-9]{40,64}", value):
+        raise PreflightError("Unexpected flo_env preview.")
+    n, snapshot, head = value.split()
+    if chain:
+        return flo_handle(ssh, args, {"snapshot": snapshot, "spec": spec}, chain)
+    preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage].format(run=run)}\n"
+               f"Tasks 1–{n} · lists {paths[0]}\nModel {paths[1]}\nEfficiency {paths[2]}\n"
+               f"Setup {setup or 'none'} · exclude {exclude or 'none'}\n"
+               f"Snapshot {snapshot}\nApprove trusted code within 10 minutes?")
+    if len(preview) > 3800:
+        raise PreflightError("Preview too long.")
+    pending(token, {"flo": args, "spec": spec, "snapshot": snapshot})
+    return preview, token
+
+
+def flo_config(ssh, name, stage):
     host = ssh[-1]
     profile = settings(profiles(), name, host, "")
     root = profile["directory"]
@@ -1060,44 +1223,242 @@ def flo_handle(ssh, args, plan=None):
            or {".", ".."} & set(p.split("/")) for p in paths + ([setup] if setup != "" else [])):
         raise PreflightError("Configure absolute lists, model and optional efficiency/setup paths in projects.json.")
     exclude = ""
-    if (stage != "report" and host == os.getenv("NCX_HOST", "ncx")
+    if (stage in ("fill", "correlations") and host == os.getenv("NCX_HOST", "ncx")
             and os.getenv("NCX_AUTO_EXCLUDE", "false").lower() == "true"):
         exclude = exclusions([], unhealthy(ssh))
-    spec = [host, root, *paths, setup, exclude]
-    if plan and plan["spec"] != spec:
-        raise PreflightError("Configuration or exclusions changed. Preview again.")
-    command = ["bash", "-c", FLO, "ornith", root, run, stage, *paths, setup,
-               plan["snapshot"] if plan else "", exclude]
+    return [host, root, *paths, setup, exclude]
+
+
+def chain_db():
+    con = report_database()
+    con.execute("""CREATE TABLE IF NOT EXISTS chains(
+        project TEXT, run TEXT, body TEXT, state TEXT, detail TEXT,
+        PRIMARY KEY(project,run))""")
+    con.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active_chain
+        ON chains((1)) WHERE state IN ('ready','running','waiting')""")
+    con.execute("CREATE TABLE IF NOT EXISTS chain_notices(token TEXT PRIMARY KEY, text TEXT)")
+    return con
+
+
+def chain_request(ssh, args, approved=None):
+    usage = "Use /flo PROJECT NEW_RUN auto [from|from-fill|only SOURCE_RUN] or /flo PROJECT RUN status"
+    if len(args) not in (3, 5) or not all(re.fullmatch(NAME, a) for a in args):
+        raise PreflightError(usage)
+    name, run, action = args[:3]
+    with closing(chain_db()) as con:
+        if args[2:] == ["stop"]:
+            changed = con.execute("""UPDATE chains SET state='stopped'
+                WHERE project=? AND run=? AND state IN ('ready','waiting')""",
+                (name, run)).rowcount
+            if changed:
+                return "Stopped future stages. Submitted Slurm jobs will continue.", None
+            return "No queued or waiting run. Check status and retry after the current action.", None
+        if args[2:] == ["status"]:
+            row = con.execute("SELECT state,detail FROM chains WHERE project=? AND run=?",
+                              (name, run)).fetchone()
+            return (f"{name}/{run} · {row[0]} · {row[1]}" if row else "No automation recorded."), None
+        active = con.execute("SELECT project,run FROM chains WHERE state IN ('ready','running','waiting')").fetchone()
+        if active:
+            raise PreflightError(f"Automation active. Use /flo {active[0]} {active[1]} status")
+    mode, source = args[3:] if len(args) == 5 else ("full", "")
+    if (action != "auto" or run == "CnSn.h16" or run == source
+            or (source and mode not in ("from", "only", "from-fill"))):
+        raise PreflightError(usage)
+    config = flo_config(ssh, name, "fill")
+    host, root, lists, model, efficiency, setup, exclude = config
+    profile = settings(profiles(), name, host, "")
+    profile["setup"] = setup
+    pull = query(ssh, profile, "pull", "")
+    build = query(ssh, profile, "build", "")
+    if not pull or not build or not re.fullmatch(r"[A-Za-z0-9_./-]+ [0-9a-f]{40,64} [0-9a-f]{40,64}", pull):
+        raise PreflightError("Check Git branch and origin access.")
+    branch, head, target = pull.split()
+    if not re.fullmatch(re.escape(f"{branch} {head} ") + "[0-9a-f]{64}", build):
+        raise PreflightError("Check CMake configuration and Git revision.")
+    cmd = ["bash", "-c", FLO_INPUTS, "ornith", root, run, "inspect", lists,
+           model, efficiency, setup, "", "", "", "", mode, source]
     try:
-        result = subprocess.run([*ssh, shlex.join(command)], capture_output=True,
-                                timeout=360 if plan and stage == "report" else 60)
+        result = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
-        raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
-    work = f"{root}/output/{run}"
-    if result.returncode:
-        raise PreflightError({
-            11: "Check project path, symlinks and tracked changes.",
-            12: "Check generated scripts, build, lists, model, geometry and efficiency.",
-            13: "Output already exists. Refusing to overwrite.",
-            14: "Run inputs or build changed. Check the run and preview again.",
-            15: "Incomplete stage. Check job logs and all task outputs.",
-        }.get(result.returncode, f"flo_env failed ({result.returncode}). Check /jobs and {work} including process.log."))
-    token = secrets.token_hex(16)
-    if plan and stage == "report":
-        return queue_pdf(token, "report.pdf", result.stdout, work + "/process.log")
-    value = result.stdout.decode(errors="replace").strip()
-    if plan:
-        if not re.fullmatch(r"[0-9]+(?:;[A-Za-z0-9_.-]+)?", value):
-            raise PreflightError("Submission unconfirmed. Check /jobs.")
-        return f"Submitted {stage} job {value}. Track with /monitor {value.split(';')[0]}", None
-    if not re.fullmatch(r"[1-9]\d* [a-f0-9]{64} [a-f0-9]{40,64}", value):
-        raise PreflightError("Unexpected flo_env preview.")
-    n, snapshot, head = value.split()
-    preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage]}\n"
-               f"Tasks 1–{n} · lists {paths[0]}\nModel {paths[1]}\nEfficiency {paths[2]}\n"
-               f"Setup {setup or 'none'} · exclude {exclude or 'none'}\n"
-               f"Snapshot {snapshot}\nApprove trusted code within 10 minutes?")
+        raise PreflightError("SSH inspection failed.")
+    if result.returncode or not re.fullmatch(r"[1-9]\d* [a-f0-9]{64}", result.stdout.strip()):
+        raise PreflightError("Check lists, model, efficiency, source files and unused output name.")
+    count, inputs = result.stdout.split()
+    steps = ["pull", "build", "seed" if source else "fill"]
+    if mode in ("full", "from-fill"):
+        steps.append("calibrate")
+    steps.extend(["correlations", "merge"])
+    if mode != "only":
+        steps.append("report")
+    data = dict(chain=args, config=config, profile=profile, pull=pull, build=build,
+                target=target, inputs=inputs, count=int(count), mode=mode, source=source, steps=steps)
+    if approved:
+        if approved != data:
+            raise PreflightError("Automation inputs changed. Preview again.")
+        with closing(chain_db()) as con:
+            try:
+                con.execute("""INSERT INTO chains(project,run,body,state,detail)
+                    VALUES(?,?,?,'ready','pull')
+                    ON CONFLICT(project,run) DO UPDATE SET
+                        body=excluded.body,state='ready',detail='pull'
+                    WHERE chains.state='failed'""",
+                    (name, run, json.dumps(data)))
+                if not con.total_changes:
+                    raise PreflightError("Choose a new run name.")
+            except sqlite3.IntegrityError:
+                raise PreflightError("Another automation is active.")
+        return f"Queued {name}/{run}. Check /flo {name} {run} status", None
+    descriptions = {
+        "pull": f"Fast-forward origin/{branch} · {head} → {target}",
+        "build": "cmake --build build -j4",
+        "seed": f"Copy output/{source}/" + ("fill tasks" if mode == "from-fill" else "CnSn.h16.root"),
+        "fill": f"sbatch fill 1–{count}",
+        "calibrate": "SSH hadd -j 32 → CnSn.h16.root",
+        "correlations": f"sbatch correlations 1–{count} with CnSn.h16.root",
+        "merge": f"SSH hadd -j 32 → {run}.root",
+        "report": f"./process → Telegram report.{run}.pdf",
+    }
+    preview = (f"{host} · {root}/output/{run}\n" + "\n".join(descriptions[k] for k in steps)
+               + f"\nLists {lists}\nModel {model}\nEfficiency {efficiency}\nSetup {setup or 'none'}"
+               + f"\nExclude {exclude or 'none'}\nSkip up to two failed tasks per array if at least one succeeds.\nApprove all listed actions within 10 minutes?"
+               + "\nThis includes code generated by the new revision.")
     if len(preview) > 3800:
-        raise PreflightError("Preview too long.")
-    pending(token, {"flo": args, "spec": spec, "snapshot": snapshot})
+        raise PreflightError("Automation preview too long.")
+    token = secrets.token_hex(16)
+    pending(token, data)
     return preview, token
+
+
+def array_failures(ssh, job, count):
+    """Return failed indices, or None until all expected tasks have final states."""
+    # Expand array records. A missing task or a missing accounting record is never success.
+    cmd = ["sacct", "-X", "--array", "-nP", "-j", job, "-o", "JobID%64,State%40,ExitCode"]
+    result = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, text=True, timeout=30)
+    if result.returncode:
+        return None
+    failures = {}
+    seen = set()
+    for line in result.stdout.splitlines():
+        fields = line.strip().split("|")
+        if len(fields) < 3:
+            continue
+        task, state, code = fields[:3]
+        match = re.fullmatch(job + r"_([1-9]\d*)", task)
+        if not match:
+            continue
+        index = int(match[1])
+        if index in seen or not 1 <= index <= count:
+            return None
+        seen.add(index)
+        state = state.partition(" ")[0].rstrip("+")
+        if state == "COMPLETED" and code == "0:0":
+            continue
+        if state not in {"FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY",
+                         "PREEMPTED", "BOOT_FAIL", "DEADLINE", "REVOKED", "COMPLETED", "SPECIAL_EXIT"}:
+            return None
+        if state == "COMPLETED" and not re.fullmatch(r"\d+:\d+", code):
+            return None
+        failures[index] = state
+    if len(seen) != count:
+        return None
+    if len(failures) == count or len(failures) > 2:
+        sample = ", ".join(f"{i} {state}" for i, state in list(failures.items())[:3])
+        raise PreflightError(f"Job {job} stopped automation. {len(failures)}/{count} tasks failed ({sample}).")
+    return sorted(failures)
+
+
+def advance_chain(ssh, data, waiting):
+    name, run = data["chain"][:2]
+    step = data["steps"][0]
+    if ssh[-1] != data["config"][0] or settings(profiles(), name, ssh[-1], "")["directory"] != data["config"][1]:
+        raise PreflightError("Cluster or project path changed.")
+    if waiting:
+        job = data["job"]
+        try:
+            failed = array_failures(ssh, job, data["count"])
+        except (OSError, subprocess.TimeoutExpired):
+            failed = None
+        if failed is None:
+            return "waiting", f"{step} job {job} · waiting for successful accounting"
+        if failed:
+            data.setdefault("skipped", {})[step] = failed
+    elif step in ("pull", "build"):
+        profile = data["profile"]
+        if flo_config(ssh, name, "fill") != data["config"]:
+            raise PreflightError("Project settings or exclusions changed.")
+        if step == "pull":
+            if query(ssh, profile, "pull", "", data["pull"]) != data["target"]:
+                raise PreflightError("Git update failed or target changed.")
+        else:
+            branch, _, digest = data["build"].split()
+            result = query(ssh, profile, "build", "", f"{branch} {data['target']} {digest}")
+            if not result or not result.startswith("Build succeeded"):
+                raise PreflightError(result or "Build unconfirmed. Check build/ornith-build.*")
+    else:
+        result, _ = flo_handle(ssh, [name, run, step], chain=data)
+        if step in ("fill", "correlations"):
+            data["job"] = result
+            return "waiting", f"{step} job {result}"
+    data["steps"].pop(0)
+    if data["steps"]:
+        return "ready", data["steps"][0]
+    return "complete", f"{run}.root ready" if step == "merge" else f"report.{run}.pdf queued for Telegram"
+
+
+def save_chain(con, name, run, data, state, detail):
+    skipped = data.get("skipped", {})
+    if skipped:
+        detail += " · Partial results. Excluded " + ", ".join(
+            f"{stage} tasks {ids}" for stage, ids in skipped.items())
+    con.execute("BEGIN IMMEDIATE")
+    con.execute("UPDATE chains SET body=?,state=?,detail=? WHERE project=? AND run=? AND state != 'stopped'",
+                (json.dumps(data), state, detail, name, run))
+    if con.execute("SELECT changes()").fetchone()[0] and (
+            state in ("failed", "waiting", "complete") or (state == "ready" and skipped)):
+        con.execute("INSERT INTO chain_notices VALUES(?,?)",
+                    (secrets.token_hex(16), f"{name}/{run} · {state} · {detail}"[:3900]))
+    con.commit()
+
+
+def chain_tick(ssh):
+    with closing(chain_db()) as con:
+        row = con.execute("SELECT project,run,body,state FROM chains WHERE state IN ('ready','waiting','running')").fetchone()
+        if not row:
+            return 5
+        name, run, body, state = row
+        data = json.loads(body)
+        # Never replay a write if the worker died before recording the outcome.
+        if state == "running":
+            save_chain(con, name, run, data, "failed", f"Interrupted during {data['steps'][0]}. Inspect /jobs and outputs.")
+            return 5
+        if state == "ready":
+            claimed = con.execute("""UPDATE chains SET state='running'
+                WHERE project=? AND run=? AND state='ready'""", (name, run))
+            if not claimed.rowcount:
+                return 1
+        try:
+            next_state, detail = advance_chain(ssh, data, state == "waiting")
+        except Exception as exc:
+            message = str(exc) if isinstance(exc, PreflightError) else type(exc).__name__
+            next_state, detail = "failed", f"{data['steps'][0]} · {message}"
+        if state == next_state == "waiting":
+            return 60
+        save_chain(con, name, run, data, next_state, detail)
+        return 60 if next_state == "waiting" else 1
+
+
+def chain_loop(ssh):
+    while True:
+        try:
+            delay = chain_tick(ssh)
+        except Exception as exc:
+            print("Automation error", type(exc).__name__, flush=True)
+            delay = 30
+        time.sleep(delay)
+
+
+def chain_notify(relay):
+    with closing(chain_db()) as con:
+        row = con.execute("SELECT token,text FROM chain_notices ORDER BY rowid LIMIT 1").fetchone()
+        if row and relay("/notify", {"token": row[0], "text": row[1]}).get("accepted"):
+            con.execute("DELETE FROM chain_notices WHERE token=?", (row[0],))

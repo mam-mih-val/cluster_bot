@@ -1,0 +1,10 @@
+[Unit]
+Description=Check Telegram for Ornith %i update requests
+
+[Timer]
+OnStartupSec=10s
+OnUnitInactiveSec=30s
+AccuracySec=2s
+
+[Install]
+WantedBy=timers.target
