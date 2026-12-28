@@ -1,145 +1,57 @@
 # Ornith
 
-Telegram sends messages to a VPS relay. A Linux PC running the worker pulls
-requests over Tailscale and uses local Ollama or optional cluster SSH.
+Use Ornith to chat with a local Ollama model or manage Slurm jobs from Telegram.
 
-- **Already have a working bot?** Start with [Worker PC](#worker-pc). Keep the existing VPS and bot.
-- **First installation?** Set up the [VPS relay](#vps-relay) once, then the [worker PC](#worker-pc).
-- [Troubleshooting](#troubleshooting) · [Automatic updates](#optional-automatic-updates) · [Cluster SSH](#optional-slurm-access)
-- [Projects](#optional-bmn-production-workflow) · [Monitoring](#watch-slurm-jobs) · [Merging](#merge-root-files-with-approval) · [PDF reports](#run-a-report-over-ssh)
+The **relay** runs on a virtual private server (VPS). It receives Telegram messages
+and puts them in a queue. The **worker** runs on your Linux PC. It reads the queue
+over Tailscale and sends replies through the relay. For cluster commands, the worker
+connects to the cluster over SSH.
 
-## Worker PC
-
-Use your normal Linux desktop account without sudo. You need Git, Python 3.12+
-at `/usr/bin/python3`, systemd user services, curl, Tailscale and Ollama.
-The relay and worker share one queue. Run **one worker at a time**. Approvals,
-monitors, project profiles, SSH settings, queued PDFs and chat history are local
-to each PC. Finish pending work before switching.
-
-### 1. Get the files on the new PC
-
-Run this from any directory. It clones the work branch if the folder is missing.
-For an existing checkout, check the remote and branch before pulling.
-
-```bash
-if [ ! -e "$HOME/cluster_bot" ]; then
-    git clone --branch work https://github.com/mam-mih-val/cluster_bot.git "$HOME/cluster_bot"
-fi
-git -C ~/cluster_bot remote get-url origin
-git -C ~/cluster_bot status -sb
-```
-
-Expect `mam-mih-val/cluster_bot`, branch `work` and no local edits. For a clean checkout run
-
-```bash
-git -C ~/cluster_bot pull --ff-only origin work
-ls ~/cluster_bot/{install-worker.sh,worker.py,production.py,monitor.py,ornith.service}
-```
-
-### 2. Check connectivity on the new PC
-
-Sign into the same [Tailscale network](https://tailscale.com/download/linux)
-and allow the new PC to reach the VPS on TCP 8765. Get the VPS address with
-`tailscale ip -4` **on the VPS**. On the new PC replace the placeholder below.
-
-```bash
-curl --noproxy '*' -fsS --max-time 10 http://100.x.y.z:8765/health
-curl -fsS http://127.0.0.1:11434/api/tags
-```
-
-Expect `{"ok":true}` from the relay and the intended model in Ollama's list.
-Try port `7777` for the custom Docker container. For standard Ollama use
-`ollama pull ornith:9b` if needed. Keep Ollama bound to localhost.
-
-### 3. Configure the new PC
-
-This preserves any existing configuration. Use the **same WORKER_TOKEN** as
-the VPS .env or the old worker. Never copy the bot token onto a worker.
-
-```bash
-mkdir -p ~/.config/ornith
-if [ ! -e ~/.config/ornith/worker.env ]; then
-    install -m 600 ~/cluster_bot/worker.env.example ~/.config/ornith/worker.env
-fi
-nano ~/.config/ornith/worker.env
-```
-
-Edit these lines using your VPS address, existing token and actual local port.
-Leave CLUSTER_HOST empty until chat works.
-
-```dotenv
-RELAY_URL=http://100.x.y.z:8765
-WORKER_TOKEN=replace_with_existing_token
-OLLAMA_URL=http://127.0.0.1:11434
-MODEL=ornith:9b
-```
-
-### 4. Stop the old PC's worker before switching
-
-Skip for a first installation. On the **old PC**, wait for /queue to empty.
-Disable its update timer first because updates can start the worker again.
-
-```bash
-systemctl --user disable --now ornith-update@worker.timer
-systemctl --user disable --now ornith.service
-```
-
-A missing timer is fine if automatic updates were never enabled.
-
-### 5. Start on the new PC
-
-```bash
-bash ~/cluster_bot/install-worker.sh
-journalctl --user -u ornith.service -n 20 --no-pager
-```
-
-Send /status, /model and a short question in Telegram. Check the logs on
-this PC too. Online status can reflect the previous worker for 75 seconds.
-After editing worker.env, run `systemctl --user restart ornith.service`.
-To switch back, repeat step 4 on the current PC and step 5 on the other one.
-Enable [automatic updates](#optional-automatic-updates) only on the active PC.
-
-For cluster access, configure [SSH](#optional-slurm-access) on this PC.
-Use /projects to check registrations. Re-register missing projects or securely
-transfer `~/.config/ornith/projects.json` from the old worker if aliases match.
-
-## Troubleshooting
-
-| Symptom | Check |
-|---|---|
-| cannot stat worker.py or unit does not exist | Complete step 1, then use the absolute installer path in step 5. |
-| Failed to connect to bus | Run from a login session as the desktop user without sudo. |
-| Connection refused or timeout | Test /health from the new PC. Check the VPS container, Tailscale policy and VPN exclusions for the VPS address. |
-| /health works but worker logs HTTPError | Compare WORKER_TOKEN privately with the VPS value. An unauthenticated /poll returns 401 by design. |
-| Worker online but no model | Check the local /api/tags port and MODEL spelling, then restart ornith.service. |
-| Replies come from the wrong PC | Disable the old worker and its update timer. Both PCs consume the same queue. |
+| Task | Start here |
+| --- | --- |
+| Install Ornith for the first time | Set up the [VPS relay](#vps-relay), then the [worker PC](#worker-pc). |
+| Move to another PC | Keep the relay. Follow the [worker PC instructions](#worker-pc). |
+| Maintain the bot | [Troubleshooting](#troubleshooting) · [Automatic updates](#optional-automatic-updates) |
+| Use the bot | [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
+| Use a cluster | [SSH setup](#optional-slurm-access) · [Projects and builds](#optional-bmn-production-workflow) · [NCX](#ncx-monitor-experimental) |
+| Process data | [Run 8 with flo_env](#flo_env-run-8-via-telegram) · [Job alerts](#watch-slurm-jobs) · [ROOT merges](#merge-root-files-with-approval) · [PDF reports](#run-a-report-over-ssh) |
 
 ## VPS relay
 
-Skip this section if your bot already has a relay. Use a Linux VPS with Git,
-Docker Engine, Compose v2, Python 3 and OpenSSL. No public web port or domain
-is needed. Keep work data out of Telegram unless your organization approves it.
-Bot chats lack end-to-end encryption. Pending text is stored in plaintext on
-the VPS. Delivered records are deleted without guaranteed secure erasure.
+Skip this section if your relay already works. Use a Linux VPS with Git,
+Docker Engine, Docker Compose v2, Python 3 and OpenSSL. You do not need
+a domain name or a public web port.
 
-For a fresh installation on the VPS run
+**Check your data policy first.** Telegram bot chats have no end-to-end encryption.
+The relay stores pending text in plain text. It deletes delivered records, but
+copies may remain on disk. Send work data only if your organization permits it.
+
+### Connect the VPS and PC
+
+Clone the repository on the VPS.
 
 ```bash
 git clone --branch work https://github.com/mam-mih-val/cluster_bot.git ~/cluster_bot
 cd ~/cluster_bot
 ```
 
-Install [Tailscale](https://tailscale.com/download/linux) on both Linux hosts and sign in
-to the same private network. Run `tailscale ip -4` on the VPS. Use its 100.x address
-in both configuration files. Limit TCP 8765 to the laptop in Tailscale access rules.
-HTTP here relies on Tailscale encryption. Never use a public IP or 0.0.0.0.
+Install [Tailscale](https://tailscale.com/download/linux) on both machines.
+Join the same private network. Run `tailscale ip -4` on the VPS.
+Use this address in both configuration files. Allow only the worker PC to
+reach TCP port 8765 in your Tailscale rules.
+
+Tailscale encrypts the HTTP connection. Never bind the relay to a public
+address or `0.0.0.0`. Ornith does not change your firewall rules.
 
 ### Configure Telegram and Docker
 
-Create a dedicated bot in Telegram through @BotFather with /newbot. Send it /start.
-Use the numeric ID in your Telegram Desktop JSON export (personal information),
-or run this locally on the VPS before starting the relay to read recent sender IDs.
-Identify your own username. Never paste tokens into chat.
+1. Send `/newbot` to @BotFather in Telegram. Create a bot for Ornith.
+2. Send `/start` to your new bot.
+3. Find your numeric user ID in the personal information section of a Telegram
+   Desktop JSON export. Or use the Python command below before you start the
+   relay. Match your username to the ID in the output.
+4. Run the remaining commands in the same VPS terminal. They prepare `.env`,
+   generate a random worker token and open the file. Keep all tokens out of chat.
 
 ```bash
 python3 - <<'PY'
@@ -155,283 +67,259 @@ openssl rand -hex 32
 nano .env
 ```
 
-Set OWNER_ID to your numeric user ID, BOT_TOKEN to the BotFather token,
-WORKER_TOKEN to the random hex value and TAILSCALE_IP to the VPS Tailscale IPv4.
-Copy only the worker token and private IP to your laptop through a secure channel.
-With Docker Engine and Compose v2 installed, run
+| VPS setting | Value |
+| --- | --- |
+| `OWNER_ID` | Your numeric Telegram user ID |
+| `BOT_TOKEN` | The token from @BotFather |
+| `WORKER_TOKEN` | The value from `openssl rand -hex 32` |
+| `TAILSCALE_IP` | The Tailscale IPv4 address of the VPS |
+
+Send only the worker token and private IP to your PC over a secure connection.
+Save `.env` and start the relay.
 
 ```bash
 docker compose up -d --build
 docker compose logs --tail=30
 ```
 
-Send /status. Expect **Worker offline**. Use one bot poller and one relay process.
-Repeated Telegram errors can indicate another poller, a webhook or an invalid token.
-The named queue volume survives restarts. Keep it when stopping the relay.
+Send `/status` in Telegram. For a new installation, expect **Worker offline**.
+Run only one relay process and one Telegram poller. If Telegram reports repeated
+errors, check for another poller, a webhook or an invalid token.
+Keep the Docker queue volume when you stop the relay. It holds pending requests.
 
-Continue with [Worker PC](#worker-pc).
+## Worker PC
 
-## Run a report over SSH
+Use your normal Linux account without `sudo`. Install Git, Python 3.12 or later
+at `/usr/bin/python3`, systemd user services, curl, Tailscale and Ollama.
 
-Send one of these commands in the private Telegram chat.
+**Run only one worker at a time.** All workers use the same queue. Each PC
+keeps its own approvals, job watches, project settings, SSH settings, pending
+PDFs and chat history. Finish pending work before you switch PCs.
 
-```text
-/report ncx_flo prod043 macro/Plot.C plots.pdf
-/report ncx_flo prod043 scripts/report.sh report.pdf
+### 1. Get the files
+
+Run these commands on the new PC. The first command downloads the `work`
+branch if the folder does not exist.
+
+```bash
+if [ ! -e "$HOME/cluster_bot" ]; then
+    git clone --branch work https://github.com/mam-mih-val/cluster_bot.git "$HOME/cluster_bot"
+fi
+git -C ~/cluster_bot remote get-url origin
+git -C ~/cluster_bot status -sb
 ```
 
-Choose a registered project, existing output directory name, project-relative
-script path and expected PDF basename. Review the preview and approve within
-ten minutes. This runs directly on the SSH login host with your account's
-permissions. Only approve trusted scripts and use lightweight workloads allowed
-on that host. The worker checks the entry script hash again on approval.
-Dependencies and setup files can change separately.
+Check that the repository is `mam-mih-val/cluster_bot` and the branch is `work`.
+If there are no local changes, update the files.
 
-Ornith starts in `<project>/output/prod043` and calls `root -l -b -q` or
-`bash` with the absolute script path. The script receives no additional
-arguments. It must create the named PDF in this directory. A Bash wrapper can
-supply arguments to a macro. Move any previous PDF first. Script runtime is
-limited to five minutes. Output and errors go to a hidden
-`.ornith-report-<id>.log` alongside the PDF.
+```bash
+git -C ~/cluster_bot pull --ff-only origin work
+ls ~/cluster_bot/{install-worker.sh,worker.py,production.py,monitor.py,ornith.service}
+```
 
-If the noninteractive SSH environment needs ROOT initialization, set
-`REPORT_SETUP` in the laptop's `~/.config/ornith/worker.env` to the absolute
-path of a trusted Bash setup file on the cluster. Restart the worker with
-`systemctl --user restart ornith.service`.
+### 2. Test the connections
 
-After successful execution, Ornith checks the PDF header, end marker and
-20 MiB size limit. The laptop queues the PDF in approvals.db until the VPS
-confirms Telegram delivery. Failed uploads retry without rerunning the script.
-Only send data permitted on Telegram. The relay uses the configured owner chat.
-An interruption between Telegram delivery and recording success can cause a duplicate.
+Join the same Tailscale network as the VPS. Replace `100.x.y.z` with the
+address from `tailscale ip -4` on the VPS. Run these tests on the PC.
 
-## Watch SLURM jobs
+```bash
+curl --noproxy '*' -fsS --max-time 10 http://100.x.y.z:8765/health
+curl -fsS http://127.0.0.1:11434/api/tags
+```
 
-Upgrade the relay first. The laptop needs worker.py, production.py and monitor.py.
-Use /monitor to watch a snapshot of your current active jobs. /monitor 5156057
-targets one job or its active array tasks. /monitor 5156057_268 targets an element.
-Pending and suspended jobs count as active. New jobs submitted later are outside
-the snapshot. With an empty queue no watch starts. /monitors shows the last
-successful check. /unmonitor ID stops one watch and /unmonitor all stops all
-watches on the configured cluster. Neither command cancels SLURM jobs.
+The relay should return `{"ok":true}`. The Ollama response should list your model.
+For the custom Docker image, try port `7777`. For standard Ollama, run
+`ollama pull ornith:9b` if the model is missing. Keep Ollama on localhost.
 
-The worker runs one shared squeue query per interval while watching. Set
-MONITOR_SECONDS=300 in worker.env to change the interval (minimum 60 seconds).
-After two successful checks with no active watched IDs, the bot sends one
-completion alert per watch. With five-minute polling this normally takes five
-to ten minutes after the last task leaves. Queue departure can mean success,
-failure or cancellation. Check /failed, /history and your output files.
-The worker needs an awake laptop and working SSH. It resumes from
-~/.local/share/ornith/monitors.db after restarts. Failed checks do not advance
-completion. Pending alerts retry after reconnection. The relay deduplicates
-worker retries, though Telegram itself can deliver duplicates after a crash.
+### 3. Configure the worker
 
-## Merge ROOT files with approval
+These commands keep any existing settings. **Never copy the Telegram bot token to the PC.**
 
-Send `/merge ncx_flo prod043` without a mode to suggest previews from the last
-500 lines of ~/.zsh_history on the configured cluster. Only simple standalone
-hadd commands with literal filenames and the supported wildcard patterns are
-recognized. Filtering happens remotely. Only mode names return over SSH.
-History does not establish a working directory or success. The project and
-output you supply determine the new paths. Explicit modes skip history.
+```bash
+mkdir -p ~/.config/ornith
+if [ ! -e ~/.config/ornith/worker.env ]; then
+    install -m 600 ~/cluster_bot/worker.env.example ~/.config/ornith/worker.env
+fi
+nano ~/.config/ornith/worker.env
+```
 
+Use the same `WORKER_TOKEN` as the VPS. Set the VPS address and the local
+Ollama port. Leave `CLUSTER_HOST` empty until chat works.
 
-Use the parent array ID and a registered project. For example, send
-`/monitor 5156057 ncx_flo prod043 corr.root` while the production is active.
-After the usual two empty checks the notification offers Approve and Reject.
-For a finished run or an expired offer, send `/merge ncx_flo prod043 corr.root`.
-Each merge has its own single-use ten-minute approval. Plain watches are unchanged.
+```dotenv
+RELAY_URL=http://100.x.y.z:8765
+WORKER_TOKEN=replace_with_existing_token
+OLLAMA_URL=http://127.0.0.1:11434
+MODEL=ornith:9b
+```
 
-Check the count before approving. You supply the association between the job
-and output. Every numeric subdirectory of output/prod043 contributes corr.root,
-including old tasks. Ornith checks for missing watched array directories and
-requires readable nonempty regular files. It cannot detect absent tasks that
-finished before monitoring began, failed physics processing or corrupt ROOT data.
-The manual command has no watched task list.
+### 4. Stop the old worker
 
-Both commands accept `fill` for `corr.root` → `CnSn.h16.root` and
-`correlations` for `correlations.root` → `<output-directory-name>.root`.
-For example, `/merge ncx_flo prod043 correlations` writes `prod043.root`.
-These two modes explicitly flag overwrites in the approval preview.
-Other filenames produce `merged-<filename>` and refuse overwrites.
+Skip this step on your first installation. Wait until `/queue` is empty.
+On the old PC, stop the update timer first. An update can restart the worker.
 
-Approval submits a separate 32-CPU sbatch job using `hadd -j 32 -f`. Input names, sizes,
-inode numbers and timestamps are checked again before submission and at job
-startup. Keep inputs unchanged during the merge. The job publishes
-the temporary result inside the production directory only after hadd succeeds
-and the destination still matches the preview. See ornith-hadd-JOBID.log in the same
-directory and use /monitor JOBID for the merge itself.
+```bash
+systemctl --user disable --now ornith-update@worker.timer
+systemctl --user disable --now ornith.service
+```
 
-The compute environment needs Bash, GNU tools and ROOT hadd with @list support.
-If hadd is unavailable by default, set HADD_SETUP in the laptop worker.env to
-an absolute path to a trusted cluster Bash script that loads ROOT, then restart
-ornith.service. Leave this empty if ROOT is already available.
+If you never enabled updates, the timer may be missing.
+
+### 5. Start the new worker
+
+```bash
+bash ~/cluster_bot/install-worker.sh
+journalctl --user -u ornith.service -n 20 --no-pager
+```
+
+Send `/status`, `/model` and a short question in Telegram. Check the new PC's
+logs. For up to 75 seconds, `/status` may still show the old worker as online.
+
+After each change to `worker.env`, run `systemctl --user restart ornith.service`.
+To switch back, repeat steps 4 and 5 with the PCs reversed. Enable automatic
+updates only on the active worker.
+
+For cluster access, set up [SSH](#optional-slurm-access) on the new PC.
+Check `/projects`. Register missing projects again or transfer
+`~/.config/ornith/projects.json` securely if the SSH aliases match.
+
+## Troubleshooting
+
+| Symptom | Check |
+|---|---|
+| cannot stat worker.py or unit does not exist | Complete step 1, then use the absolute installer path in step 5. |
+| Failed to connect to bus | Run from a login session as the desktop user without sudo. |
+| Connection refused or timeout | Test /health from the new PC. Check the VPS container, Tailscale policy and VPN exclusions for the VPS address. |
+| /health works but worker logs HTTPError | Compare WORKER_TOKEN privately with the VPS value. An unauthenticated /poll returns 401 by design. |
+| Worker online but no model | Check the local /api/tags port and MODEL spelling, then restart ornith.service. |
+| Replies come from the wrong PC | Disable the old worker and its update timer. Both PCs consume the same queue. |
 
 ## Optional automatic updates
 
-This updates Ornith only. It trusts everyone able to push to origin/work to run
-code on the laptop and VPS. Protect that branch. Use a clean ~/cluster_bot clone
-on branch work and make sure git fetch origin works without prompting from a
-user service. Check git remote get-url origin before enabling. Preserve the same
-Compose directory and project name so the queue volume stays attached.
+The updater installs Ornith from `origin/work`. Anyone who can push to that
+branch can run code on both machines. Protect the branch.
 
-After this version is on origin/work, run once from ~/cluster_bot on each host.
-Run git pull --ff-only origin work first. Start with the VPS.
+1. Use your normal account. Open `~/cluster_bot` on each machine.
+2. Check `git remote get-url origin` and `git status -sb`. Use the `work`
+   branch with no local changes. The user service must be able to run
+   `git fetch origin` without a prompt.
+3. On the VPS, keep the same Compose directory and project name to keep the queue.
+   The user service needs Docker access without `sudo` and Compose v2 with `--wait`.
+   Docker group members have root privileges. If you need `sudo` for Docker,
+   update the VPS manually.
+4. Run `git pull --ff-only origin work` on each machine. Install on the VPS
+   first with `bash enable-updates.sh vps`. Then run `bash enable-updates.sh worker`
+   on the active PC.
 
-* VPS — bash enable-updates.sh vps
-* Laptop — bash enable-updates.sh worker
+The installer checks for updates immediately. Each timer then runs independently
+every 30 minutes, with a random delay of up to 90 seconds. To keep the VPS timer
+active after logout, run `sudo loginctl enable-linger "$USER"` once on the VPS.
 
-The installer deploys immediately and enables a systemd user timer every 30 minutes
-with up to 90 seconds of jitter. Use your normal user. VPS deployment needs
-Docker Compose v2 with --wait and Docker access without sudo in the user service.
-Membership in the Docker group gives root-equivalent access. If only sudo works,
-keep VPS updates manual until service access is configured. For VPS checks after
-logout, enable lingering once with sudo loginctl enable-linger "$USER".
-User timers run independently. Upgrading the relay first avoids temporary
-notification delays. If upgrading manually, follow the installation steps above.
+| Task | Command |
+| --- | --- |
+| Check timers | `systemctl --user list-timers 'ornith-update*'` |
+| Read worker update logs | `journalctl --user -u ornith-update@worker.service -n 40` |
+| Stop worker updates | `systemctl --user disable --now ornith-update@worker.timer` |
 
-Check systemctl --user list-timers 'ornith-update*' and
-journalctl --user -u ornith-update@worker.service -n 40 (use @vps on the server).
-To disable, run systemctl --user disable --now ornith-update@worker.timer
-or use @vps.timer. Re-run the installer for future changes to timer definitions.
+Use `@vps` in place of `@worker` on the server. Run the installer again if the
+timer definition changes. For manual updates, repeat the installation steps.
 
-The updater refuses dirty or divergent checkouts. It preserves local env files,
-data and the Docker volume. It tests worker imports and tries to restore previous
-modules on startup failure. The VPS builds before replacing the relay and checks
-HTTP and SQLite health. It tries to restore the previous image if startup fails.
-These checks cannot verify SSH, Telegram or model access. Failed deployments retry
-on the next tick. An update may briefly interrupt service.
+The updater stops if the local files have changes or Git cannot fast-forward.
+It keeps local settings, data and the queue volume. The worker checks Python
+imports. The VPS builds the new image before it replaces the relay, then checks
+HTTP and SQLite. These checks do not test SSH, Telegram or Ollama.
+If startup fails, the updater tries to restore the previous modules or image.
+It retries at the next check. Service may stop briefly during an update.
 
-## NCX monitor (experimental)
+## Settings and privacy
 
-Upgrade the relay and laptop modules. Send /unhealthy to fetch
-https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad through curl on the configured SSH login
-node. This requires access from that node and a trusted TLS certificate.
-The SSH alias must be ncx or match NCX_HOST in worker.env.
+| Telegram command | What it does |
+| --- | --- |
+| `/help` or `/start` | List commands. |
+| `/status` or `/queue` | Check the worker or the request queue. |
+| `/cancel` | Discard pending requests, including queued commands. It cannot undo an action or cancel a Slurm job. Local generation may continue until the next preview. |
+| `/model` | Check the local model list. |
+| `/fast` or `/think` | Set the response mode. This overrides `THINKING` and survives a restart. |
+| `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
+| `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
 
-Use /submit ncx_flo run_fill.sh prod043 --exclude-unhealthy for a one-off
-filtered preview. The final argument is consumed by Ornith. The script still
-receives prod043 as its first argument. After verifying /unhealthy against the
-dashboard, set NCX_AUTO_EXCLUDE=true in worker.env and restart the worker to
-filter all new submissions on that alias. Other clusters are unaffected.
+The relay handles help, status, queue and cancel requests. Other commands wait
+for the worker in queue order. The relay stores reply previews during delivery.
+Telegram keeps its own messages.
 
-The listbad endpoint is built in. NCX_HOSTLIST_URL is an optional override
-on bmn.jinr.int. The dashboard itself only contains counts. Explicit NCX lists
-(comma or whitespace separated) and ncx[111-112,115] syntax are supported.
-Do not include credentials or signed URLs.
-The listbad JSON array is supported. An empty array means no unhealthy nodes.
-Other supported samples include a visible line like
-"Unhealthy nodes: ncx111, ncx112", "Unhealthy nodes: none", a standalone
-"--exclude=ncx111,ncx112" line or JSON with an unhealthy_nodes string array.
-Only explicit ncx followed by three digits is accepted. The monitor is queried
-at preview and approval. An error or changed list stops filtered submission.
-Check the preview against the site. The dashboard itself may be stale.
-Simple #SBATCH -x and --exclude lists are merged. Complex directives may
-require manual review. Existing submitted jobs are never modified.
+By default, the worker saves up to five exchanges in plain text in
+`~/.local/share/ornith/history.json`. It estimates message size in UTF-8
+bytes and drops the oldest exchanges first. To stop saving history, send
+`/clear` and then set `HISTORY_MESSAGES=0`.
 
-## Optional BMN production workflow
+The default model settings use six threads, a 4096-token context and a
+30-minute keep-alive time. The 384-token reply limit includes thinking.
+Try `/fast` if the reply is empty. Set `STREAMING=false` for final replies
+only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
+Edit `~/.config/ornith/worker.env` and restart the worker.
 
-Upgrade the relay and install worker.py, production.py and monitor.py on the laptop.
-The VPS operator and Telegram owner are trusted to authorize changes. Protect both
-accounts. Never enable this on a shared or untrusted relay. Only use a trusted
-repository, remote and scripts. Jobs run under your cluster account.
+## Read-only laptop tools
 
-### Register from Telegram
+Use these commands for exact readings. The worker takes each reading when it
+processes the request. These commands do not use the model or change history
+or statistics. Use `/ollama` before chatting because a chat can load the model.
 
-After setting CLUSTER_HOST, send these commands individually. Replace the example
-path with your checkout root. Approve the first request before continuing.
+| Telegram | Laptop reading |
+| --- | --- |
+| /time | Local date, time and UTC offset |
+| /resources | Available and total RAM, logical CPUs and Linux load averages |
+| /battery | BAT devices reporting a percentage and charging state |
+| /disk | Free and total space on the home filesystem |
+| /ollama | Ollama API availability and whether the configured model is loaded |
 
-```text
-/addproject bmn /path/to/qntools_macros
-/projects
-/project bmn
-/scripts bmn
-```
+Try asking “How much RAM and disk space do I have free?” Then send `/stats`.
+The model can skip a check or give an incorrect summary. Verify results with
+the direct commands.
 
-You can also say “Register a project called bmn located at /path/to/qntools_macros
-on my cluster.” This wording is parsed locally without inference. Registration
-checks the directory and Git HEAD over SSH and counts regular batch/*.sh
-files with supported names. Zero scripts is allowed. Review the host, path and
-commit. Approval rechecks the checkout and creates or updates the laptop file
-~/.config/ornith/projects.json. No restart or manual JSON setup is needed.
-Use simple aliases and absolute paths without spaces. Existing aliases cannot
-be overwritten. /scripts lists eligible filenames, without validating job behavior.
+The model can request up to five different checks at once. Only `slurm_job`
+accepts an argument, a `job_id` string. The worker checks all requests before
+it runs any of them. It sends the results to local Ollama once for a summary.
+The model cannot run shell commands, choose file paths or submit jobs.
+Replies pass through the VPS and Telegram. Summaries can stay in chat history.
 
-Use /removeproject bmn and approve to unregister locally even if SSH is offline.
-No repository, outputs or scheduled jobs are removed. Registration and removal
-share the single ten-minute approval slot with pulls and submissions. Paths and
-script names pass through Telegram and the VPS. Only register trusted checkouts.
-Manual configuration via projects.example.json remains supported.
+If your model does not support tools, set `NATIVE_TOOLS=false` and restart
+the worker. Direct commands still work.
 
-1. Check /projects and /gitstatus bmn. Keep generated files and output ignored by
-   Git. Resolve changes to tracked files locally.
-2. Optionally use /pull bmn. Check the branch and target SHA before approving.
-   Uses origin and the current branch, with noninteractive Git on the cluster.
-   Only fast-forward merges are attempted. Fetch can change remote tracking refs.
-   Untracked files are fine. Git refuses to overwrite conflicting local files.
-   After pulling, optionally send `/build bmn` and approve the displayed revision.
-   This runs `cmake --build build -j4` over SSH in the project root, even if
-   Git was already up to date. Configure build/ first. The worker sources the
-   project setup script if configured (otherwise REPORT_SETUP if set).
-   Only approve trusted build trees. Check build/ornith-build.* for logs.
-   The worker waits up to nine minutes for the build.
-3. Verify any inputs your script requires. The output directory can be new or
-   contain staged inputs. Ornith does not require a specific calibration file.
-4. Send /submit bmn run.sh run42, replacing run.sh with one regular file directly in
-   batch/. The output argument is a single name. Review the script in Git, its
-   revision and active directives. The script controls the array, resources and
-   behavior. The preview is not a sandbox or a full script review.
-5. Approve or reject via Telegram. Only the newest preview is valid for ten minutes.
-   Approval is consumed before execution. Use Reject to invalidate a preview.
-   /cancel clears queued requests and cannot undo an action already started.
-   An approved pull never triggers a submission. Natural language cannot authorize actions.
+## Optional Slurm access
 
-Generated and Git-ignored scripts appear with [untracked]. Submission permits
-untracked files but still blocks tracked changes. Pull keeps its clean-tree check.
-Review generated scripts before approval. Ornith checks the script content hash
-again and submits a private temporary copy with the same basename from the
-checkout root. A regenerated script with different content requires a new preview.
-Numeric task directories and an existing .ornith-submitted marker block reuse.
-An atomic mkdir reserves output/run42/.ornith-submitted just before sbatch.
-If SSH drops or sbatch fails, the marker may remain. Check /jobs, accounting and
-the output before manually clearing a stale marker. Never retry blindly.
-Keep the checkout, dependencies and input files stable while jobs are queued or
-running. External changes can race the checks. This version does not pin binaries
-or calibration files or manage job cancellation.
+Check that your site allows SSH automation and permits you to share job details
+with Telegram and the VPS. Keep cluster credentials on the worker PC.
+Leave `CLUSTER_HOST` empty to disable cluster access. Update the relay first,
+then the worker.
 
-## Optional SLURM access
+### Connect with an SSH key
 
-Use only where your site allows SSH automation and sharing the returned metadata
-with Telegram and the VPS. Keep cluster credentials on the laptop. Leave
-CLUSTER_HOST blank to disable every cluster query. Upgrade both components
-using the installation instructions above before enabling it.
-
-Use an existing trusted OpenSSH alias, here called hpc, with HostName, User and
-any IdentityFile set in ~/.ssh/config. Confirm the host fingerprint through your
-site before trusting the host. Test on the laptop as your desktop user.
+Set `HostName`, `User` and any `IdentityFile` for a trusted alias in
+`~/.ssh/config`. The examples use `hpc`. Verify the host fingerprint
+with your site before you accept it. Run both tests as the worker user.
 
 ```bash
 ssh hpc 'squeue --version'
 ssh -o BatchMode=yes -o PreferredAuthentications=publickey -S none hpc 'squeue --version'
 ```
 
-For unattended key access add these settings to ~/.config/ornith/worker.env
+Add these settings to `~/.config/ornith/worker.env`.
 
 ```dotenv
 CLUSTER_HOST=hpc
 CLUSTER_AUTH=key
 ```
 
-Restart with `systemctl --user restart ornith.service` and try /cluster and /jobs.
-If your key uses an agent, ensure the service can reach the unlocked agent.
-For a desktop agent, run `systemctl --user import-environment SSH_AUTH_SOCK`
-from your logged-in terminal before restarting. No password prompts run inside the worker.
+If you use an SSH agent, unlock the key. Run
+`systemctl --user import-environment SSH_AUTH_SOCK` from your desktop terminal.
+Restart the worker and send `/cluster` and `/jobs`. The worker cannot answer
+password prompts.
 
 ### Password option
 
-If permitted by your site, change CLUSTER_AUTH to password and restart the service.
-Open a dedicated OpenSSH connection in a separate laptop terminal as the same user.
-Replace hpc with exactly the alias used in CLUSTER_HOST.
+If your site permits password access, set `CLUSTER_AUTH=password` and restart
+the worker. Open a separate terminal as the same user. Replace `hpc` with
+the exact alias in `CLUSTER_HOST`.
 
 ```bash
 ssh -M -N -S ~/.ssh/ornith-%n -o ControlPersist=no \
@@ -440,12 +328,14 @@ ssh -M -N -S ~/.ssh/ornith-%n -o ControlPersist=no \
   -o PreferredAuthentications=keyboard-interactive,password hpc
 ```
 
-Enter the password only at the OpenSSH prompt. Keep the terminal open while using
-the bot. Ctrl+C closes the connection. The service uses the private control socket
-in ~/.ssh (directory mode 700). Other processes under your user can also use
-that connection. The worker cannot reopen it when it expires. Repeat the command
-to reconnect, or change CLUSTER_AUTH back to key and restart. No password goes
-in the environment file, chat, model prompt or VPS.
+Enter the password only at the OpenSSH prompt. Never put it in a file,
+chat, model prompt or VPS setting. Keep this terminal open. Press Ctrl+C
+to disconnect. The worker shares the connection through a socket in
+`~/.ssh`. Set the directory permissions to `700`. Other processes under
+your account can also use the connection.
+
+If the connection expires, repeat the command. To return to key access,
+set `CLUSTER_AUTH=key` and restart the worker.
 
 ### Commands
 
@@ -460,99 +350,277 @@ in the environment file, chat, model prompt or VPS.
 | /quota | Standard quota -s output |
 | /nodes | Partition summary from sinfo -s |
 
-The login node needs Bash and the relevant commands in its noninteractive PATH.
-Accounting requires sacct. Sites with custom quota commands may need adaptation.
-Queries time out after 22 seconds and show up to 30 lines, 180 bytes per line.
-These queries remain read-only. Production commands require separate configuration.
-Try “Which of my jobs failed today?” then /stats. Large results return directly.
-Model summaries can be inaccurate. Use direct commands to verify.
+These commands only read data. The login host needs Bash and the tools in
+its noninteractive `PATH`. Job accounting needs `sacct`. Check with your site
+if it uses a different quota command. Queries time out after 22 seconds.
+Most results show up to 30 lines of 180 bytes each.
 
-## Read-only laptop tools
+You can also ask “Which of my jobs failed today?” Large results go directly
+to chat. Check model summaries with `/failed` or `/history`.
 
-Try “How much RAM and home disk space do I have free right now?” and then
-`/stats`. The latest successful chat shows the tools used and combined Ollama
-timings for tool selection and the final answer. A model can skip a tool or
-misstate a result. For exact readings use the shortcuts below. They run on the
-laptop without generating tokens and leave chat history and stats unchanged.
+## Optional BMN production workflow
 
-| Telegram | Laptop reading |
-| --- | --- |
-| /time | Local date, time and UTC offset |
-| /resources | Available and total RAM, logical CPUs and Linux load averages |
-| /battery | BAT devices reporting a percentage and charging state |
-| /disk | Free and total space on the home filesystem |
-| /ollama | Ollama API availability and whether the configured model is loaded |
+Use a private relay and protect both the VPS and Telegram accounts.
+The VPS operator and Telegram owner can authorize actions under your cluster
+account. Use only trusted repositories, Git remotes, build files and scripts.
+Telegram and the VPS receive project paths and script names.
 
-A queued request samples the laptop when processed. Asking the model about its
-own load status can load it, so use /ollama to check before chatting.
-Natural language requests support one batch of up to five distinct calls with
-empty arguments except for slurm_job, which takes a validated job_id string. The worker validates the entire batch before reading anything.
-It sends results back to local Ollama once for a summary. No shell, arbitrary
-paths or submissions are available to the model. Replies including readings travel
-through the VPS and Telegram. Summaries can remain in conversation memory.
+### Register from Telegram
 
-Native calls are enabled by default. For models without tool support or to skip
-the extra prompt overhead, set NATIVE_TOOLS=false in the laptop worker.env
-and restart the service. Direct commands remain available.
+Set `CLUSTER_HOST` first. Replace the example path with the full path to the
+Git project on the cluster. Use simple names and paths without spaces.
+Send each command separately. Approve the first request before you continue.
 
-## Settings and privacy
+```text
+/addproject bmn /path/to/qntools_macros
+/projects
+/project bmn
+/scripts bmn
+```
 
-The laptop stores up to five completed exchanges in plaintext at
-`~/.local/share/ornith/history.json`. /memory reports usage. /clear removes the
-local exchanges while retaining mode and stats. Telegram retains its own messages.
-The relay stores previews while delivering. /cancel discards pending requests
-including queued commands. Local generation may continue until the next preview.
-Commands other than /status, /queue, /cancel and help wait for the laptop in queue order.
+Check the host, directory and commit in the preview. The worker checks the
+project again on approval. It saves the settings in
+`~/.config/ornith/projects.json`. You do not need to restart the worker.
+Choose a new name if the project name already exists.
 
-/fast and /think persist across restarts and override the initial THINKING setting.
-/stats shows Ollama timing for the last successful answer, excluding Telegram latency.
-/model checks the local model list. The worker uses six threads, a 4096-token
-context, 384 generated tokens and a 30-minute keep-alive. The output budget
-includes thinking. Try /fast if no visible text fits. Context trimming uses a
-conservative UTF-8 byte estimate and drops oldest pairs first.
+`/scripts bmn` lists regular `.sh` files directly under `batch/` with supported
+names. A project can have no scripts. Review each script yourself before use.
 
-See worker.env.example for optional overrides. Edit ~/.config/ornith/worker.env
-and restart the worker. Set HISTORY_MESSAGES=0 to disable history, after /clear.
-Set STREAMING=false for final replies only. SYSTEM_PROMPT adds style instructions.
-Keep your existing secrets private. No firewall settings are changed.
+The worker also recognizes “Register a project called bmn located at
+/path/to/qntools_macros on my cluster.” It processes this wording locally.
+You still need to approve the request. For manual setup, see
+[projects.example.json](projects.example.json).
 
+To remove a registration, send `/removeproject bmn` and approve it.
+This works even when SSH is offline. The cluster keeps the files and jobs.
+
+### Update and build a project
+
+| Step | Telegram command | What to check |
+| --- | --- | --- |
+| 1 | `/gitstatus bmn` | Check the current branch and commit. Resolve changes to tracked files on the cluster. |
+| 2 | `/pull bmn` | Check the target commit on `origin`. Approve the fast-forward update of the current branch. |
+| 3 | `/build bmn` | Check the revision and setup script. Approve `cmake --build build -j4` in the project directory. |
+
+**Untracked files are allowed.** Git stops if the update would overwrite a
+local file. Git must be able to fetch without a prompt. A fetch can update
+remote tracking references even if the merge fails.
+
+Configure `build/` with CMake before the first build. The worker runs the
+project's `setup` script if configured. Otherwise it uses `REPORT_SETUP` if set.
+It waits up to nine minutes. Check `build/ornith-build.*` for the log.
+You can build even if Git is up to date. A pull does not start a build or a job.
+
+### Submit a batch job
+
+1. Check the script and its inputs. The output directory can be new or can
+   contain input files. The script determines which calibration files it needs.
+2. Send `/submit bmn run.sh run42`. Replace `run.sh` with a file from
+   `/scripts bmn`. Use one directory name for the output.
+3. Check the commit, script contents, array size and Slurm options.
+   The script controls the job. A preview does not isolate the script.
+4. Select **Approve** or **Reject** within ten minutes. Check `/jobs` after submission.
+
+Registration, removal, pulls, builds, submissions and reports share one
+approval slot. A new preview replaces the previous one. Each approval works
+once, even if the action fails. Merge approvals are separate. A chat message
+cannot approve an action.
+
+Generated or ignored scripts can appear as `[untracked]`. The worker checks
+the script hash again before submission. If the contents change, request a
+new preview. The worker submits a private copy with the same filename from
+the project root.
+
+Existing numeric task directories or a `.ornith-submitted` marker block reuse.
+The worker creates `output/run42/.ornith-submitted` just before `sbatch`.
+If SSH or submission fails, check `/jobs`, accounting and the output directory
+before removing a stale marker. A job may already be running.
+
+Keep the project, dependencies, binaries, calibration and inputs unchanged
+while jobs wait or run. The checks cannot prevent later changes.
 
 ## flo_env Run 8 via Telegram
 
-Update both relay and worker. On the worker, copy the `flo` entry from
-`projects.example.json` into `~/.config/ornith/projects.json`. Set the host to
-the configured SSH alias. All paths refer to the cluster. Use a clean tracked
-checkout configured and built in place with CMake, a directory of input lists
-containing absolute data paths and a combined v1/v2 truth model. The optional
-`setup` script (default `REPORT_SETUP`) should activate ROOT including hadd
-on the login node and export the environment for Slurm. Optional `efficiency`
-overrides the toolkit's default efficiency file. Only use trusted projects and
-scripts. Approving a stage permits execution under your cluster account.
+Use `/flo` for all five stages. The older `/merge` command uses a different
+calibration filename.
 
-Send each command separately and approve its preview within ten minutes.
-Wait for each Slurm job to succeed before requesting the next stage.
-Use `/monitor ID` with the returned job number for completion notices.
+### Prepare the project
 
-| Telegram command | Result under output/run42/ |
+On the worker, copy the `flo` entry from [projects.example.json](projects.example.json)
+into `~/.config/ornith/projects.json`. Replace the example values.
+All file paths point to the cluster.
+
+| Setting | What to supply |
 | --- | --- |
-| `/flo flo run42 fill` | One task per visible regular list file, producing fill/ID/calib.root |
-| `/flo flo run42 calibrate` | 32-CPU hadd job producing calib.root |
-| `/flo flo run42 correlations` | Second array using that calibration, producing correlations/ID/correlations.root |
-| `/flo flo run42 merge` | 32-CPU hadd job producing correlations.root |
-| `/flo flo run42 report` | Direct SSH execution of ./process, then report/report.pdf queued for the Telegram owner |
+| `host` | The SSH alias in `CLUSTER_HOST`. |
+| `directory` | The flo_env project root. Configure and build it there with CMake. Resolve changes to tracked files. |
+| `lists` | A directory of input lists. Use absolute data paths inside each list. |
+| `model` | A ROOT file with both v1 and v2 truth references. |
+| `setup` | Optional Bash script that loads ROOT and `hadd` and exports the environment for Slurm. The default is `REPORT_SETUP` if set. |
+| `efficiency` | Optional path to use in place of the default efficiency file. |
 
-Use a fresh run name. Keep the checkout, build, lists and data unchanged
-throughout. The bot records the input fingerprint in .flo and requires a
-.done marker from every successful array task before merging. Existing
-standalone runs lack these markers. Failed submissions can leave reserved
-directories. Inspect /jobs, batch/log, the run's Slurm logs and process.log
-before starting a fresh run. Report execution has a 360-second SSH timeout
-and delivery has a 20 MiB limit. The existing /merge fill alias is for
-legacy corr.root files, so use /flo for this entire workflow.
+### Run the five stages
+
+In these commands, the first `flo` is part of the command. The second is
+the project name. Replace `run42` with a new run name. Use that same name
+for all five stages. The table shows paths under `output/run42/`.
+
+| Stage | Telegram command | Result |
+| --- | --- | --- |
+| 1 | `/flo flo run42 fill` | One task per visible regular list file writes `fill/ID/calib.root`. |
+| 2 | `/flo flo run42 calibrate` | A 32-CPU job merges the task files into `calib.root`. |
+| 3 | `/flo flo run42 correlations` | Each task uses the calibration and writes `correlations/ID/correlations.root`. |
+| 4 | `/flo flo run42 merge` | A 32-CPU job merges the results into `correlations.root`. |
+| 5 | `/flo flo run42 report` | The worker runs `./process` over SSH and queues `report/report.pdf` for the Telegram owner. |
+
+Send one command at a time. Approve each preview within ten minutes.
+Use `/monitor ID` with the job number. **Verify that the job succeeded before
+you start the next stage.** A queue alert alone does not confirm success.
+
+Keep the project, build, lists and data unchanged. Ornith saves a fingerprint
+in `.flo`. Each successful task creates a `.done` marker. Both merges require
+all task markers. Runs started outside Ornith lack these markers.
+
+A failed submission can leave a reserved directory. Check `/jobs`, `batch/log`,
+the Slurm logs in the run directory and `process.log` before starting a new run.
+The report has a six-minute SSH timeout and a 20 MiB PDF limit.
+
+## Watch Slurm jobs
+
+| Telegram command | What it does |
+| --- | --- |
+| `/monitor` | Watch all jobs active now. If the queue is empty, no watch starts. |
+| `/monitor 5156057` | Watch one job or its active array tasks. |
+| `/monitor 5156057_268` | Watch one array task. |
+| `/monitors` | Show watches and the last successful check. |
+| `/unmonitor ID` or `/unmonitor all` | Stop one watch or all watches on this cluster. Jobs continue to run. |
+
+Active jobs include pending and suspended jobs. A watch excludes jobs you
+submit later. Keep the worker awake and connected to SSH.
+
+The worker runs one `squeue` check for all watches every five minutes.
+Set `MONITOR_SECONDS` in `worker.env` to change the interval. The minimum is
+60 seconds. After two successful checks with no watched jobs left, Ornith
+sends one alert per watch. This usually takes five to ten minutes.
+
+A job can leave the queue after success, failure or cancellation.
+Check `/failed`, `/history` and your output files. Failed checks do not count.
+The worker restores watches from `~/.local/share/ornith/monitors.db`
+after a restart. It retries pending alerts after reconnection. The relay
+filters duplicate retries, but a crash can still cause duplicate messages.
+
+## Merge ROOT files with approval
+
+Use these commands for general ROOT merges. For Run 8, follow the
+[flo_env instructions](#flo_env-run-8-via-telegram).
+
+| When | Telegram command |
+| --- | --- |
+| While the array runs | `/monitor 5156057 ncx_flo prod043 corr.root` |
+| After the run or after an approval expires | `/merge ncx_flo prod043 corr.root` |
+| To see possible merge commands | `/merge ncx_flo prod043` |
+
+Use the parent array ID. Check that the project and output directory belong
+to that job. After two empty checks, the watch offers **Approve** and **Reject**.
+Each merge has its own approval. Use it once within ten minutes.
+
+If you omit the filename, the cluster checks the last 500 lines of
+`~/.zsh_history` for simple `hadd` commands. It accepts literal filenames
+and supported wildcard patterns. Only the suggested modes return over SSH.
+History cannot confirm the original directory or whether the command worked.
+An explicit mode skips this check.
+
+| Mode or filename | Input in each numeric directory | Result in `output/prod043/` |
+| --- | --- | --- |
+| `fill` or `corr.root` | `corr.root` | `CnSn.h16.root` |
+| `correlations` or `correlations.root` | `correlations.root` | `prod043.root` |
+| Another ROOT filename | The specified file | `merged-<filename>` |
+
+The first two modes can replace an existing result. Check the preview for
+an overwrite warning. Other filenames cannot replace an existing result.
+
+**Check the input count.** Every numeric directory contributes a file, even
+an old task directory. The worker checks for readable, nonempty regular files.
+A watch also checks for missing directories for tasks it saw. It can miss
+tasks that finished before the watch began. A manual merge has no task list.
+These checks cannot detect invalid physics results or corrupt ROOT data.
+
+Approval submits a 32-CPU Slurm job with `hadd -j 32 -f`. Ornith checks
+filenames, sizes, inode numbers and timestamps before submission and again
+when the job starts. Keep the files unchanged. The job publishes the result
+only if `hadd` succeeds and the destination still matches the preview.
+Check `ornith-hadd-JOBID.log` in the output directory. Send `/monitor JOBID`
+to watch the merge.
+
+Compute nodes need Bash, GNU tools and ROOT `hadd` with `@list` support.
+If needed, set `HADD_SETUP` in `worker.env` to the absolute path of a trusted
+cluster Bash script that loads ROOT. Restart the worker.
+
+## Run a report over SSH
+
+Send one command in your private Telegram chat.
+
+```text
+/report ncx_flo prod043 macro/Plot.C plots.pdf
+/report ncx_flo prod043 scripts/report.sh report.pdf
+```
+
+1. Use a registered project and an existing output directory. Give the script
+   path relative to the project root. Give only the filename for the PDF.
+2. Move any previous PDF with that name. If SSH needs a ROOT setup script,
+   set `REPORT_SETUP` in `worker.env` to its absolute cluster path.
+   Restart the worker after any change.
+3. Review the preview and approve within ten minutes. Only run trusted,
+   lightweight scripts that your site permits on the login host.
+
+The worker checks the entry script hash again on approval. Dependencies and
+setup files can change separately. The worker starts in `<project>/output/prod043`
+and runs `root -l -b -q` or `bash` with the absolute script path.
+The script receives no extra arguments. Use a Bash wrapper if a macro needs
+arguments. Write the PDF in the current directory within five minutes.
+Check `.ornith-report-<id>.log` there for output and errors.
+
+The worker checks the PDF header, end marker and 20 MiB limit. It stores the
+PDF in `approvals.db` until the relay confirms delivery to the owner.
+Failed uploads retry without running the script again. If delivery succeeds
+but the relay stops before it records success, you may receive a duplicate.
+
+## NCX monitor (experimental)
+
+Send `/unhealthy` to check the [NCX node list](https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad).
+The SSH login host needs `curl`, network access and a trusted TLS certificate.
+Use the SSH alias `ncx` or set `NCX_HOST` in `worker.env`.
+
+1. Compare the result with the NCX dashboard. Its counts may be out of date.
+2. For one submission, send `/submit ncx_flo run_fill.sh prod043 --exclude-unhealthy`.
+   Ornith reads the flag. The script still receives `prod043` as its first argument.
+3. To apply the filter automatically on this alias, set `NCX_AUTO_EXCLUDE=true`
+   and restart the worker. Other clusters and existing jobs stay unchanged.
+
+Ornith checks the list at preview and approval. A failed check or a changed
+list stops submission. Ornith combines simple `#SBATCH -x` and `--exclude`
+lists. Review complex directives manually.
+
+Use `NCX_HOSTLIST_URL` only for an alternate source on `bmn.jinr.int`.
+Never include credentials or signed URLs. The default source returns a JSON
+array. An empty array means no unhealthy nodes.
+
+Other accepted formats include a JSON `unhealthy_nodes` string array,
+`Unhealthy nodes: ncx111, ncx112`, `Unhealthy nodes: none` and a standalone
+`--exclude=ncx111,ncx112` line. Separate names with commas or spaces.
+You can also use `ncx[111-112,115]`. Each expanded name must be `ncx`
+followed by three digits.
 
 ## Development
 
-In a Python 3.12 virtual environment run `pip install -r requirements.txt`
-and `python -m unittest -v`. Tests use fake services.
-Future submissions, resubmissions, cancellations and merges must each require
-explicit approval of the exact operation. Never execute model output as shell commands.
+Use a Python 3.12 virtual environment. Install CMake to include the build test.
+Run these commands in the repository.
+
+```bash
+pip install -r requirements.txt
+python -m unittest -v
+```
+
+Tests use simulated services. Require explicit approval for each submission,
+resubmission, cancellation or merge. Show the exact action before approval.
+Never run model output as a shell command.
