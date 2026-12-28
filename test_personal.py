@@ -39,6 +39,47 @@ class Assistants(unittest.TestCase):
     def run_cmd(self, text):
         return secretary.handle(self.con, text.split(), 42)
 
+    def test_year_across_excel_and_pdf(self):
+        header = ["Date", "Description", "Amount"]
+        months = [f"2026-{m:02}" for m in range(7, 13)] + [f"2027-{m:02}" for m in range(1, 7)]
+        pages = [[header, [month+"-01", "Salary", "100.00"],
+                  [month+"-28", "Coffee", f"-{n}.25"]] for n, month in enumerate(months, 1)]
+        for filetype, raw in (("xlsx", workbook(sum(pages, []))), ("pdf", statement_pdf(pages))):
+            with self.subTest(filetype=filetype):
+                self.con.execute("DELETE FROM entries")
+                reply = personal.import_statement(self.con, raw, "USD", "bank")
+                self.assertIn("Added 24.", reply)
+                self.assertIn("Months covered: 12", reply)
+                for n, month in enumerate(months, 1):
+                    net = f"Net {99-n}.75"
+                    self.assertIn(f"{month} · Income 100.00 · Spending {n}.25 · {net}", reply)
+                    self.assertIn(net, self.run_cmd(f"/month {month} USD"))
+                self.assertIn("Skipped 24", personal.import_statement(self.con, raw, "USD", "bank"))
+
+    def test_monthly_tabs(self):
+        import openpyxl
+        book = openpyxl.Workbook()
+        book.active.append(["Account summary"])
+        for month in ("2026-12", "2027-01", "2027-02"):
+            tab = book.create_sheet(month)
+            tab.append(["Date", "Description", "Amount"])
+            tab.append([month+"-01", "Coffee", -10])
+        tab.sheet_state = "hidden"
+        stream = io.BytesIO()
+        book.save(stream)
+        result = personal.import_statement(self.con, stream.getvalue(), "USD", "bank")
+        self.assertIn("Added 2.", result)
+        self.assertIn("2026-12 to 2027-01", result)
+        self.assertNotIn("2027-02", result)
+
+    def test_long_statement_keeps_older_months(self):
+        data = workbook([["Date", "Description", "Amount"]] +
+                        [[f"{year}-{m:02}-01","Coffee",-5] for year in range(2016,2026) for m in range(1,13)])
+        reply = personal.import_statement(self.con, data, "USD", "bank")
+        self.assertLess(len(reply), 3900)
+        self.assertIn("older months saved", reply)
+        self.assertIn("Net -5.00", self.run_cmd("/month 2016-01 USD"))
+
     def test_ledger(self):
         self.run_cmd("/budget 2026-12 USD 5")
         data = workbook(self.rows)
@@ -187,3 +228,47 @@ def statement_pdf(pages):
         pdf.showPage()
     pdf.save()
     return stream.getvalue()
+
+
+class CaptionlessStatements(unittest.TestCase):
+    def setUp(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, QUEUE_DB=directory+"/relay.db"))
+        relay.initialize()
+        self.uid = 0
+
+    def send(self, text="", file=None, user=7):
+        self.uid += 1
+        msg = {"from":{"id":user}, "chat":{"id":user,"type":"private"}}
+        if file:
+            msg["document"] = {"file_name":file, "file_id":f"id{self.uid}"}
+            msg["caption"] = text
+        else:
+            msg["text"] = text
+        relay.ingest({"update_id":self.uid,"message":msg},7)
+        with closing(relay.db()) as con:
+            return con.execute("SELECT prompt,attachment,reply FROM jobs WHERE id=?", (self.uid,)).fetchone()
+
+    def test_first_import_and_switch(self):
+        self.assertIn("without a caption", self.send("Lorry")[2])
+        self.assertIn("Which ledger", self.send(file="one.pdf")[2])
+        self.assertEqual(self.send("RUB bank1"), ("/statement RUB bank1","id2",None))
+        self.assertIsNone(self.send(file="extra.pdf")[1])
+        relay.initialize()
+        self.assertIn("RUB bank1", self.send("/lorry")[2])
+        self.assertIsNone(self.send(file="bad.pdf", user=8))
+        self.assertEqual(self.send(file="two.xlsx"), ("/statement RUB bank1","id7",None))
+        self.send("Lorry USD bank2")
+        self.assertEqual(self.send(file="three.pdf"), ("/statement USD bank2","id9",None))
+
+    def test_expiry_cancel_and_bad_format(self):
+        with patch.object(relay.time,"time",return_value=100):
+            self.send("Lorry RUB checking")
+        self.assertIsNone(self.send(file="expired.pdf")[1])
+        self.send("/lorry")
+        self.send("/cancel")
+        self.assertIsNone(self.send(file="cancelled.pdf")[1])
+        self.send("/statement USD checking")
+        self.assertIsNone(self.send(file="bad.txt")[1])
+        self.assertEqual(self.send(file="good.pdf")[0], "/statement USD checking")
+        self.assertEqual(self.send("/lorry help me budget")[0], "/lorry help me budget")

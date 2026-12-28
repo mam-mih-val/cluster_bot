@@ -15,6 +15,7 @@ from datetime import datetime
 from http.client import HTTPException
 from pathlib import Path
 
+import lorry
 import monitor
 import production
 import personal
@@ -450,6 +451,10 @@ def route_voice(prompt):
             "Austin": {"show my jobs": "/jobs", "what failed": "/failed", "show my projects": "/projects"},
         }
         phrase = prompt.lower().rstrip("?.!").replace("’", "'")
+        if voice == "Jane" and re.fullmatch(
+                r"(?:(?:can|could|would) you )?(?:please )?check (?:my |the )?(?:e-?mails?|mail|inbox)(?:,? please)?",
+                phrase):
+            phrase = "check my mail"
         prompt = shortcuts.get(voice, {}).get(phrase, prompt)
         month = re.fullmatch(r"(?:show my spending|how did i do) (?:in|for) (\d{4}-\d{2}) ([a-z]{3})", phrase)
         if voice == "Lorry" and month:
@@ -670,6 +675,23 @@ def answer(job, data):
     return reply
 
 
+def finance_model(system, data, structured):
+    # Never send ledger context to a configured remote Ollama server.
+    if not re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", URL):
+        return ""
+    payload = {"model": MODEL, "stream": False, "think": False,
+               "options": {"temperature": 0, "num_predict": 512},
+               "messages": [{"role": "system", "content": system},
+                            {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]}
+    if structured:
+        payload["format"] = "json"
+    try:
+        result = post(URL + "/api/chat", payload)["message"]["content"]
+        return result.strip() if isinstance(result, str) else ""
+    except (OSError, ValueError, TypeError, KeyError, HTTPException):
+        return ""
+
+
 def process(job):
     token = None
     job = dict(job)
@@ -679,13 +701,17 @@ def process(job):
         if not words:
             data = None
             reply = INTRO[job["voice"]]
-        elif words[0] in personal.COMMANDS:
+        elif words[0] in personal.COMMANDS or (
+                job["voice"] == "Lorry" and job["prompt"].lower() not in {"hello", "hi", "hey"}):
             data = None
             try:
                 with personal.closing(personal.database()) as con:
                     if words[0] == "/statement":
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
-                            "id": job["id"], "lease": job["lease"]}))
+                            "id": job["id"], "lease": job["lease"]}),
+                            lambda labels: lorry.categorize(labels, finance_model))
+                    elif words[0] not in personal.COMMANDS:
+                        reply = lorry.answer(con, job["prompt"], job["id"], finance_model)
                     else:
                         reply = secretary.handle(con, words, job["id"])
             except personal.InputError as exc:

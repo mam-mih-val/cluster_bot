@@ -24,6 +24,8 @@ def initialize():
         con.executescript("""
         CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS statement_defaults(owner INTEGER PRIMARY KEY, ledger TEXT);
+        CREATE TABLE IF NOT EXISTS statement_wait(owner INTEGER PRIMARY KEY, ledger TEXT, file TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS state (
@@ -84,6 +86,63 @@ def update_command(con, prompt, callback):
             "Wait for active work to finish. Approve within 10 minutes.", token)
 
 
+def statement_message(con, owner, prompt, document, count):
+    """Handle one owner-only upload. Keep only the file ID until the account is known."""
+    now = int(time.time())
+    con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
+    waiting = con.execute("SELECT ledger,file FROM statement_wait WHERE owner=?", (owner,)).fetchone()
+    if prompt == "/cancel" and not document:
+        con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
+        return None
+
+    # Require uppercase currency in free text so ordinary chat cannot select a ledger.
+    details = r"([A-Z]{3})\s+([A-Za-z0-9_-]{1,32})"
+    start = re.fullmatch(r"(?i:(?:hey[, ]+)?/?lorry|/statement)[,!]?(?:\s+" + details + ")?", prompt)
+    if not document and start:
+        if start[1]:
+            ledger = " ".join(start.groups())
+            con.execute("INSERT OR REPLACE INTO statement_defaults VALUES(?,?)", (owner, ledger))
+        else:
+            saved = con.execute("SELECT ledger FROM statement_defaults WHERE owner=?", (owner,)).fetchone()
+            ledger = saved[0] if saved else None
+        con.execute("INSERT OR REPLACE INTO statement_wait VALUES(?,?,NULL,?)", (owner, ledger, now+600))
+        hint = (f"I’ll use {ledger}. To switch, send Lorry RUB checking with your currency and account."
+                if ledger else "I’ll ask for the currency and account nickname after the file.")
+        return ("Lorry · Books open. Send one PDF or Excel (.xlsx) without a caption within 10 minutes. "
+                + hint + " /cancel to stop."), "", None
+
+    if document:
+        caption = prompt
+        explicit = re.fullmatch(r"/statement\s+" + details, caption, re.I | re.ASCII)
+        if explicit:
+            ledger = f"{explicit[1].upper()} {explicit[2]}"
+        elif waiting and not caption:
+            if waiting[1]:
+                return "Lorry · Finish the previous import first. Reply RUB checking or /cancel.", "", None
+            ledger = waiting[0]
+        else:
+            return "Lorry · Send Lorry first, then attach the file without a caption.", "", None
+        file_id = document.get("file_id")
+        if (not file_id or not document.get("file_name", "").lower().endswith((".xlsx", ".pdf"))
+                or document.get("file_size", 0) > 5242880):
+            return "Lorry · Attach an .xlsx or .pdf up to 5 MiB.", "", None
+        if not ledger:
+            con.execute("UPDATE statement_wait SET file=?,expires=? WHERE owner=?", (file_id, now+600, owner))
+            return ("Lorry · Which ledger? Reply with currency and account nickname, e.g. RUB checking. "
+                    "I’ll remember this for next time. Never send your account number."), "", None
+    elif waiting and waiting[1] and not prompt.startswith("/"):
+        if not re.fullmatch(details, prompt):
+            return "Lorry · Use a three-letter currency in capitals and a nickname, e.g. RUB checking. Or /cancel.", "", None
+        ledger, file_id = " ".join(prompt.split()), waiting[1]
+        con.execute("INSERT OR REPLACE INTO statement_defaults VALUES(?,?)", (owner, ledger))
+    else:
+        return None
+    if count >= 25:
+        return "Lorry · Queue full. Try again shortly.", "", None
+    con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
+    return None, "/statement " + ledger, file_id
+
+
 def ingest(update, owner):
     uid = update["update_id"]
     msg = update.get("message", {})
@@ -99,8 +158,7 @@ def ingest(update, owner):
     document = msg.get("document") if not callback else None
     prompt = msg.get("text", "").strip()
     if document:
-        caption = msg.get("caption", "").strip()
-        prompt = caption if caption.startswith("/statement ") else "/accountant"
+        prompt = msg.get("caption", "").strip()
     attachment = None
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -110,19 +168,15 @@ def ingest(update, owner):
             chat.get("type") == "private"
             and chat.get("id") == owner
             and msg.get("from", {}).get("id") == owner
-            and prompt
+            and (prompt or document)
         ):
             count = con.execute(
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
             answer = approval = None
-            if document and prompt.startswith("/statement "):
-                if count >= 25:
-                    answer = "Queue full. Try later."
-                elif not document.get("file_name", "").lower().endswith((".xlsx", ".pdf")) or document.get("file_size", 0) > 5242880:
-                    answer = "Lorry · Attach an .xlsx or .pdf up to 5 MiB."
-                else:
-                    attachment = document.get("file_id")
+            upload = None if callback else statement_message(con, owner, prompt, document, count)
+            if upload:
+                answer, prompt, attachment = upload
             elif callback or prompt.split()[0] == "/updatebot":
                 answer, approval = update_command(con, prompt, callback)
 
@@ -341,6 +395,7 @@ async def poll(authorization: str = Header("")):
     now = int(time.time())
     with closing(db()) as con:
         con.execute("UPDATE state SET seen=?", (now,))
+        con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
         row = con.execute(
             "SELECT id,prompt,until_ts FROM jobs WHERE reply IS NULL ORDER BY id LIMIT 1"
         ).fetchone()
@@ -445,7 +500,9 @@ async def document(token: str, filename: str, request: Request,
             try:
                 async with httpx.AsyncClient(timeout=100) as client:
                     response = await client.post(
-                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": "Austin · Report ready. That’s the paperwork sorted."},
+                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": (
+                            "Lorry · Your monthly spending breakdown." if filename.startswith("lorry-")
+                            else "Austin · Report ready. That’s the paperwork sorted.")},
                         files={"document": (filename, bytes(data), "application/pdf")},
                     )
                 if not response.is_success or not response.json().get("ok"):

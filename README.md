@@ -308,8 +308,8 @@ replies and alerts. The worker formats financial totals, reminders and
 approval previews directly.
 
 For general advice, try `/jane Help me break a big project into three steps`.
-Named chat uses local Ollama without loading or saving chat history. Lorry
-and Jane cannot look up personal records in free-form chat. Use the commands
+Austin and Jane use local Ollama without saving named chat history.
+Jane cannot look up personal records in free-form chat. Use the commands
 or the specific phrases above. Do not paste account details or private mail
 into chat. Regular chat without a name still uses Ornith.
 
@@ -317,7 +317,7 @@ into chat. Regular chat without a name still uses Ornith.
 
 Both assistants run on the worker PC. They work without Ollama and SSH.
 Send `/accountant` or `/secretary` for examples. Use the commands below so
-the worker keeps personal records out of the chat model and chat history.
+you can work directly with saved records. See Lorry’s model access below.
 
 ### Install on the worker PC
 
@@ -356,8 +356,21 @@ For a private import, run this on the worker PC with your own path and currency.
 ```
 
 Replace `statement.xlsx` with `statement.pdf` for a PDF.
-To use Telegram, attach the statement as a document with the caption
-`/statement USD checking`. The relay downloads the file when the worker
+To import in Telegram without a caption, follow these steps.
+
+1. Send `Lorry` or `/lorry` in your private bot chat.
+2. Send one PDF or Excel document within ten minutes. Leave the caption empty.
+3. On first use, reply with the currency and an account nickname, for example
+   `RUB checking`. Use uppercase currency letters. Do not send an account number.
+   The relay remembers this setting and displays it before the next upload.
+
+For another bank, send `Lorry RUB savings` before the file. This changes
+the saved setting. You can also start this way on first use. Repeat the
+prompt for each file. Use `/cancel` to clear the pending upload and queue.
+The original document caption `/statement USD checking` still works for a
+single import without changing the saved setting.
+
+The relay downloads the file when the worker
 requests it. It holds the file in memory and clears its queued file ID
 after the worker returns a result. Telegram may retain the original file.
 
@@ -373,7 +386,10 @@ are unsupported. Use a local OCR tool first for scans and verify the text.
 If you already installed the Excel reader, rerun `bash ~/cluster_bot/enable-personal.sh`
 after updating the PC and relay.
 
-**Excel statements.** Use the first worksheet. Put the header in the first 50 rows and the data
+**Excel statements.** Lorry reads all visible sheets with transaction headers.
+Keep one account per workbook. Remove overlapping transaction tables or use
+stable transaction IDs. Hidden sheets and sheets without recognized headers
+are skipped. Put the header in the first 50 rows and the data
 in the first 80 columns. Keep the workbook below 5 MiB and 20,000 entries.
 Remove totals, footers and formulas. English and common Russian column names
 are supported. This example uses sample data.
@@ -382,6 +398,12 @@ are supported. This example uses sample data.
 | --- | --- | ---: | --- | --- |
 | 2026-12-01 | Salary | 1200.00 | USD | t1 |
 | 2026-12-02 | Supermarket | -46.25 | USD | t2 |
+
+**Multiple months.** You can import a whole year in one PDF or Excel file.
+Lorry uses each transaction date to assign its month. For more than three
+months the reply lists income, spending and net by month, newest first.
+If the reply reaches the Telegram size limit, older months are still saved.
+Use `/month 2026-12 USD` to see categories and the budget for one month.
 
 Use Excel dates, YYYY-MM-DD or DD.MM.YYYY. Positive amounts are credits.
 Negative amounts are spending. You can replace Amount with Debit and Credit.
@@ -402,6 +424,40 @@ Categories use keywords. Check the results, especially transfers and refunds.
 Refunds count as credits. Net income is credits minus spending. The budget
 uses gross spending. The summary combines accounts in one currency and never
 converts between currencies. Balances reflect only the statements you import.
+
+### Ask Lorry about your budget
+
+After updating both machines, run `bash ~/cluster_bot/enable-personal.sh`
+on the worker again to install Matplotlib. Address each question to Lorry.
+
+- `Lorry, what's my budget?`
+- `/lorry What spending can't I avoid? RUB`
+- `Lorry, transport is flexible` or `Lorry, groceries are essential`
+- `Lorry, where could I save money over the next month? RUB`
+- `Lorry, graph spending for the last 12 months RUB`
+
+Use one currency per question. You can omit it if you have only one.
+Lorry averages the last six recorded past months by default. Ask for 1 to
+24 months. Missing months do not count. A category with no purchases in a
+recorded month counts as zero. Check the dates because partial imports count
+as recorded months. If only the current month exists, Lorry shows it separately
+without estimating a monthly budget.
+
+The estimate is average spending capped at average income when credits exist.
+It never changes a saved limit. Housing, utilities, health, groceries and
+transport start as likely essentials. Your category choices apply across
+accounts and currencies until you change them. Lorry keeps the last eight
+finance exchanges on the worker. Send `Lorry, forget me` to clear that history
+and those choices. Entries and budget limits stay in place.
+
+Telegram imports use local Ollama to classify up to 40 unfamiliar purchase
+labels per statement. Lorry masks digits and sends up to 64 characters per
+label. The model can see merchant names. Python reads amounts and dates.
+For advice, the model receives your question, recent finance exchanges,
+preferences and summary figures. These features require a loopback HTTP
+Ollama URL and a local model. If Ollama is offline, keyword matching,
+calculations and charts still work. Local command-line imports skip the model.
+Charts arrive as a PDF through Telegram and the VPS.
 
 ### Manage tasks and reminders
 

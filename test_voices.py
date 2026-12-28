@@ -8,6 +8,8 @@ import production
 class Voices(unittest.TestCase):
     def test_direct_requests(self):
         cases = {
+            "/jane check the emails please": ("Jane", "/mail"),
+            "Jane, could you check my inbox?": ("Jane", "/mail"),
             "/jobs": ("Austin", "/jobs"),
             "Austin, show my jobs": ("Austin", "/jobs"),
             "/jane What's on my calendar?": ("Jane", "/agenda"),

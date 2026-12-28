@@ -6,11 +6,11 @@ if (( EUID == 0 )); then
     exit 1
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-modules=(worker.py production.py monitor.py personal.py secretary.py)
+modules=(worker.py production.py monitor.py personal.py secretary.py lorry.py)
 for file in "${modules[@]}" ornith.service worker.env.example; do
     [[ -f $file ]] || { echo "Missing $file. Check your work branch checkout." >&2; exit 1; }
 done
-/usr/bin/python3 -B -c 'import worker, production, monitor, personal, secretary'
+/usr/bin/python3 -B -c 'import worker, production, monitor, personal, secretary, lorry'
 config="$HOME/.config/ornith/worker.env"
 dest="$HOME/.local/share/ornith"
 units="$HOME/.config/systemd/user"

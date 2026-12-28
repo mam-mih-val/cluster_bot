@@ -1,4 +1,4 @@
-"""Local ledger and task storage. Never pass personal records to chat or SSH."""
+"""Local ledger and task storage. Keep statement parsing deterministic."""
 from calendar import monthrange
 from collections import Counter
 from contextlib import closing
@@ -19,12 +19,16 @@ FINANCE = {"/accountant", "/statement", "/month", "/budget", "/entries", "/categ
 COMMANDS = FINANCE | {
             "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/dismiss"}
 HELP = """Books open. Let’s see where every last penny went.
-Attach a PDF or Excel file with caption /statement USD checking
+Send Lorry USD checking, then attach a PDF or .xlsx without a caption.
 Use your currency and an account nickname. Telegram receives the entire file.
 /month 2026-12 USD · monthly totals and savings ideas
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
-/category 17 transfer · correct an entry. Transfers are excluded."""
+/category 17 transfer · correct an entry. Transfers are excluded.
+Lorry, what's my budget?
+Lorry, graph spending for the last 6 months
+Lorry, transport is essential
+Lorry, forget me · clear finance chat and preferences"""
 RULES = {
     "groceries": "grocery|groceries|supermarket|aldi|lidl|walmart|пятёроч|пятероч|магнит|перекрёст|продукт",
     "dining": "restaurant|coffee|cafe|pizza|doordash|uber eats|кафе|ресторан|кофе|доставка еды",
@@ -123,26 +127,33 @@ def workbook_rows(raw):
             raise InputError("Expanded workbook exceeds 32 MiB.")
     with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False,
                                        keep_links=False)) as book:
-        sheet = book.worksheets[0]
-        header = None
-        for num, row in enumerate(sheet.iter_rows(values_only=True, max_col=80), 1):
-            if num > 20050:
-                raise InputError("Split the worksheet into smaller files.")
-            if header is None:
-                names = [str(x).strip().casefold() for x in row]
-                cols = {key: names.index(alias) for key, aliases in HEADERS.items()
-                        for alias in aliases if alias in names}
-                if {"date", "description"} <= cols.keys() and (
-                        "amount" in cols or {"credit", "debit"} <= cols.keys()):
-                    header = cols
-                elif num >= 50:
-                    break
+        found = False
+        for index, sheet in enumerate(book.worksheets, 1):
+            if sheet.sheet_state != "visible":
                 continue
-            record = {key: row[i] for key, i in header.items()}
-            if any(x is not None for x in record.values()):
-                yield num, record
-        if not header:
-            raise InputError("First sheet needs Date, Description and Amount or Debit and Credit.")
+            header = None
+            for num, row in enumerate(sheet.iter_rows(values_only=True, max_col=80), 1):
+                if num > 20050:
+                    raise InputError("Split the worksheet into smaller files.")
+                if header is None:
+                    names = [str(x).strip().casefold() for x in row]
+                    cols = {key: names.index(alias) for key, aliases in HEADERS.items()
+                            for alias in aliases if alias in names}
+                    if {"date", "description"} <= cols.keys() and (
+                            "amount" in cols or {"credit", "debit"} <= cols.keys()):
+                        header = cols
+                        header_date, header_desc = row[cols['date']], row[cols['description']]
+                    elif num >= 50:
+                        break
+                    continue
+                record = {key: row[i] for key, i in header.items()}
+                if any(x is not None for x in record.values()):
+                    if record["date"] == header_date and record["description"] == header_desc:
+                        continue
+                    yield f"{num} on sheet {index}", record
+            found |= header is not None
+        if not found:
+            raise InputError("A visible sheet needs Date, Description and Amount or Debit and Credit.")
 
 
 PDF_DATE = re.compile(r"(?:\d{4}-\d{2}-\d{2}|\d{2}\.\d{2}\.\d{4})")
@@ -262,7 +273,7 @@ def pdf_rows(raw, currency):
         raise InputError("Cannot read PDF. Use an unlocked PDF with selectable text.") from None
 
 
-def import_statement(con, raw, currency, account):
+def import_statement(con, raw, currency, account, suggest=None):
     if not re.fullmatch("[A-Z]{3}", currency) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", account):
         raise InputError(HELP)
     if len(raw) > 5 * 1024 * 1024:
@@ -271,6 +282,7 @@ def import_statement(con, raw, currency, account):
     duplicates = Counter()
     months = set()
     inserted = total = 0
+    unknown = {}
     with con:
         for num, row in rows:
             try:
@@ -297,18 +309,40 @@ def import_statement(con, raw, currency, account):
                 key.append(duplicates[tuple(key)])
             fingerprint = sha256(json.dumps(key).encode()).hexdigest()
             category = classify(str(row.get("category", "")) + " " + desc, amount)
-            inserted += con.execute("""INSERT OR IGNORE INTO entries
+            result = con.execute("""INSERT OR IGNORE INTO entries
                 (fingerprint,day,currency,account,description,cents,category) VALUES(?,?,?,?,?,?,?)""",
-                (fingerprint, day, currency, account, desc, amount, category)).rowcount
+                (fingerprint, day, currency, account, desc, amount, category))
+            inserted += result.rowcount
+            if suggest and result.rowcount and category == "other" and amount < 0:
+                label = re.sub(r"\d+", "#", desc)[:64]
+                if label in unknown or len(unknown) < 40:
+                    unknown.setdefault(label, []).append(result.lastrowid)
             months.add(day[:7])
             total += 1
         if not total:
             raise InputError("No transactions found.")
-    return f"Added {inserted}. Skipped {total-inserted} duplicates.\n" + "\n".join(
-        summary(con, month, currency) for month in sorted(months, reverse=True)[:3])
+    if unknown:
+        guesses = suggest(list(unknown))
+        with con:
+            con.executemany("UPDATE entries SET category=? WHERE id=? AND category='other'",
+                            ((guesses[k], i) for k in unknown if k in guesses for i in unknown[k]))
+    ordered = sorted(months, reverse=True)
+    lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
+             f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
+    if len(months) > 3:
+        lines.append(f"Ledger totals. For details use /month {ordered[0]} {currency}")
+    size = len("\n".join(lines))
+    for i, month in enumerate(ordered):
+        line = summary(con, month, currency, compact=len(months) > 3)
+        if size + len(line) > 3800:
+            lines.append(f"{len(months)-i} older months saved. Use /month YYYY-MM {currency}.")
+            break
+        lines.append(line)
+        size += len(line) + 1
+    return "\n".join(lines)
 
 
-def summary(con, month, currency):
+def summary(con, month, currency, compact=False):
     income = spending = 0
     groups = Counter()
     for row in con.execute("""SELECT category,cents FROM entries WHERE substr(day,1,7)=?
@@ -319,6 +353,8 @@ def summary(con, month, currency):
         else:
             spending -= n
             groups[row["category"]] -= n
+    if compact:
+        return f"{month} · Income {fmt(income)} · Spending {fmt(spending)} · Net {fmt(income-spending)}"
     lines = [f"{month} · {currency}", f"Income {fmt(income)} · Spending {fmt(spending)}",
              f"Net {fmt(income-spending)}"]
     budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
@@ -349,16 +385,16 @@ def summary(con, month, currency):
     return "\n".join(lines)
 
 
-def accountant(con, args, fetch):
+def accountant(con, args, fetch, suggest=None):
     cmd, *parts = args
     if cmd == "/statement" and len(parts) == 2:
         try:
             raw = base64.b64decode(fetch()["content"], validate=True)
-            return import_statement(con, raw, parts[0].upper(), parts[1])
+            return import_statement(con, raw, parts[0].upper(), parts[1], suggest)
         except InputError:
             raise
         except Exception:
-            raise InputError("Could not read the statement. Attach a valid .xlsx or .pdf with /statement USD checking.")
+            raise InputError("Could not read the statement. Send Lorry again, then attach a valid .xlsx or .pdf.")
     if cmd == "/category" and len(parts) == 2 and parts[0].isdigit():
         if parts[1] not in CATEGORIES:
             return "Choose " + ", ".join(sorted(CATEGORIES))
