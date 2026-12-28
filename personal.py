@@ -237,6 +237,16 @@ def dated(row):
     return any(isinstance(v, (datetime, date)) or PDF_DATE.match(str(v)) for v in row if v)
 
 
+def excel_value(value):
+    # Some XLSX writers use nonprinting text for blank cells. Preserve numeric zero.
+    if isinstance(value, str):
+        cleaned = re.sub(r"[\u200b-\u200f\u2060\ufeff]", "", value).strip()
+        if not cleaned or cleaned == '=""':
+            return None
+        return value.strip()
+    return value
+
+
 def workbook_rows(raw, currency=None, layout=None):
     try:
         import defusedxml
@@ -286,15 +296,23 @@ def workbook_rows(raw, currency=None, layout=None):
                         if header_candidate(row):
                             candidate = row
                         continue
-                record = {key: row[i] for key, i in header.items()}
+                record = {key: excel_value(row[i]) for key, i in header.items()}
                 if any(x is not None for x in record.values()):
-                    if record["date"] == header_date and record["description"] == header_desc:
+                    if record["date"] == excel_value(header_date) and record["description"] == excel_value(header_desc):
                         continue
                     # Signature and pagination occupy the date column in Alfa exports.
                     if ("posting" in header
                             and all(v is None for k, v in record.items() if k != "date")
                             and re.fullmatch(r"\(подпись сотрудника АО «АЛЬФА-БАНК»\)|Страница \d+ из \d+",
-                                             str(record["date"]).strip(), re.I)):
+                                             " ".join(str(record["date"]).split()), re.I)):
+                        continue
+                    # Alfa may place additional text in the table after its final charge.
+                    # Require BOTH printed totals to match and no financial cells to be set.
+                    if ("posting" in header and layout and layout.actual
+                            and layout.expected.keys() == {"credit", "debit"}
+                            and all(layout.actual[k] == v for k, v in layout.expected.items())
+                            and all(record.get(k) is None for k in ("amount", "credit", "debit", "id"))
+                            and not dated(record.values())):
                         continue
                     yield f"{num} on sheet {index}", record
             if layout:
@@ -461,7 +479,12 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
     with con:
         for num, row in rows:
             try:
-                day = parse_day(row["date"])
+                try:
+                    day = parse_day(row["date"])
+                except InputError as exc:
+                    fields = ", ".join(k for k, v in row.items() if v is not None)
+                    reason = "Missing date" if row["date"] is None else "Unrecognized date"
+                    raise InputError(f"{reason}. Populated fields: {fields}. {exc}") from exc
                 desc = " ".join(str(row["description"] or "").split())
                 if not desc or desc.startswith("=") or len(desc) > 1000:
                     raise InputError("Use a plain text description.")

@@ -130,6 +130,25 @@ class Assistants(unittest.TestCase):
             personal.import_statement(self.con, workbook(rows + [["bad", None, "Metro", -20]]), "RUB", "second")
         self.assertEqual(self.con.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
 
+    def test_alfa_blank_and_footer_after_totals(self):
+        rows = [["Поступления", "0 RUR"], ["Расходы", "10 RUR"],
+                ["Дата операции", "Дата проводки", "Описание", "Сумма в валюте счета"],
+                ["01.02.2025", "HOLD", "Metro", -10],
+                ["\u200b", " \xa0", "\ufeff", '=""'], ["Bank signature", None, "Footer"]]
+        result = personal.import_statement(self.con, workbook(rows), "RUB", "bank")
+        self.assertIn("Added 1.", result)
+        self.assertIn("Matched 2 bank totals", result)
+        for amount in (0, -1):
+            bad = workbook(rows + [[None, None, "Private", amount]])
+            with self.assertRaisesRegex(personal.InputError, "Row 7.*Missing date.*amount") as err:
+                personal.import_statement(self.con, bad, "RUB", "second")
+            self.assertNotIn("Private", str(err.exception))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM entries").fetchone()[0], 1)
+
+    def test_blank_cells_without_printed_totals(self):
+        data = workbook(self.rows + [["\u200b", "\xa0", " "]])
+        self.assertIn("Added 5.", personal.import_statement(self.con, data, "USD", "bank"))
+
     def test_russian_statement_headers(self):
         data = workbook([["Выписка"], ["Дата\nоперации", "Наименование операции",
                          "Сумма операции", "Сумма в валюте счёта, руб.", "Валюта счета"],
