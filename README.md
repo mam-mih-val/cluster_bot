@@ -734,11 +734,15 @@ if the bot answers in chat instead of showing a preview.
 | --- | --- | --- |
 | 1 | `/gitstatus bmn` | Check the current branch and commit. Resolve changes to tracked files on the cluster. |
 | 2 | `/pull bmn` | Check the target commit on `origin`. Approve the fast-forward update of the current branch. |
-| 3 | `/build bmn` | Check the revision and setup script. Approve `cmake --build build -j4` in the project directory. |
+| 3 | `/build bmn` | Check the revision and setup script. Approve `cmake --build build -- -j4` in the project directory. |
 
 **Untracked files are allowed.** Git stops if the update would overwrite a
 local file. Git must be able to fetch without a prompt. A fetch can update
 remote tracking references even if the merge fails.
+
+The `--` separator passes `-j4` to Make or Ninja. If the SSH session uses an
+older CMake than the project requires, load the correct CMake version in
+the cluster setup script. Check with `command -v cmake` and `cmake --version`.
 
 Configure `build/` with CMake before the first build. The worker runs the
 project's `setup` script if configured. Otherwise it uses `REPORT_SETUP` if set.
@@ -812,7 +816,7 @@ source for later runs.
    Keep the source files unchanged. Copying fill files needs extra disk space.
 2. Check the Git target, input paths and listed actions. Approve once within
    ten minutes. The worker updates the current branch from origin by fast-forward,
-   runs `cmake --build build -j4` even if Git was current, then runs the
+   runs `cmake --build build -- -j4` even if Git was current, then runs the
    approved stages in the background. This approval includes the new revision
    and the scripts it generates. Only approve a trusted project.
 3. Keep one worker running. It runs one automated sequence at a time.

@@ -110,7 +110,7 @@ class ProductionTest(unittest.TestCase):
         subprocess.run(["cmake", "-S", ".", "-B", "build"], cwd=self.repo,
                        check=True, capture_output=True)
         text, token = self.request("/build bmn")
-        self.assertIn("cmake --build build -j4", text)
+        self.assertIn("cmake --build build -- -j4", text)
         marker = self.repo / "build/built"
         self.assertFalse(marker.exists())
         self.assertIn("Build succeeded", self.request("/approve " + token)[0])

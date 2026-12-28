@@ -282,7 +282,7 @@ elif [[ $3 == build ]]; then
     fi
     log=$(mktemp build/ornith-build.XXXXXXXX)
     echo "$log"
-    cmake --build build -j4 > "$log" 2>&1 || exit 18
+    cmake --build build -- -j4 > "$log" 2>&1 || exit 18
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
@@ -677,7 +677,7 @@ def handle(prompt, host, ssh):
         if len(text) > 3800:
             return "Exclusion preview too long. No submission.", None
     elif action == "build":
-        text += (f"cmake --build build -j4 via SSH\nSetup {p['setup'] or 'none'}\n"
+        text += (f"cmake --build build -- -j4 via SSH\nSetup {p['setup'] or 'none'}\n"
                  f"Cache and setup SHA256 {target}\nApprove only trusted build files.")
     else:
         if head == target:
@@ -1322,7 +1322,7 @@ def chain_request(ssh, args, approved=None):
         return f"Queued {name}/{run}. Check /flo {name} {run} status", None
     descriptions = {
         "pull": f"Fast-forward origin/{branch} · {head} → {target}",
-        "build": "cmake --build build -j4",
+        "build": "cmake --build build -- -j4",
         "seed": f"Copy output/{source}/" + ("fill tasks" if mode == "from-fill" else "CnSn.h16.root"),
         "fill": f"sbatch fill 1–{count}",
         "calibrate": "SSH hadd -j 32 → CnSn.h16.root",

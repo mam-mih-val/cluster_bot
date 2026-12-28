@@ -116,7 +116,7 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         root = self.root
         (root / "build/CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={root}\n")
         for binary, script in {
-            "cmake": '[[ "$*" == "--build build -j4" ]] && touch rebuilt',
+            "cmake": '[[ "$*" == "--build build -- -j4" ]] && touch rebuilt',
             "sacct": 'cat accounting',
         }.items():
             path = root / binary
@@ -130,7 +130,7 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
 
     def automate(self, run, mode=""):
         preview, token = self.request(f"/flo flo {run} auto {mode}")
-        self.assertIn("cmake --build", preview)
+        self.assertIn("cmake --build build -- -j4", preview)
         self.assertIn("Queued", self.request("/approve " + token)[0])
 
     def tick_until(self, run, state):
