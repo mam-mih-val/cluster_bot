@@ -552,11 +552,27 @@ the dates and amounts against your bills. Partial statements, one-time
 income, missed transfers and changes in your payment schedule can affect the
 estimate. It does not show the balance available in your bank accounts.
 
+### Review similar vendors
+
+Use `/vendors` to review existing statements across all accounts, or
+`/vendors RUB checking` for one account. Lorry groups purchases separately
+by account and currency. He checks for repeated charges even within one
+month. Use `/recurring RUB` for charges in consecutive months.
+
+Lorry compares merchant names after removing common variations such as
+terminal numbers and location suffixes. For example, `gazprom*123*gpn moskva rus`
+and `gazprom gpn` can match. Check the examples before setting a rule.
+
+After a manual `/category` correction or an import, Lorry rechecks uncertain
+purchases and model guesses against your corrections. If your answers for
+a vendor disagree, he stops applying that inference. Individual corrections
+stay in place.
+
 ### Answer a question about a recurring charge
 
 After importing a statement, Lorry may ask about one repeated charge.
 The question shows the latest transaction ID next to the merchant, the
-account nickname and the typical amount. The forecast also shows the latest
+account nickname, charge count, total and up to three examples. The forecast also shows the latest
 ID for each listed charge. Telegram and the VPS can see these details. Tap **Reply**
 on the question and type one of these answers.
 
@@ -727,7 +743,7 @@ token file.
 | `/status` or `/queue` | Check the worker or the request queue. |
 | `/cancel` | Discard pending requests, including queued commands. It cannot undo an action or cancel a Slurm job. Local generation may continue until the next preview. |
 | `/model` | Check the local model list. |
-| `/fast` or `/think` | Set the response mode. This overrides `THINKING` and survives a restart. |
+| `/fast` or `/think` | Set the response mode for Austin and general chat. This overrides `THINKING` and survives a restart. |
 | `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
 | `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
 
@@ -741,10 +757,15 @@ bytes and drops the oldest exchanges first. To stop saving history, send
 `/clear` and then set `HISTORY_MESSAGES=0`.
 
 The default model settings use six threads, a 4096-token context and a
-30-minute keep-alive time. The 384-token reply limit includes thinking.
+30-minute keep-alive time. The default 384-token general chat limit includes thinking.
 Try `/fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
 Edit `~/.config/ornith/worker.env` and restart the worker.
+
+Jane and Lorry request Ollama thinking mode by default, including after a
+restart or `/fast`. Thinking may take longer. Use a model that supports it.
+If your model cannot run in thinking mode, set `PERSONAL_THINKING=false`
+in the worker environment and restart the worker.
 
 ## Read-only laptop tools
 

@@ -22,7 +22,7 @@ import lorry
 from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
-FINANCE = {"/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
+FINANCE = {"/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
            "/undostatement", "/clearaccount", "/confirmcleanup", "/transfers",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
@@ -32,6 +32,7 @@ Send /lorry, attach a PDF or .xlsx and choose an existing or new account.
 Use your currency and an account nickname. Telegram receives the entire file.
 /month 2026-12 USD · combined monthly totals and savings ideas
 /forecast RUB · bills, necessities and estimated free money
+/vendors · recheck purchases and review similar vendors by account
 /recurring · review unclear recurring charges
 /classify · show spending IDs and categories
 /accounts · list accounts and statement coverage
@@ -890,6 +891,7 @@ def confirm_cleanup(con, token):
         con.executemany("DELETE FROM account_numbers WHERE currency=? AND digest=?",
                         ((currency, row[0]) for row in files))
         lorry.reconcile_transfers(con)
+        lorry.relearn(con, currency, account)
     return (f"Removed {removed} transactions and {len(files)} statement records from {currency} {account}. "
             f"{refresh_ledger(con)}\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
 
@@ -1004,6 +1006,12 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
             con.execute("INSERT OR IGNORE INTO account_numbers VALUES(?,?,?)", (currency, digest, signature))
         con.executemany("INSERT OR IGNORE INTO statement_layouts VALUES(?,?)", layout.pending.items())
         pairs = lorry.reconcile_transfers(con)
+        learned = lorry.relearn(con, currency, account)
+    if unknown:
+        # Let confirmed labels resolve recurring merchants before asking Ollama.
+        unresolved = {r[0] for r in con.execute(
+            "SELECT id FROM entries WHERE currency=? AND account=? AND category='other'", (currency, account))}
+        unknown = {k: unresolved.intersection(ids) for k, ids in unknown.items() if unresolved.intersection(ids)}
     if unknown:
         guesses = suggest(list(unknown))
         with con:
@@ -1015,6 +1023,8 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
     lines.extend([f"Account {account} · Combined totals across all {currency} accounts", refresh_ledger(con)])
+    if learned:
+        lines.append(f"Reclassified {learned} purchases from saved corrections.")
     if pairs:
         lines.append(f"Across the ledger, {pairs} matched transfer pairs excluded. Check /transfers.")
     for mapping in layout.used[:4]:
@@ -1026,7 +1036,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     if holds:
         lines.append(f"Pending holds included in this statement: {holds}. Check for changes after settlement.")
     if inserted:
-        question = lorry.review(con, currency, account)
+        question = lorry.review(con, currency, account, vendors=True)
         if question:
             lines.append(question)
     projection = lorry.monthly(con, currency, compact=True)
@@ -1116,6 +1126,21 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             return preview_cleanup(con, parts[0].upper(), parts[1])
     if cmd == "/confirmcleanup" and len(parts) == 1:
         return confirm_cleanup(con, parts[0])
+    if cmd == "/vendors":
+        if len(parts) not in (0, 2):
+            return "Use /vendors or /vendors RUB checking."
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            accounts = list(con.execute("SELECT DISTINCT currency,account FROM entries ORDER BY currency,account"))
+            if parts:
+                accounts = [r for r in accounts if tuple(r) == (parts[0].upper(), parts[1])]
+            if not accounts:
+                return "No matching accounts. Check /accounts."
+            changed = sum(lorry.relearn(con, cur, account) for cur, account in accounts)
+        question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True)
+        return "\n".join(filter(None, [f"Checked {len(accounts)} account(s). Reclassified {changed} purchases.",
+                            refresh_ledger(con) if changed else "",
+                            question or "No unclear repeated vendors."]))
     if cmd == "/recurring" and len(parts) <= 1:
         return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
     if cmd == "/forecast":
@@ -1143,7 +1168,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
         reply = lorry.remember_charge(con, entry, category, kind)
         if not reply:
             return lorry.classification_help(con, entry)
-        return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con)]))
+        return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con, vendors=True)]))
     if cmd == "/ledger" and not parts:
         return refresh_ledger(con)
     if cmd == "/transfers" and not parts:
@@ -1178,6 +1203,8 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             con.execute("UPDATE entries SET category='transfer' WHERE id IN (?,?)", parts)
             con.executemany("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", [(i,) for i in parts])
             lorry.reconcile_transfers(con)
+            for item in pair:
+                lorry.relearn(con, item["currency"], item["account"])
         return "Both entries excluded from income and spending. " + refresh_ledger(con)
     if cmd in ("/statement", "/undostatement"):
         if not (len(parts) == 2 or (cmd == "/statement" and
@@ -1208,7 +1235,12 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             if changed.rowcount:
                 con.execute("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", (parts[0],))
                 lorry.reconcile_transfers(con)
-        return "Category updated. " + refresh_ledger(con) if changed.rowcount else "Entry not found."
+                cur, name = con.execute("SELECT currency,account FROM entries WHERE id=?", (parts[0],)).fetchone()
+                learned = lorry.relearn(con, cur, name)
+        if not changed.rowcount:
+            return "Entry not found."
+        detail = f"Reclassified {learned} related purchases. " if learned else ""
+        return "Category updated. " + detail + refresh_ledger(con)
     if cmd not in ("/month", "/entries", "/budget") or len(parts) not in (2, 3):
         return HELP
     month, currency = parts[0], parts[1].upper()

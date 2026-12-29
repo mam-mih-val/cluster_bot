@@ -134,3 +134,23 @@ class Voices(unittest.TestCase):
             worker.process({"id":1,"lease":"x","prompt":"Lorry, which ledgers are on file?"})
             self.assertEqual(handle.call_args.args[1], ["/accounts"])
             self.assertEqual(send.call_args.args[1]["reply"], "Lorry · ledger accounts")
+
+    def test_thinking_for_personal_agents_in_fast_mode(self):
+        import json
+        with (patch.object(worker, "PERSONAL_THINKING", True),
+              patch.object(worker, "URL", "http://localhost:11434"),
+              patch.object(worker, "MODEL", "local"),
+              patch.object(worker.urllib.request, "build_opener") as opener,
+              patch.object(worker, "generate", return_value=("hi", {"calls":[]})) as gen):
+            client = opener.return_value
+            client.open.return_value.__enter__.return_value.read.return_value = (
+                b'{"message":{"content":"result","thinking":"private"}}')
+            self.assertEqual(worker.personal_model("classify", {}, True), "result")
+            payload = json.loads(client.open.call_args.args[0].data)
+            self.assertTrue(payload["think"])
+            self.assertEqual(payload["format"], "json")
+            for name in ("Jane", "Lorry", "Austin"):
+                worker.answer({"prompt":"hello", "voice":name}, {"think":False, "pairs":[]})
+                self.assertEqual(gen.call_args.args[0]["think"], name != "Austin")
+                worker.select_reads(name, "show me updates")
+                self.assertEqual(json.loads(client.open.call_args.args[0].data)["think"], name != "Austin")

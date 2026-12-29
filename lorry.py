@@ -33,7 +33,7 @@ def fmt(n):
     return f"{Decimal(n) / 100:,.2f}"
 
 
-def merchant(text):
+def merchant_text(text):
     text = " ".join(text.casefold().split())
     # Alfa prepends card digits and a transaction date. Keep only the merchant,
     # leaving different outlets distinct and the original ledger description intact.
@@ -43,7 +43,12 @@ def merchant(text):
         if place:
             text = place
     text = re.sub(r"\s+операция по карте\s+\*+\d+\.?$", "", text)
-    return re.sub(r"\s+(?:(?:ref|order|invoice|заказ|сч[её]т)\s*[:#№-]?\s*|[#№])\d+$", "", text)
+    text = re.sub(r"\s+(?:(?:ref|order|invoice|заказ|сч[её]т)\s*[:#№-]?\s*|[#№])\d+$", "", text)
+    return text
+
+
+def merchant(text):
+    return merchant_key(merchant_text(text))
 
 
 def label(text):
@@ -51,9 +56,70 @@ def label(text):
     return re.sub(r"\d{4,}", "…", text)[:48]
 
 
+def merchant_key(text):
+    """Normalize variable terminal data only when a distinctive name remains."""
+    if transfer_hint(text) or re.search(r"\b(?:fee|commission|refund|комисси\w*|возврат)\b", text):
+        return text
+    tokens = re.findall(r"[^\W_]+", text.casefold().replace("ё", "е"))
+    while tokens and tokens[-1] in {"rus", "ru", "russia", "moskva", "moscow", "москва", "россия"}:
+        tokens.pop()
+    words = [t for t in tokens if not t.isdecimal()]
+    # Terminal codes can include letters. Keep both identifying brand tokens.
+    if words and words[0] == "gazprom" and words[-1] == "gpn" and all(
+            w in ("azs", "азс") or any(c.isdigit() for c in w) for w in words[1:-1]):
+        return "gazprom gpn"
+    if len(words) >= 2 and sum(len(w) >= 3 for w in words) >= 2:
+        return " ".join(words)
+    return text
+
+
 def merchant_rules(con, currency):
-    return {(a, m): (c, kind) for a, m, c, kind in con.execute(
-        "SELECT account,merchant,category,kind FROM merchant_rules WHERE currency=?", (currency,))}
+    # Read pre-upgrade rules under their normalized keys too. Do not guess
+    # between conflicting rules saved for different spellings.
+    groups = defaultdict(set)
+    for a, m, c, kind in con.execute(
+            "SELECT account,merchant,category,kind FROM merchant_rules WHERE currency=?", (currency,)):
+        groups[a, merchant_key(m)].add((c, kind))
+    return {key: next(iter(values)) for key, values in groups.items() if len(values) == 1}
+
+
+def relearn(con, currency, account):
+    """Revisit uncertain debits in the current write transaction, without model calls."""
+    rules = merchant_rules(con, currency)
+    evidence = defaultdict(set)
+    candidates = []
+    for row in con.execute("""SELECT e.id,description,category,source FROM entries e
+            LEFT JOIN entry_sources s ON e.id=s.entry_id
+            WHERE currency=? AND account=? AND cents<0 AND category!='transfer'""", (currency, account)):
+        key = merchant(row["description"])
+        if transfer_hint(row["description"]) or not re.search(r"[^\W\d_]{3}", key):
+            continue
+        if row["source"] == "manual":
+            evidence[key].add(row["category"])
+        elif row["category"] == "other" or row["source"] in ("guess", "learned"):
+            candidates.append((key, row))
+
+    changed = 0
+    for key, row in candidates:
+        rule = rules.get((account, key))
+        choices = evidence[key] & set(RULES)
+        if rule:
+            category = rule[0]
+        elif len(evidence[key]) == len(choices) == 1 and key not in (
+                "purchase", "payment", "card payment", "оплата", "покупка", "unknown", "other"):
+            category = next(iter(choices))
+        elif row["source"] == "learned":
+            # A conflicting correction or removed statement invalidates this inference.
+            category = "other"
+        else:
+            continue
+        con.execute("UPDATE entries SET category=? WHERE id=?", (category, row["id"]))
+        if rule or category == "other":
+            con.execute("DELETE FROM entry_sources WHERE entry_id=?", (row["id"],))
+        else:
+            con.execute("INSERT OR REPLACE INTO entry_sources VALUES(?,'learned')", (row["id"],))
+        changed += row["category"] != category
+    return changed
 
 
 def transfer_hint(description):
@@ -76,7 +142,7 @@ def reconcile_transfers(con):
         WHERE category='transfer' AND id IN (SELECT entry_id FROM transfer_pairs)
         AND id NOT IN (SELECT entry_id FROM entry_sources WHERE source='manual')""")
     con.execute("DELETE FROM transfer_pairs")
-    rules = {tuple(r) for r in con.execute("SELECT currency,account,merchant FROM merchant_rules")}
+    rules = {(c, a, merchant_key(m)) for c, a, m in con.execute("SELECT currency,account,merchant FROM merchant_rules")}
     buckets = defaultdict(list)
     own = []
     for row in con.execute("""SELECT id,day,currency,account,description,cents,category FROM entries
@@ -143,7 +209,7 @@ def unclear(rows):
             or len({r["category"] for r in rows}) > 1)
 
 
-def review(con, currency=None, account=None):
+def review(con, currency=None, account=None, *, vendors=False):
     """Show a single unresolved merchant. Its entry ID remains valid across restarts."""
     pending = []
     currencies = [currency] if currency else [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries")]
@@ -154,15 +220,25 @@ def review(con, currency=None, account=None):
                 continue
             rows = [r for r in rows if r["source"] != "manual"]
             months = {r["day"][:7] for r in rows}
-            if not last_two_consecutive(months) or not unclear(rows):
+            repeated = len(rows) >= 2 if vendors else last_two_consecutive(months)
+            if not repeated or not unclear(rows):
                 continue
             average = sum(r["cost"] for r in rows) // len(months)
-            pending.append((average, cur, rows[-1]["id"], key, len(months)))
+            pending.append((average, cur, rows[-1]["id"], key, len(months), rows))
     if not pending:
         return ""
-    amount, cur, entry, (name, text), count = max(pending, key=lambda p: (p[1], p[0]))
+    amount, cur, entry, (name, text), count, rows = max(pending, key=lambda p: (p[1], p[0]))
+    examples = {}
+    for row in reversed(rows):
+        example = label(re.sub(r"\d+", "…", merchant_text(row["description"])))
+        examples.setdefault(example, row["id"])
+        if len(examples) == 3:
+            break
+    samples = " · ".join(f"#{i} {desc}" for desc, i in examples.items())
+    total = sum(r["cost"] for r in rows)
     return (f"How should I classify #{entry} · “{label(text)}” on {name}? "
-            f"About {fmt(amount)} {cur}/month over {count} months.\n"
+            f"{len(rows)} charges totaling {fmt(total)} {cur} · {count} recorded month(s).\n"
+            f"Examples · {samples}\n"
             "Tap Reply and type a category and type, such as groceries essential.\n"
             f"Reply /classify {entry} CATEGORY TYPE to set a rule for this merchant on {name}.\n"
             f"Example · /classify {entry} utilities bill\n"
@@ -203,6 +279,10 @@ def remember_charge(con, entry, category, kind):
     cur, account = row["currency"], row["account"]
     key = merchant(row["description"])
     with con:
+        aliases = [m for m, in con.execute("SELECT merchant FROM merchant_rules WHERE currency=? AND account=?",
+                                            (cur, account)) if merchant_key(m) == key]
+        con.executemany("DELETE FROM merchant_rules WHERE currency=? AND account=? AND merchant=?",
+                        ((cur, account, m) for m in aliases))
         con.execute("INSERT OR REPLACE INTO merchant_rules VALUES(?,?,?,?,?)",
                     (cur, account, key, category, kind))
         matches = [r[0] for r in con.execute("""SELECT id,description FROM entries
@@ -213,6 +293,7 @@ def remember_charge(con, entry, category, kind):
         con.executemany("DELETE FROM transfer_pairs WHERE entry_id=?", ((i,) for i in matches))
         con.executemany("DELETE FROM entry_sources WHERE entry_id=?", ((i,) for i in matches))
         reconcile_transfers(con)
+        relearn(con, cur, account)
     choice = category if category == "transfer" else f"{category} · {kind}"
     return f"Remembered {label(key)} on {account} ({cur}) as {choice}. Updated {len(matches)} charges."
 

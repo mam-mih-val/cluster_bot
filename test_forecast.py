@@ -142,3 +142,39 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("previous month", lorry.monthly(self.con, "RUB", "2025-12"))
         self.cmd("/classify 1 transfer")
         self.assertIn("previous month", lorry.monthly(self.con, "RUB", "2026-02"))
+
+    def test_vendor_passes_and_saved_aliases(self):
+        rows = [("2026-01-03", "gazprom*45231*gpn moskva rus", -75),
+                ("2026-01-07", "GAZPROM … GPN", -80),
+                ("2026-01-09", "Gazprom bank", -10)]
+        reply = self.upload(rows)
+        self.assertIn("2 charges totaling 155.00 RUB", reply)
+        self.assertNotIn("45231", reply)
+        self.assertIn("#2", self.cmd("/vendors RUB main"))
+        self.upload([("2026-02-01", "Gazprom GPN", -60)], "second")
+        self.assertIn("Checked 2", self.cmd("/vendors"))
+        self.assertIn("Updated 2 charges", self.cmd("/classify 2 transport essential"))
+        guess = Mock()
+        self.upload([("2026-02-02", "Gazprom*321*GPN Moscow RU", -100)], suggest=guess)
+        guess.assert_not_called()
+        self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
+                         ["transport", "transport", "other", "other", "transport"])
+        self.assertIn("No unclear", self.cmd("/vendors"))
+        self.assertEqual(worker.route_voice("Lorry, please review similar vendors"), ("Lorry", "/vendors"))
+
+    def test_corrections_revisit_guesses_and_stop_on_conflict(self):
+        self.upload([("2026-01-01", "North*012*Market Moskva RUS", -50),
+                     ("2026-02-01", "North Market", -45),
+                     ("2026-03-01", "North Market", -40)],
+                    suggest=lambda labels: {k:"shopping" for k in labels})
+        self.assertIn("Reclassified 2", self.cmd("/category 1 groceries"))
+        self.assertIn("No unclear", self.cmd("/vendors"))
+        self.cmd("/category 2 dining")
+        self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
+                         ["groceries","dining","other"])
+        self.cmd("/category 2 groceries")
+        self.assertEqual(self.con.execute("SELECT category FROM entries WHERE id=3").fetchone()[0], "groceries")
+        guess = Mock()
+        self.upload([("2026-04-02", "North*445*Market", -20)], suggest=guess)
+        guess.assert_not_called()
+        self.assertNotEqual(lorry.merchant("North Market fee"), lorry.merchant("North Market"))
