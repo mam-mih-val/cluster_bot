@@ -52,3 +52,85 @@ class Voices(unittest.TestCase):
                 if name != "Austin":
                     self.assertNotIn("tools",payload)
                 self.assertEqual(relay.call_args.args[1]["reply"], name + " · Hi")
+
+    def test_plain_english(self):
+        cases = {
+            "Hey Austin, what’s new?": ("Austin", "/jobs"),
+            "Austin how many jobs are running?": ("Austin", "/n_jobs"),
+            "Ask Austin to check job #123_2": ("Austin", "/job 123_2"),
+            "Who is Austin?": (None, "Who is Austin?"),
+            "Show my jobs, Austin!": ("Austin", "/jobs"),
+            "Good morning Jane! Could you show my calendar tomorrow?": ("Jane", "/agenda tomorrow"),
+            "Can you ask Jane to check my emails please?": ("Jane", "/mail"),
+            "Jane, don't check my inbox": ("Jane", "don't check my inbox"),
+            "Hello Lorry! Please list my accounts": ("Lorry", "/accounts"),
+            "How much did I spend in 2026-12 RUB?": ("Lorry", "/month 2026-12 RUB"),
+            "What's my budget?": ("Lorry", "What's my budget?"),
+            "What's on my agenda today?": ("Jane", "/agenda today"),
+            "Could you show my tasks?": ("Jane", "/tasks"),
+            "Show my jobs": ("Austin", "/jobs"),
+            "Ask Austin to /approve abc": ("Austin", ""),
+            "Hey Jane, show my jobs": ("Jane", "show my jobs"),
+            "Hey Lorry, /lorry reset": ("Lorry", ""),
+        }
+        for text, target in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(worker.route_voice(text), target)
+
+    def test_austin_greeting_reads_jobs_without_inference(self):
+        with (patch.object(worker, "load", return_value={}),
+              patch.object(worker, "save"),
+              patch.object(worker, "cluster_read", return_value="2 running") as read,
+              patch.object(worker, "generate", side_effect=AssertionError),
+              patch.object(worker, "relay", return_value={"accepted": True}) as send):
+            worker.process({"id":1, "lease":"x", "prompt":"Hey Austin, what’s new?"})
+            read.assert_called_once_with("jobs")
+            self.assertEqual(send.call_args.args[1]["reply"], "Austin · 2 running")
+
+    def test_jane_agenda_scope(self):
+        with (patch.dict(worker.os.environ, PERSONAL_TZ="UTC"),
+              patch.object(worker.secretary.time, "time", return_value=12*3600),
+              patch.object(worker.secretary, "meetings", return_value=[]) as meetings):
+            for scope, start, length in (("today", 12, 12), ("tomorrow", 24, 24), ("week", 12, 84)):
+                worker.secretary.handle(None, ["/agenda", scope], 1)
+                meetings.assert_called_with(start*3600, length*3600)
+
+    def test_tool_inventory_without_ollama(self):
+        with patch.object(worker, "personal_model", side_effect=AssertionError):
+            for voice, keyword in [("Jane", "calendar"), ("Austin", "Slurm"), ("Lorry", "budget")]:
+                prompt = f"Hey {voice}, what tools do you have?"
+                result = worker.agent_request(prompt, *worker.route_voice(prompt), 1)
+                self.assertIn(keyword, result)
+                self.assertIn(keyword, worker.messages("help", [], voice)[0]["content"])
+
+    def test_combined_requests(self):
+        with (patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(worker, "cluster_read", side_effect=["live", "failed"]) as read,
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            worker.process({"id":1,"lease":"x","prompt":"Austin, please show my jobs and please show failed jobs"})
+            self.assertEqual([c.args[0] for c in read.call_args_list], ["jobs", "failed"])
+            self.assertIn("live", send.call_args.args[1]["reply"])
+            self.assertIn("failed", send.call_args.args[1]["reply"])
+
+    def test_named_selection_is_scoped_and_validated(self):
+        for bad in ('{"tools":["jobs","reset"]}', '{"tools":["/approve x"]}', '{"tools":["mail_review"]}',
+                    '{"tools":["tasks","tasks"]}', '{"tools":[{}]}', 'not json', '{"tools":[],"command":"x"}'):
+            with patch.object(worker, "personal_model", return_value=bad):
+                self.assertEqual(worker.select_reads("Jane", "what is due?"), [])
+        with (patch.object(worker, "personal_model", return_value='{"tools":["tasks","tomorrow"]}') as model,
+              patch.object(worker.personal, "database") as db,
+              patch.object(worker.secretary, "handle", side_effect=["deadline", "standup"]) as handle,
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            worker.process({"id":1,"lease":"x","prompt":"Jane, get my deadlines plus tomorrow’s appointments"})
+            self.assertNotIn("jobs", model.call_args.args[1]["tools"])
+            self.assertEqual([c.args[1] for c in handle.call_args_list], [["/tasks"], ["/agenda","tomorrow"]])
+            self.assertIn("standup", send.call_args.args[1]["reply"])
+
+    def test_lorry_tool_selection(self):
+        with (patch.object(worker, "personal_model", return_value='{"tools":["accounts"]}'),
+              patch.object(worker.personal, "database"),
+              patch.object(worker.secretary, "handle", return_value="ledger accounts") as handle,
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            worker.process({"id":1,"lease":"x","prompt":"Lorry, which ledgers are on file?"})
+            self.assertEqual(handle.call_args.args[1], ["/accounts"])
+            self.assertEqual(send.call_args.args[1]["reply"], "Lorry · ledger accounts")

@@ -478,11 +478,22 @@ def handle(con, args, job_id, ask=None):
         return "\n".join(lines)
     if cmd == "/agenda":
         lines = []
-        for _, ts, day, title in meetings(time.time(), 7*86400):
+        start, horizon = time.time(), 7*86400
+        period = "in the next seven days"
+        if parts in (["today"], ["tomorrow"], ["week"]):
+            # Compute local midnights separately, including across DST changes.
+            midnight = datetime.fromtimestamp(start, zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+            if parts == ["tomorrow"]:
+                midnight += timedelta(days=1)
+                start = midnight.timestamp()
+            days = 7 - midnight.weekday() if parts == ["week"] else 1
+            horizon = (midnight + timedelta(days=days)).timestamp() - start
+            period = {"today": "left today", "tomorrow": "tomorrow", "week": "left this week"}[parts[0]]
+        for _, ts, day, title in meetings(start, horizon):
             lines.append(f"{local(ts) if ts else day + ' all day'} · {title}")
             if len(lines) >= 20:
                 break
-        return "\n".join(lines) or "No events in the next seven days. A little breathing room! 🌼"
+        return "\n".join(lines) or f"No events {period}. A little breathing room! 🌼"
     if cmd not in ("/done", "/dismiss", "/schedule"):
         return personal.accountant(con, args, lambda: {})
     if not parts or not parts[0].isdigit():

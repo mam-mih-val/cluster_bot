@@ -291,9 +291,30 @@ It retries at the next check. Service may stop briefly during an update.
 
 ## Meet the team
 
-Use a name followed by a comma or the matching slash command. Send the
-slash command alone for an introduction. You can still use the original
-commands directly.
+Use the agent's name with or without a comma. You can also say
+“Ask Austin to show my jobs”, “Hey Jane, what’s on my calendar tomorrow?”
+or “Show my spending for 2026-12 RUB, Lorry”. “Hey Austin, what’s new?”
+checks the live Slurm queue. All original slash commands still work.
+
+You can omit the name for common requests such as “Show my jobs”,
+“Check my inbox”, “Show my tasks” or “What’s my budget?”.
+Ask “Jane, what tools do you have?” or use Austin’s or Lorry’s name to
+see that assistant’s capabilities. You can combine up to three supported
+lookups for one assistant in a message.
+
+- “Austin, please show my jobs and check my quota.”
+- “Jane, show my tasks and check my calendar tomorrow.”
+- “Lorry, list my accounts and show my forecast.”
+
+The worker handles common requests directly. For other named requests,
+local Ollama can select tools from that assistant's list. Only the current
+request and tool descriptions go to the selector. The worker checks the
+entire selection before running it. Model output cannot approve actions,
+change records or run shell commands. Ask separately for actions that need
+approval. For a follow-up, include the name again. Jane checks
+mail on request and still needs confirmation to schedule an event.
+Calendar queries support today, tomorrow and the rest of this week in
+your configured time zone. The default agenda covers the next seven days.
 
 | Agent | Role | Try it |
 | --- | --- | --- |
@@ -310,7 +331,7 @@ approval previews directly.
 For general advice, try `/jane Help me break a big project into three steps`.
 Austin and Jane use local Ollama without saving named chat history.
 Ask “Jane, did I miss anything?” for a Gmail review. Do not paste account details or private mail
-into chat. Regular chat without a name still uses Ornith.
+into chat. Unmatched questions without a name still go to Ornith.
 
 ## Accountant and secretary
 

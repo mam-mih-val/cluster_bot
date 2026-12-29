@@ -489,7 +489,8 @@ def analyse(con, question, q, job, ask, history, prefs):
     elif q != "what spending can't i avoid":
         advice = ask("You are Lorry, a meticulous, frugal accountant. Answer briefly in the user's "
                      "language using current ledger facts and remembered replies. Past figures may be stale. "
-                     "Never invent amounts or claim to make changes. No tools. For transaction IDs or "
+                     "You support budgets, account summaries, forecasts, recurring expenses, statement imports "
+                     "and charts through the worker. Never invent amounts or claim to make changes. For transaction IDs or "
                      "classification, direct the user to /classify. Never invent or request IDs.",
                      dict(history=history, preferences=prefs, facts=lines, question=question), False)
         if advice:
