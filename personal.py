@@ -19,6 +19,7 @@ import time
 import zipfile
 
 import lorry
+import providers
 from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
@@ -114,6 +115,8 @@ def database():
         CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
         CREATE TABLE IF NOT EXISTS merchant_rules(currency TEXT, account TEXT, merchant TEXT,
             category TEXT, kind TEXT, PRIMARY KEY(currency,account,merchant));
+        CREATE TABLE IF NOT EXISTS provider_cache(merchant TEXT PRIMARY KEY, provider TEXT,
+            category TEXT, confident INTEGER, done INTEGER);
         CREATE TABLE IF NOT EXISTS entry_sources(entry_id INTEGER PRIMARY KEY, source TEXT);
         CREATE TABLE IF NOT EXISTS transfer_pairs(entry_id INTEGER PRIMARY KEY, partner INTEGER, original TEXT);
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
@@ -702,8 +705,11 @@ def refresh_ledger(con):
                 with con, staged.open("wb") as output:
                     con.execute("BEGIN")
                     write_ledger(con, output)
+                    index = Path(tmp) / "providers.json"
+                    providers.export(con, index)
                 staged.chmod(0o600)
                 os.replace(staged, target)
+                os.replace(index, target.with_name("providers.json"))
     except Exception as exc:
         print("Ledger export failed", type(exc).__name__, flush=True)
         return "Ledger saved in SQLite. Spreadsheet update failed. Check disk space and openpyxl, then retry /ledger."
@@ -878,6 +884,7 @@ def reset_books(con, job_id):
             return "That reset was already processed. No further transactions removed."
         preserve_entry_ids(con)
         con.execute("DELETE FROM ledger_cleanup")
+        con.execute("DELETE FROM provider_cache")
         con.execute("DELETE FROM entry_sources")
         con.execute("DELETE FROM transfer_pairs")
         con.execute("DELETE FROM import_entries")
@@ -914,7 +921,7 @@ def confirm_cleanup(con, token):
             f"{refresh_ledger(con)}\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
 
 
-def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None):
+def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None, scan=None):
     if not re.fullmatch("[A-Z]{3}", currency) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", account):
         raise InputError(HELP)
     if len(raw) > 5 * 1024 * 1024:
@@ -1005,8 +1012,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
             if suggest and not rule and result.rowcount and category == "other" and amount < 0:
                 merchant_name = lorry.merchant(desc) if "место совершения операции:" in desc.casefold() else desc
                 label = re.sub(r"\d+", "#", merchant_name)[:64]
-                if label in unknown or len(unknown) < 40:
-                    unknown.setdefault(label, []).append(result.lastrowid)
+                unknown.setdefault(label, []).append(result.lastrowid)
             holds += str(row.get("posting")).strip().upper() == "HOLD"
             months.add(day[:7])
             total += 1
@@ -1031,16 +1037,22 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
             "SELECT id FROM entries WHERE currency=? AND account=? AND category='other'", (currency, account))}
         unknown = {k: unresolved.intersection(ids) for k, ids in unknown.items() if unresolved.intersection(ids)}
     if unknown:
-        guesses = suggest(list(unknown))
+        labels = list(unknown)
+        guesses = {}
+        for start in range(0, len(labels), providers.BATCH):
+            guesses.update(suggest(labels[start:start+providers.BATCH]))
         with con:
             con.executemany("UPDATE entries SET category=? WHERE id=? AND category='other'",
                             ((guesses[k], i) for k in unknown if k in guesses for i in unknown[k]))
             con.executemany("INSERT OR IGNORE INTO entry_sources VALUES(?,'guess')",
                             ((i,) for k in unknown if k in guesses for i in unknown[k]))
+    report = scan(con, (currency, account)) if scan else ""
     ordered = sorted(months, reverse=True)
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
     lines.extend([f"Account {account} · Combined totals across all {currency} accounts", refresh_ledger(con)])
+    if report:
+        lines.append(report)
     if learned:
         lines.append(f"Reclassified {learned} purchases from saved corrections.")
     if pairs:
@@ -1130,7 +1142,7 @@ def summary(con, month, currency, compact=False):
     return "\n".join(lines)
 
 
-def reclassify(con):
+def reclassify(con, scan=None):
     """Apply known merchants and transport categories across all imported accounts."""
     changed = 0
     with con:
@@ -1151,10 +1163,11 @@ def reclassify(con):
             changed += category != row["category"]
             con.execute("UPDATE entries SET category=? WHERE id=?", (category, row["id"]))
             con.execute("DELETE FROM entry_sources WHERE entry_id=?", (row["id"],))
-    return f"Reclassified {changed} purchases across all accounts. " + refresh_ledger(con)
+    report = scan(con, None) if scan else ""
+    return f"Reclassified {changed} purchases across all accounts. {report} " + refresh_ledger(con)
 
 
-def accountant(con, args, fetch, suggest=None, ask=None):
+def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
     cmd, *parts = args
     if cmd in ("/classify", "/category") and len(parts) >= 2:
         if [s.lower() for s in parts[1:3]] == ["public", "transport"]:
@@ -1186,9 +1199,10 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             changed = sum(lorry.relearn(con, cur, account) for cur, account in accounts)
             if changed:
                 lorry.reconcile_transfers(con)
+        report = scan(con, tuple(accounts[0]) if parts else None) if scan else ""
         question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True)
         return "\n".join(filter(None, [f"Checked {len(accounts)} account(s). Reclassified {changed} purchases.",
-                            refresh_ledger(con) if changed else "",
+                            report, refresh_ledger(con) if changed or report else "",
                             question or "No unclear repeated vendors."]))
     if cmd == "/recurring" and len(parts) <= 1:
         return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
@@ -1203,7 +1217,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
         return "Choose a currency with /forecast " + " or /forecast ".join(currencies)
     if cmd == "/classify":
         if not parts:
-            return reclassify(con) + "\n" + lorry.classification_help(con)
+            return reclassify(con, scan) + "\n" + (lorry.review(con, vendors=True) or lorry.classification_help(con))
         entry = parts[0] if parts and re.fullmatch(r"[0-9]{1,19}", parts[0]) else None
         if len(parts) not in (2, 3) or not entry:
             return lorry.classification_help(con, entry)
@@ -1273,7 +1287,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             if not parts:
                 return account_choices(con, raw)
             return import_statement(con, raw, parts[0].upper(), parts[1], suggest, ask,
-                                    undo=cmd == "/undostatement", choice=parts[2] if len(parts) == 3 else None)
+                                    undo=cmd == "/undostatement", scan=scan, choice=parts[2] if len(parts) == 3 else None)
         except InputError:
             raise
         except zipfile.BadZipFile:

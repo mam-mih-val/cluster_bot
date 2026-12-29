@@ -16,6 +16,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 import lorry
+import providers
 import monitor
 import production
 import personal
@@ -973,6 +974,16 @@ def clarification(voice, prompt):
     return None
 
 
+def scan_vendors(job, con, scope):
+    def progress(status):
+        try:
+            return relay("/progress", {"id": job["id"], "lease": job["lease"],
+                                      "reply": signed("Lorry", status)})["accepted"]
+        except (OSError, ValueError, KeyError, HTTPException):
+            return False
+    return providers.scan(con, personal_model, progress, scope)
+
+
 def process(job):
     token = None
     question = {}
@@ -1009,10 +1020,12 @@ def process(job):
                         reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
                     elif words == ["/classify"] and original.lower() != "/classify":
                         reply = lorry.classification_help(con)
+                    elif words == ["/classify"] or words[0] == "/vendors":
+                        reply = personal.accountant(con, words, None, scan=lambda db, scope: scan_vendors(job, db, scope))
                     elif words[0] in ("/statement", "/undostatement"):
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
-                            lambda labels: lorry.categorize(labels, personal_model), personal_model)
+                            ask=personal_model, scan=lambda db, scope: scan_vendors(job, db, scope))
                     elif words[0] not in personal.COMMANDS:
                         reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:

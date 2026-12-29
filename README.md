@@ -699,9 +699,27 @@ If totals are missing, verify the import with `/entries`. AI mapping can
 make mistakes. Dates, amounts and PDF text still need to meet the reader
 requirements above. Rename ambiguous columns in a copy if needed.
 
-Telegram imports use local Ollama to classify up to 40 unfamiliar purchase
-labels per statement. Lorry masks digits and sends up to 64 characters per
-label. The model can see merchant names. Python reads amounts and dates.
+**Vendor review.** Run `/classify` to check the whole ledger. Telegram imports
+check the destination account. Lorry collects unique merchant names and
+applies existing rules first. He sends unfamiliar names to local Ollama in
+batches of eight, with digits masked and names shortened to 48 characters.
+The first pass proposes a provider and spending category. The second checks
+the proposals against related names. Two confident, matching category
+decisions update eligible purchases. These estimates can be wrong.
+Use `/category ID CATEGORY` to correct one purchase.
+
+For unclear repeated purchases Lorry asks about one group at a time. A reply
+covers matching aliases in that account and currency. Check the examples
+before replying. Saved rules, individual corrections, income and transfers
+stay protected. The worker saves each batch in the local database. Retry
+`/classify` after an interruption to resume. The first full scan can take
+time on a slow model. Telegram shows batch progress.
+
+The worker writes a private provider list to
+`~/.local/share/ornith/providers.json` beside `lorry.xlsx`. It contains masked
+merchant names, proposed provider names, categories and counts. It does
+not include amounts or transaction dates. Do not share it publicly.
+
 For advice, the model receives your question, recent finance exchanges,
 preferences and summary figures. These features require a loopback HTTP
 Ollama URL and a local model. If Ollama is offline, keyword matching,

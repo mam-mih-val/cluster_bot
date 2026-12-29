@@ -151,7 +151,7 @@ def relearn(con, currency, account):
             continue
         if row["source"] == "manual":
             evidence[key].add(row["category"])
-        elif row["category"] == "other" or row["source"] in ("guess", "learned"):
+        elif row["category"] == "other" or row["source"] in ("guess", "learned", "provider"):
             candidates.append((key, row))
 
     changed = 0
@@ -294,16 +294,29 @@ def unclear(rows):
             or len({r["category"] for r in rows}) > 1)
 
 
+def review_groups(con, currency, account=None):
+    """Only combine unresolved aliases, within an account, never across known rules."""
+    saved = merchant_rules(con, currency)
+    aliases = dict(con.execute("SELECT merchant,provider FROM provider_cache WHERE done=1 AND provider!=''"))
+    grouped = defaultdict(list)
+    for (name, key), rows in debits(con, currency, account=account).items():
+        if (name, key) in saved:
+            continue
+        rows = [r for r in rows if r["source"] != "manual"]
+        if not unclear(rows):
+            continue
+        provider = aliases.get(key)
+        grouped[name, provider or key, bool(provider)].extend(rows)
+    for (name, key, _), rows in grouped.items():
+        yield (name, key), sorted(rows, key=lambda r: (r["day"], r["id"]))
+
+
 def review(con, currency=None, account=None, *, vendors=False):
     """Show a single unresolved merchant. Its entry ID remains valid across restarts."""
     pending = []
     currencies = [currency] if currency else [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries")]
     for cur in currencies:
-        saved = merchant_rules(con, cur)
-        for key, rows in debits(con, cur, account=account).items():
-            if key in saved:
-                continue
-            rows = [r for r in rows if r["source"] != "manual"]
+        for key, rows in review_groups(con, cur, account):
             months = {r["day"][:7] for r in rows}
             repeated = len(rows) >= 2 if vendors else last_two_consecutive(months)
             if not repeated or not unclear(rows):
@@ -388,17 +401,22 @@ def remember_charge(con, entry, category, kind):
         return None
     cur, account = row["currency"], row["account"]
     key = merchant(row["description"])
+    keys = {key}
+    for _, rows in review_groups(con, cur, account):
+        if any(r["id"] == row["id"] for r in rows):
+            keys.update(merchant(r["description"]) for r in rows)
+            break
     with con:
         aliases = [m for m, in con.execute("SELECT merchant FROM merchant_rules WHERE currency=? AND account=?",
-                                            (cur, account)) if merchant_key(m) == key]
+                                            (cur, account)) if merchant_key(m) in keys]
         con.executemany("DELETE FROM merchant_rules WHERE currency=? AND account=? AND merchant=?",
                         ((cur, account, m) for m in aliases))
-        con.execute("INSERT OR REPLACE INTO merchant_rules VALUES(?,?,?,?,?)",
-                    (cur, account, key, category, kind))
+        con.executemany("INSERT OR REPLACE INTO merchant_rules VALUES(?,?,?,?,?)",
+                        ((cur, account, k, category, kind) for k in keys))
         matches = [r[0] for r in con.execute("""SELECT id,description FROM entries
             WHERE currency=? AND account=? AND cents<0 AND id NOT IN
             (SELECT entry_id FROM entry_sources WHERE source='manual')""", (cur, account))
-                   if merchant(r[1]) == key]
+                   if merchant(r[1]) in keys]
         con.executemany("UPDATE entries SET category=? WHERE id=?", ((category, i) for i in matches))
         con.executemany("DELETE FROM transfer_pairs WHERE entry_id=?", ((i,) for i in matches))
         con.executemany("DELETE FROM entry_sources WHERE entry_id=?", ((i,) for i in matches))
