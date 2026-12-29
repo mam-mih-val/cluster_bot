@@ -1155,6 +1155,8 @@ def report_database():
         token TEXT PRIMARY KEY, filename TEXT, data BLOB)""")
     con.execute("""CREATE TABLE IF NOT EXISTS build_logs(
         host TEXT,root TEXT,filename TEXT,status TEXT,PRIMARY KEY(host,root))""")
+    con.execute("""CREATE TABLE IF NOT EXISTS flo_delivery(
+        project TEXT, run TEXT, token TEXT UNIQUE, status TEXT, PRIMARY KEY(project,run))""")
     return con
 
 
@@ -1209,11 +1211,16 @@ def report_handle(ssh, args, plan=None):
     return queue_pdf(token, pdf, result.stdout, log)
 
 
-def queue_pdf(token, pdf, data, log):
+def queue_pdf(token, pdf, data, log, run_key=None):
     if not (data.startswith(b"%PDF-") and len(data) <= REPORT_LIMIT and b"%%EOF" in data[-1024:]):
         raise PreflightError(f"Invalid PDF or unexpected SSH output. Check {log}")
     with closing(report_database()) as con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("INSERT INTO report_outbox VALUES(?,?,?)", (token, pdf, data))
+        if run_key:
+            con.execute("INSERT OR REPLACE INTO flo_delivery VALUES(?,?,?,?)",
+                        (*run_key, token, "PDF queued for Telegram"))
+        con.commit()
     return f"Report finished. Queued {pdf} for Telegram. Log {log}", None
 
 
@@ -1224,8 +1231,19 @@ def report_tick(relay):
             ORDER BY filename LIKE '%.log', rowid LIMIT 1""").fetchone()
         if row:
             token, filename, data = row
-            if relay(f"/document/{token}/{filename}", data).get("accepted"):
-                con.execute("DELETE FROM report_outbox WHERE token=?", (token,))
+            accepted = False
+            try:
+                accepted = relay(f"/document/{token}/{filename}", data).get("accepted")
+            finally:
+                con.execute("BEGIN IMMEDIATE")
+                status = "Telegram accepted the PDF" if accepted else "PDF delivery unconfirmed, retrying"
+                con.execute("UPDATE flo_delivery SET status=? WHERE token=?", (status, token))
+                if accepted:
+                    con.execute("DELETE FROM report_outbox WHERE token=?", (token,))
+                else:
+                    # Rotate a failed attachment so it cannot block another PDF.
+                    con.execute("UPDATE report_outbox SET rowid=(SELECT max(rowid)+1 FROM report_outbox) WHERE token=?", (token,))
+                con.commit()
 
 
 # Run 8 uses generated scripts and a different calibration layout from /merge.
@@ -1321,6 +1339,8 @@ case $stage in
             files+=("$dir/$file")
         done
         (( ${#files[@]} > 0 )) || exit 15 ;;
+    resend)
+        files+=("$work/report.$run.pdf") ;;
     report)
         [[ ! -e $work/report && ! -L $work/report ]] || exit 13
         published=$work/report.$run.pdf
@@ -1339,6 +1359,10 @@ snapshot=$(
 )
 if [[ -z $expected ]]; then echo "$n $snapshot $revision"; exit; fi
 [[ $snapshot == "$expected" ]] || exit 14
+if [[ $stage == resend ]]; then
+    head -c 20971521 "$work/report.$run.pdf"
+    exit
+fi
 if [[ -n $setup ]]; then
     # Site environment scripts often set generic variables such as root and
     # script. Keep Slurm arguments and validated paths outside their scope.
@@ -1447,6 +1471,7 @@ def flo_handle(ssh, args, plan=None, chain=None):
         "calibrate": "SSH hadd -j 32 fill/*/calib.root → CnSn.h16.root",
         "correlations": "sbatch run_correlations.sh with CnSn.h16.root → correlations",
         "merge": "SSH hadd -j 32 correlations/*/correlations.root → {run}.root",
+        "resend": "Send existing report.{run}.pdf to Telegram",
         "report": "SSH ./process {run}.root MODEL report → Telegram report.{run}.pdf",
     }
     if chain:
@@ -1506,8 +1531,8 @@ def flo_handle(ssh, args, plan=None, chain=None):
             255: "SSH connection lost. Check /jobs and the output directory before retrying.",
         }.get(result.returncode, f"{stage} {phase} failed (exit {result.returncode}). Check /jobs and {check}."))
     token = secrets.token_hex(16)
-    if plan and stage == "report":
-        return queue_pdf(token, f"report.{run}.pdf", result.stdout, work + "/process.log")
+    if plan and stage in ("report", "resend"):
+        return queue_pdf(token, f"report.{run}.pdf", result.stdout, work + "/process.log", (name, run))
     value = result.stdout.decode(errors="replace").strip()
     if plan and stage == "seed":
         return "Prepared run", None
@@ -1572,7 +1597,27 @@ def chain_db():
     con.execute("""CREATE UNIQUE INDEX IF NOT EXISTS one_active_chain
         ON chains((1)) WHERE state IN ('ready','running','waiting')""")
     con.execute("CREATE TABLE IF NOT EXISTS chain_notices(token TEXT PRIMARY KEY, text TEXT)")
+    con.execute("CREATE TABLE IF NOT EXISTS flo_focus(id INTEGER PRIMARY KEY, project TEXT, run TEXT)")
     return con
+
+
+def delivery_detail(detail, status):
+    if not status:
+        return detail
+    return detail.replace(" queued for Telegram", "") + " · " + status
+
+
+def focused_run():
+    """Prefer the only active chain. Keep its identity after completion and restarts."""
+    if not DB.is_file():
+        return None
+    with closing(chain_db()) as con:
+        row = con.execute("""SELECT c.project,c.run,c.state,c.detail,c.body,d.status FROM chains c
+            LEFT JOIN flo_delivery d USING(project,run)
+            LEFT JOIN flo_focus f USING(project,run)
+            ORDER BY c.state IN ('waiting','running','ready') DESC, f.id IS NOT NULL DESC, c.rowid DESC
+            LIMIT 1""").fetchone()
+        return row
 
 
 def chain_request(ssh, args, approved=None):
@@ -1589,9 +1634,11 @@ def chain_request(ssh, args, approved=None):
                 return "Stopped future stages. Submitted Slurm jobs will continue.", None
             return "No queued or waiting run. Check status and retry after the current action.", None
         if args[2:] == ["status"]:
-            row = con.execute("SELECT state,detail FROM chains WHERE project=? AND run=?",
-                              (name, run)).fetchone()
-            return (f"{name}/{run} · {row[0]} · {row[1]}" if row else "No automation recorded."), None
+            row = con.execute("""SELECT state,detail,status FROM chains
+                LEFT JOIN flo_delivery USING(project,run) WHERE project=? AND run=?""", (name, run)).fetchone()
+            if not row:
+                return "No automation recorded.", None
+            return f"{name}/{run} · {row[0]} · {delivery_detail(row[1], row[2])}", None
         active = con.execute("SELECT project,run FROM chains WHERE state IN ('ready','running','waiting')").fetchone()
         if active:
             raise PreflightError(f"Automation active. Use /flo {active[0]} {active[1]} status")
@@ -1640,6 +1687,7 @@ def chain_request(ssh, args, approved=None):
                     (name, run, json.dumps(data)))
                 if not con.total_changes:
                     raise PreflightError("Choose a new run name.")
+                con.execute("INSERT OR REPLACE INTO flo_focus VALUES(1,?,?)", (name, run))
             except sqlite3.IntegrityError:
                 raise PreflightError("Another automation is active.")
         return f"Queued {name}/{run}. Check /flo {name} {run} status", None
@@ -1664,12 +1712,55 @@ def chain_request(ssh, args, approved=None):
     return preview, token
 
 
-def array_failures(ssh, job, count):
-    """Return failed indices, or None until all expected tasks have final states."""
-    # Expand array records. A missing task or a missing accounting record is never success.
+def array_records(ssh, job):
     cmd = ["sacct", "-X", "--array", "-nP", "-j", job, "-o", "JobID%64,State%40,ExitCode"]
     result = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, text=True, timeout=30)
+    if result.returncode and result.returncode != 255:
+        # Some Slurm installations lack --array. Still require individual task IDs.
+        cmd.remove("--array")
+        result = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, text=True, timeout=30)
+    return result
+
+
+VERIFY_OUTPUTS = r"""
+set -euo pipefail
+root=$1 run=$2 stage=$3 job=$4 n=$5
+queue=$(squeue -h -r -u "$(id -un)" -t all -o '%F') || exit 11
+while read -r id; do
+    [[ -z $id || $id =~ ^[0-9]+$ ]] || exit 11
+    if [[ $id == "$job" ]]; then echo active; exit; fi
+done <<< "$queue"
+cd -P -- "$root"
+work=output/$run/$stage
+[[ $PWD == "$root" && ! -L output && ! -L output/$run && ! -L $work ]] || exit 12
+case $stage in
+    fill) file=calib.root ;;
+    correlations) file=correlations.root ;;
+    *) exit 12 ;;
+esac
+for ((i=1;i<=n;i++)); do
+    d=$work/$i
+    if [[ -L $d || ! -f $d/.done || -L $d/.done || ! -f $d/$file || -L $d/$file || ! -s $d/$file ]]; then
+        echo "missing $i"; exit
+    fi
+done
+echo verified
+"""
+
+
+def verify_outputs(ssh, data):
+    command = ["bash", "-c", VERIFY_OUTPUTS, "ornith", data["config"][1], data["chain"][1],
+               data["steps"][0], data["job"], str(data["count"])]
+    result = subprocess.run([*ssh, shlex.join(command)], capture_output=True, text=True, timeout=60)
     if result.returncode:
+        return "queue or output check unavailable"
+    return result.stdout.strip()
+
+
+def array_failures(ssh, job, count, data=None):
+    """Fallback only for absent accounting, never ignore reported failed tasks."""
+    result = array_records(ssh, job)
+    if result.returncode and data is None:
         return None
     failures = {}
     seen = set()
@@ -1677,7 +1768,7 @@ def array_failures(ssh, job, count):
         fields = line.strip().split("|")
         if len(fields) < 3:
             continue
-        task, state, code = fields[:3]
+        task, state, code = (field.strip() for field in fields[:3])
         match = re.fullmatch(job + r"_([1-9]\d*)", task)
         if not match:
             continue
@@ -1686,6 +1777,8 @@ def array_failures(ssh, job, count):
             return None
         seen.add(index)
         state = state.partition(" ")[0].rstrip("+")
+        if data is not None and state in ("RUNNING", "PENDING", "COMPLETING", "CONFIGURING", "SUSPENDED"):
+            data["wait_reason"] = "array still active"
         if state == "COMPLETED" and code == "0:0":
             continue
         if state not in {"FAILED", "CANCELLED", "TIMEOUT", "NODE_FAIL", "OUT_OF_MEMORY",
@@ -1694,7 +1787,18 @@ def array_failures(ssh, job, count):
         if state == "COMPLETED" and not re.fullmatch(r"\d+:\d+", code):
             return None
         failures[index] = state
-    if len(seen) != count:
+    if result.returncode or len(seen) != count:
+        if data is not None and not failures:
+            check = verify_outputs(ssh, data)
+            if check == "verified":
+                data.setdefault("verified_outputs", []).append(data["steps"][0])
+                return []
+            if check == "active":
+                data["wait_reason"] = "array still active"
+            elif re.fullmatch(r"missing [0-9]+", check):
+                data["wait_reason"] = f"accounting incomplete, missing marker or output for task {check.split()[1]}"
+            else:
+                data["wait_reason"] = "accounting incomplete, unable to verify queue and outputs"
         return None
     if len(failures) == count or len(failures) > 2:
         sample = ", ".join(f"{i} {state}" for i, state in list(failures.items())[:3])
@@ -1710,11 +1814,13 @@ def advance_chain(ssh, data, waiting):
     if waiting:
         job = data["job"]
         try:
-            failed = array_failures(ssh, job, data["count"])
+            data.pop("wait_reason", None)
+            failed = array_failures(ssh, job, data["count"], data)
         except (OSError, subprocess.TimeoutExpired):
             failed = None
         if failed is None:
-            return "waiting", f"{step} job {job} · waiting for successful accounting"
+            reason = data.get("wait_reason", "waiting for successful accounting")
+            return "waiting", f"{step} job {job} · {reason}"
         if failed:
             data.setdefault("skipped", {})[step] = failed
     elif step in ("pull", "build"):
@@ -1744,6 +1850,8 @@ def advance_chain(ssh, data, waiting):
 def save_chain(con, name, run, data, state, detail):
     if state == "failed" and data.get("build_log"):
         detail += f"\nBuild succeeded. Log · /buildlog {name} {data['build_log']}"
+    if data.get("verified_outputs"):
+        detail += " · Verified queue and task outputs for " + ", ".join(data["verified_outputs"])
     skipped = data.get("skipped", {})
     if skipped:
         detail += " · Partial results. Excluded " + ", ".join(
@@ -1764,6 +1872,7 @@ def chain_tick(ssh):
         if not row:
             return 5
         name, run, body, state = row
+        con.execute("INSERT OR REPLACE INTO flo_focus VALUES(1,?,?)", (name, run))
         data = json.loads(body)
         # Never replay a write if the worker died before recording the outcome.
         if state == "running":
@@ -1780,7 +1889,17 @@ def chain_tick(ssh):
             message = str(exc) if isinstance(exc, PreflightError) else type(exc).__name__
             next_state, detail = "failed", f"{data['steps'][0]} · {message}"
         if state == next_state == "waiting":
+            # Record progress without sending a notification every poll.
+            reason = data.get("wait_reason", "")
+            stalled = reason != "array still active"
+            data["wait_checks"] = data.get("wait_checks", 0) + 1 if stalled else 0
+            if data["wait_checks"] == 5:
+                save_chain(con, name, run, data, state, detail + " · Check /job " + data["job"])
+            else:
+                con.execute("UPDATE chains SET body=?,detail=? WHERE project=? AND run=? AND state='waiting'",
+                            (json.dumps(data), detail, name, run))
             return 60
+        data.pop("wait_checks", None)
         save_chain(con, name, run, data, next_state, detail)
         return 60 if next_state == "waiting" else 1
 

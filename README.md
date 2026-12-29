@@ -306,9 +306,16 @@ lookups for one assistant in a message.
 - “Jane, show my tasks and check my calendar tomorrow.”
 - “Lorry, list my accounts and show my forecast.”
 
-The worker handles common requests directly. For other named requests,
-local Ollama can select tools from that assistant's list. Only the current
-request and tool descriptions go to the selector. The worker checks the
+Commands, explicit agent names and common shortcuts take priority.
+For other messages, local Ollama can choose Austin, Jane, Lorry or general
+chat. The router receives only the current request. It cannot generate
+commands or arguments. If it fails, the worker uses general chat.
+For more complex lookups, Ollama selects tools from the chosen agent's list. The selector
+receives the current request and tool descriptions. Austin also gets the
+active or last approved flo run in his chat and tool context. This includes
+the project, run, state, remaining stages, latest array ID, task count,
+skipped tasks and PDF delivery status. The run survives worker restarts.
+Jane and Lorry do not receive these details. The worker checks the
 entire selection before running it. Model output cannot approve actions,
 change records or run shell commands. Ask separately for actions that need
 approval. For a follow-up, include the name again. Jane checks
@@ -321,6 +328,18 @@ your configured time zone. The default agenda covers the next seven days.
 | Austin (`/austin`) | Irish cluster operator with a sharp sense of humour and a foul mouth | “Austin, show my jobs” or “Austin, update the ncx-flo project from git” |
 | Lorry (`/lorry`) | A meticulous accountant who calls out overspending | “Lorry, show my spending for 2026-12 USD” |
 | Jane (`/jane`) | A cheerful secretary who helps you plan a busy day | “Jane, show my tasks” or “Jane, what’s on my calendar?” |
+
+Ask “Oi Austin, what’s the progress?” or send `/flo status` for the active
+production run or recent results. During array jobs, Austin checks Slurm
+accounting and marks tasks without records as unreported. “Austin, what’s
+new?” also shows the total number of running tasks. Use `/jobs` for individual
+rows. You can ask “What’s the status of flo task?” or “Where’s the report?”
+without repeating the run name. These shortcuts work without Ollama.
+
+Say “Austin, please run flo auto for ncx-flo”. Austin asks for the new
+run name before preparing a preview. If you reverse the parts of a registered
+name, Austin can suggest the matching project. Check the name in the preview
+before approving.
 
 Austin also recognizes “what failed” and “show my projects”. Jane recognizes
 “show my agenda” and “check my mail”. These shortcuts use the same checks
@@ -834,7 +853,7 @@ jobs. Use `/monitor list` to inspect watches. Sending `/monitor` starts a watch.
 | `/status` | Check the worker or the request queue. |
 | `/cancel` | Discard pending requests, including queued commands. It cannot undo an action or cancel a Slurm job. Local generation may continue until the next preview. |
 | `/model` | Check the local model list. |
-| `/mode fast` or `/mode think` | Set the response mode for Austin and general chat. This overrides `THINKING` and survives a restart. |
+| `/mode fast` or `/mode think` | Set the response mode for general chat. This overrides `THINKING` and survives a restart. |
 | `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
 | `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
 
@@ -857,10 +876,10 @@ Try `/mode fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
 Edit `~/.config/ornith/worker.env` and restart the worker.
 
-Jane and Lorry request Ollama thinking mode by default, including after a
+Austin, Jane and Lorry request Ollama thinking mode by default, including after a
 restart or `/mode fast`. Thinking may take longer. Use a model that supports it.
-If your model cannot run in thinking mode, set `PERSONAL_THINKING=false`
-in the worker environment and restart the worker.
+If your model cannot run in thinking mode, set `AUSTIN_THINKING=false` for Austin
+and `PERSONAL_THINKING=false` for Jane and Lorry in the worker environment and restart the worker.
 
 ## Read-only laptop tools
 
@@ -1178,16 +1197,26 @@ source for later runs.
    Avoid manual changes, pulls, builds or submissions in the same project
    during a run. Use `/flo flo run42 status` to check progress.
 4. The worker sends job numbers and completion or failure notices.
-   It checks Slurm accounting every minute. It waits for a final record
-   for every task. Only `COMPLETED` tasks with exit code `0:0` contribute
-   files. Both merges run on the interactive SSH host with `hadd -j 32`.
+   It checks Slurm accounting every minute. When accounting is complete,
+   only `COMPLETED` tasks with exit code `0:0` contribute files. Both merges run on the interactive SSH host with `hadd -j 32`.
 
 **Partial results.** Each automated array can have up to two failed tasks.
 At least one task must succeed. The worker skips failed tasks even if they
 left files behind. It lists their IDs in Telegram notices and run status.
 Check those IDs before using the results. More than two failures in one
-array or no successful tasks stop the run. Missing accounting records keep
-the worker waiting. A missing output from a successful task stops the merge.
+array or no successful tasks stop the run. A missing output from a successful
+task stops the merge.
+
+If individual accounting records are missing, the worker can continue only
+when no failed task is reported, a full queue check confirms the array is
+absent, and every expected task has a completion marker and a nonempty
+output file. Austin reports this fallback. He alerts you after five checks
+without confirmation when the array is not known to be active.
+
+Run completion and PDF delivery are separate. Check `/flo status` to see
+whether the PDF is queued, being retried or accepted by Telegram.
+To request another copy of an existing PDF, send `/flo flo run42 resend`
+and approve the preview. This does not run the analysis again.
 
 Use `/flo flo run42 stop` while the sequence is queued or waiting to stop
 future stages. Submitted jobs continue. If the worker restarts during an

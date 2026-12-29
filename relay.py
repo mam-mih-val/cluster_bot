@@ -187,6 +187,7 @@ HELP_TOPICS = {
 /monitor stop ID|all · stop watching
 /help flo · production and merging""",
     "flo": """Austin · Production
+/flo status · active or recent production
 /flo PROJECT RUN auto · full run
 /flo PROJECT RUN auto from SOURCE_RUN · reuse calibration
 /flo PROJECT RUN auto from-fill SOURCE_RUN · reuse fill files
@@ -196,6 +197,7 @@ HELP_TOPICS = {
 
 Single stages
 /flo PROJECT RUN fill|calibrate|correlations|merge|report
+/flo PROJECT RUN resend · send an existing PDF
 
 Custom files and scripts
 /merge PROJECT OUTPUT [fill|correlations|FILE.root]
@@ -210,7 +212,7 @@ Custom files and scripts
 /time · /resources · /battery · /disk
 /model · installed models
 /ollama · service and loaded model
-/mode fast|think · Austin and general chat
+/mode fast|think · general chat
 /stats · last response timing
 /memory · inspect chat history
 /clear · clear chat history""",
@@ -282,6 +284,12 @@ def continue_question(agent, kind, text):
             return "/job " + text.lstrip("#")
         if kind in ("/pull", "/build", "/buildlog", "/gitstatus", "/scripts") and re.fullmatch(name, text):
             return kind + " " + text
+        if kind == "/flo auto" and re.fullmatch(rf"{name} {name}", text):
+            return "/flo " + text + " auto"
+        if re.fullmatch(rf"/flo {name} auto", kind) and re.fullmatch(name, text):
+            if text.lower() in ("yes", "no", "stop", "cancel", "approve", "reject"):
+                return None
+            return kind[:-5] + " " + text + " auto"
         if kind == "/flo" and re.fullmatch(rf"{name} {name}", text):
             return kind + " " + text
         if re.fullmatch(rf"/flo {name} {name}", kind) and text.lower() in (

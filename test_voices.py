@@ -84,7 +84,7 @@ class Voices(unittest.TestCase):
               patch.object(worker, "generate", side_effect=AssertionError),
               patch.object(worker, "relay", return_value={"accepted": True}) as send):
             worker.process({"id":1, "lease":"x", "prompt":"Hey Austin, what’s new?"})
-            read.assert_called_once_with("jobs")
+            read.assert_called_once_with("n_jobs")
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · 2 running")
 
     def test_jane_agenda_scope(self):
@@ -137,7 +137,7 @@ class Voices(unittest.TestCase):
 
     def test_thinking_for_personal_agents_in_fast_mode(self):
         import json
-        with (patch.object(worker, "PERSONAL_THINKING", True),
+        with (patch.object(worker, "PERSONAL_THINKING", True), patch.object(worker, "AUSTIN_THINKING", True),
               patch.object(worker, "URL", "http://localhost:11434"),
               patch.object(worker, "MODEL", "local"),
               patch.object(worker.urllib.request, "build_opener") as opener,
@@ -151,6 +151,78 @@ class Voices(unittest.TestCase):
             self.assertEqual(payload["format"], "json")
             for name in ("Jane", "Lorry", "Austin"):
                 worker.answer({"prompt":"hello", "voice":name}, {"think":False, "pairs":[]})
-                self.assertEqual(gen.call_args.args[0]["think"], name != "Austin")
+                self.assertEqual(gen.call_args.args[0]["think"], True)
                 worker.select_reads(name, "show me updates")
-                self.assertEqual(json.loads(client.open.call_args.args[0].data)["think"], name != "Austin")
+                self.assertEqual(json.loads(client.open.call_args.args[0].data)["think"], True)
+
+
+class AgentRouting(unittest.TestCase):
+    def test_oi_and_news(self):
+        import tempfile
+        from pathlib import Path
+        from contextlib import closing
+        from subprocess import CompletedProcess
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(production, "DB", root / "chains.db"))
+        with closing(production.chain_db()) as db:
+            db.execute("INSERT INTO chains VALUES(?,?,?,?,?)", ("ncx-flo", "run42",
+                       '{"job":"321","count":4,"config":["ncx"]}', "waiting", "fill job 321"))
+        rows = "321_1|COMPLETED|0:0\n321_1|COMPLETED|0:0\n321_2|RUNNING|0:0\n321_3|FAILED|1:0\n"
+        with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),
+              patch.object(worker.subprocess, "run", return_value=CompletedProcess([], 0, rows)),
+              patch.object(worker, "cluster_read", return_value="live queue"),
+              patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            self.assertIn("run42", worker.messages("explain", [], "Austin")[0]["content"])
+            self.assertNotIn("run42", worker.messages("explain", [], "Jane")[0]["content"])
+            self.assertEqual(worker.route_voice("Is it done?"), ("Austin", "/flo status"))
+            with patch.object(worker, "personal_model", return_value='{"tools":[]}') as selector:
+                worker.select_reads("Austin", "why is this waiting?")
+                self.assertEqual(selector.call_args.args[1]["current_flo"]["last_array"], "321")
+            for text in ["Oi Austin, what’s the progress?", "Austin, what’s new?", "What’s the status of flo task?", "/flo status"]:
+                worker.process({"id":1,"lease":"x","prompt":text})
+                reply = send.call_args.args[1]["reply"]
+                self.assertIn("Austin · ncx-flo/run42", reply)
+                self.assertIn("1/4 succeeded", reply)
+                self.assertIn("1 not yet reported", reply)
+                self.assertIn("1 failed", reply)
+                if "new" in text:
+                    self.assertIn("live queue", reply)
+
+    def test_unaddressed_dispatch(self):
+        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', '{"tools":["jobs"]}']),
+              patch.object(worker,"cluster_read",return_value="live queue") as read,
+              patch.object(worker,"relay",return_value={"accepted":True}) as send):
+            worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
+            read.assert_called_once_with("jobs")
+            self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
+        for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
+            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}','{"tools":["'+tool+'"]}']),
+                  patch.object(worker.personal,"database"), patch.object(worker.secretary,"handle",return_value="data"),
+                  patch.object(worker,"relay",return_value={"accepted":True}) as send):
+                worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
+                self.assertEqual(send.call_args.args[1]["reply"], name + " · data")
+
+    def test_selector_cannot_emit_commands(self):
+        for raw in ["", "[]", '{"agent":"Jane","command":"/schedule 1"}', '{"agent":"/approve"}']:
+            with patch.object(worker, "personal_model", return_value=raw):
+                self.assertIsNone(worker.choose_agent("anything due?"))
+
+    def test_missing_run_and_reversed_project(self):
+        import relay
+        with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),
+              patch.object(production, "profiles", return_value={"ncx-flo":{"host":"ncx"}}),
+              patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(production, "handle", return_value=("Approve?", "token")) as handle,
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            worker.process({"id":1,"lease":"x","prompt":"Austin, please run flo auto for flo-ncx"})
+            result = send.call_args.args[1]
+            self.assertEqual(result["follow"], "Austin /flo ncx-flo auto")
+            self.assertIn("ncx-flo", result["reply"])
+            worker.process({"id":2,"lease":"y","prompt":"/flo flo-ncx run42 auto"})
+            self.assertIn("/flo ncx-flo run42 auto", send.call_args.args[1]["reply"])
+            handle.assert_not_called()
+            command = relay.continue_question("Austin", "/flo ncx-flo auto", "run42")
+            worker.process({"id":3,"lease":"z","prompt":command})
+            self.assertEqual(handle.call_args.args[0], "/flo ncx-flo run42 auto")
+            self.assertEqual(send.call_args.args[1]["approval"], "token")

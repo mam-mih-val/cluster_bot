@@ -155,6 +155,41 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
             self.assertEqual((work / "report").exists(), mode != "only")
             self.assertEqual((work / "fill").exists(), mode == "from-fill")
 
+    def test_waiting_run_recovers_and_tracks_delivery(self):
+        self.automation_setup()
+        self.automate("first")
+        self.tick_until("first", "waiting")
+        (self.root / "accounting").write_text("123_1|COMPLETED|0:0\n")
+        queue = self.root / "squeue"
+        queue.write_text("#!/bin/bash\necho 123\n")
+        queue.chmod(0o700)
+        self.assertEqual(prod.chain_tick(self.ssh), 60)
+        marker = self.root / "output/first/fill/2/.done"
+        marker.unlink()
+        queue.write_text("#!/bin/bash\nexit 0\n")
+        for _ in range(5):
+            self.assertEqual(prod.chain_tick(self.ssh), 60)
+        self.assertIn("missing marker or output for task 2", prod.focused_run()[3])
+        self.assertFalse((self.root / "output/first/CnSn.h16.root").exists())
+        marker.touch()
+        status = self.tick_until("first", "complete")
+        self.assertIn("Verified queue and task outputs", status)
+        self.assertIn("PDF queued", status)
+        prod.report_tick(lambda *_: {"accepted":False})
+        self.assertIn("retrying", prod.focused_run()[-1])
+        prod.report_tick(lambda *_: {"accepted":True})
+        self.assertIn("Telegram accepted", self.request("/flo flo first status")[0])
+        _, token = self.request("/flo flo first resend")
+        self.assertIn("Queued", self.request("/approve " + token)[0])
+        self.assertIn("PDF queued", prod.focused_run()[-1])
+
+    def test_array_without_array_option(self):
+        with patch.object(prod.subprocess, "run", side_effect=[
+                subprocess.CompletedProcess([], 1, ""),
+                subprocess.CompletedProcess([], 0, "123_1|COMPLETED|0:0\n")]) as run:
+            self.assertEqual(prod.array_failures(self.ssh, "123", 1), [])
+            self.assertNotIn("--array", run.call_args.args[0][-1])
+
     def test_auto_accounting(self):
         self.automation_setup()
         self.automate("first")
