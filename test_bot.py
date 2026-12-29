@@ -507,6 +507,34 @@ class TestBot(unittest.TestCase):
                 stub.chmod(0o700)
                 self.assertIn(expected, worker.answer({"prompt": "/n_jobs"}, {}))
 
+    def test_build_log_document(self):
+        self.send(1, "/buildlog bmn ornith-build.S982yGBD")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "/buildlog bmn ornith-build.S982yGBD")
+        base = "/document/" + "b"*32 + "/"
+        filename = "ornith-build.S982yGBD.log"
+        data = b"build error\n"
+        for bad in (b"", b"\xff", b"data\x00", b"x" * (4 * 1024 * 1024 + 1)):
+            self.assertIn(self.client.post(base + filename, content=bad).status_code, (400, 413))
+        self.assertEqual(self.client.post(base + "other.log", content=data).status_code, 400)
+        with patch.dict(os.environ, OWNER_ID="7", BOT_TOKEN="dummy"), patch(
+            "relay.httpx.AsyncClient.post", new_callable=AsyncMock
+        ) as send:
+            send.return_value = relay.httpx.Response(200, json={"ok": True})
+            for _ in range(2):
+                self.assertTrue(self.client.post(base + filename, content=data).json()["accepted"])
+            send.assert_awaited_once()
+            self.assertEqual(send.call_args.kwargs["data"]["chat_id"], "7")
+            self.assertEqual(send.call_args.kwargs["files"]["document"], (filename, data, "text/plain"))
+            self.assertIn("Austin", send.call_args.kwargs["data"]["caption"])
+
+    def test_log_upload_error_does_not_block_notice(self):
+        with (patch.object(worker.production, "report_tick", autospec=True, side_effect=OSError),
+              patch.object(worker.production, "chain_notify") as notify,
+              patch.object(worker.time, "sleep", side_effect=StopIteration),
+              self.assertRaises(StopIteration)):
+            worker.deliver_reports()
+        notify.assert_called_once_with(worker.cluster_notice)
+
     def test_report_document(self):
         route = "/document/" + "a"*32 + "/report.pdf"
         data = b"%PDF-1.4 fake %%EOF"

@@ -165,6 +165,46 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         self.assertIn("FAILED", self.tick_until("first", "failed"))
         self.assertFalse((self.root / "output/first/CnSn.h16.root").exists())
 
+    def test_auto_build_diagnosis(self):
+        self.automation_setup()
+        (self.root / "cmake").write_text(
+            "#!/bin/bash\n"
+            "echo \"/cvmfs/gcc10-opt/bin/cmake: /lib64/libstdc++.so.6: version 'GLIBCXX_3.4.26' not found\" >&2\n"
+            "echo 'gmake: *** [cmake_check_build_system] Error 1' >&2\nexit 1\n")
+        self.automate("first")
+        status = self.tick_until("first", "failed")
+        self.assertIn("libstdc++.so.6 is too old", status)
+        self.assertIn("GLIBCXX_3.4.26", status)
+        self.assertFalse((self.root / "output/first").exists())
+        notices = []
+        prod.chain_notify(lambda _, body: notices.append(body["text"]) or {"accepted": True})
+        self.assertIn("Load the matching GCC", notices[0])
+        sent = []
+        prod.report_tick(lambda url, data: sent.append((url, data)) or {"accepted": True})
+        self.assertRegex(sent[0][0], r"/ornith-build\.[A-Za-z0-9]{8}\.log$")
+        self.assertIn(b"cmake_check_build_system", sent[0][1])
+        prod.report_tick(lambda *_: self.fail("Duplicate build log"))
+
+    def test_build_setup_failure_and_recovery(self):
+        self.automation_setup()
+        setup = self.root / "setup.sh"
+        config = prod.profiles()
+        config["flo"]["setup"] = str(setup)
+        prod.CONFIG.write_text(json.dumps(config))
+        setup.write_text("echo private\nfalse\n")
+        _, token = self.request("/build flo")
+        failure, _ = self.request("/approve " + token)
+        self.assertIn("CMake did not run", failure)
+        self.assertFalse((self.root / "rebuilt").exists())
+        sent = []
+        prod.report_tick(lambda _, data: sent.append(data) or {"accepted": True})
+        self.assertNotIn(b"private", sent[0])
+        setup.write_text("export TOOLCHAIN=loaded\n")
+        (self.root / "cmake").write_text('#!/bin/bash\n[[ $TOOLCHAIN == loaded ]]\n')
+        _, token = self.request("/build flo")
+        self.assertIn("Build succeeded", self.request("/approve " + token)[0])
+        prod.report_tick(lambda *_: self.fail("Successful build sent a log"))
+
     def test_auto_stop(self):
         self.automation_setup()
         self.automate("first")

@@ -40,6 +40,105 @@ class Assistants(unittest.TestCase):
     def run_cmd(self, text):
         return secretary.handle(self.con, text.split(), 42)
 
+    def test_account_selection_and_conflicts(self):
+        number = "00112233445566778899"
+        first = workbook([["Номер счёта", number], *self.rows])
+        question = personal.account_choices(self.con, first)
+        self.assertIn("no saved match", question)
+        self.assertNotIn(number, question)
+        self.assertIn("No accounts", self.run_cmd("/accounts"))
+        with self.assertRaisesRegex(personal.InputError, "Account choice"):
+            personal.import_statement(self.con, first, "RUB", "alfa", choice="existing")
+        personal.import_statement(self.con, first, "RUB", "alfa", choice="new")
+        self.assertNotIn(number.encode(), personal.DB.read_bytes())
+        another = statement_pdf([[["Account number: 0011 2233 4455 6677 8899"],
+                                  ["Date","Description","Amount"],["2026-12-02","Coffee","-3.25"]]])
+        self.assertIn("matches RUB alfa", personal.account_choices(self.con, another))
+        with self.assertRaisesRegex(personal.InputError, "Account number matches"):
+            personal.import_statement(self.con, another, "RUB", "elsewhere")
+        with self.assertRaisesRegex(personal.InputError, "Account choice"):
+            personal.import_statement(self.con, another, "RUB", "alfa", choice="new")
+        second = workbook([["Account No.", "1234567890"], *self.rows])
+        with self.assertRaisesRegex(personal.InputError, "Different account number"):
+            personal.import_statement(self.con, second, "RUB", "alfa")
+        self.assertEqual(self.con.execute("SELECT count(*) FROM imports").fetchone()[0], 1)
+        personal.import_statement(self.con, another, "RUB", "alfa", choice="existing")
+        personal.import_statement(self.con, second, "RUB", "debit-card", choice="new")
+        self.assertIn("matches RUB debit-card", personal.account_choices(self.con, second))
+
+    def test_no_account_guess(self):
+        for label in ("Card number: 1234567890", "Account: ****12345678", "Account: 1234"):
+            raw = workbook([[label], self.rows[0], ["2026-12-02", "Account: 1234567890", 1]])
+            self.assertIn("couldn't verify", personal.account_choices(self.con, raw))
+        raw = workbook([["Счет № 111122223333"], ["Счет № 999988887777"], *self.rows])
+        with self.assertRaisesRegex(personal.InputError, "Several account numbers"):
+            personal.import_statement(self.con, raw, "USD", "bank")
+
+    def test_undo_legacy_statement(self):
+        with self.con:
+            self.con.execute("DROP TABLE entries")
+            self.con.execute(personal.ENTRIES.replace(" AUTOINCREMENT", ""))
+        good = workbook(self.rows[:2])
+        wrong = workbook([self.rows[0], *self.rows[2:]])
+        personal.import_statement(self.con, good, "RUB", "main-alfa")
+        personal.import_statement(self.con, wrong, "RUB", "main-alfa")
+        with self.con:
+            self.con.execute("DELETE FROM import_entries")
+        self.run_cmd("/category 2 groceries")
+        preview = personal.accountant(self.con, ["/undostatement", "RUB", "main-alfa"],
+                                     lambda: {"content": base64.b64encode(wrong)})
+        self.assertIn("Older statements", preview)
+        self.assertIn("Remove 4 transactions", preview)
+        self.assertIn("5 entries", self.run_cmd("/accounts"))
+        confirm = preview.splitlines()[-1]
+        self.assertIn("Removed 4", self.run_cmd(confirm))
+        self.assertIn("Nothing removed", self.run_cmd(confirm))
+        self.assertEqual(self.con.execute("SELECT count(*) FROM entry_sources").fetchone()[0], 0)
+        self.assertIn("1 entries", self.run_cmd("/accounts"))
+        personal.import_statement(self.con, wrong, "RUB", "debit-card")
+        self.assertIn("Entry not found", self.run_cmd("/category 2 housing"))
+        self.assertIn("Across 2 accounts", self.run_cmd("/month 2026-12 RUB"))
+
+    def test_undo_shared_entries(self):
+        first = workbook(self.rows)
+        second = workbook(self.rows[:4])
+        personal.import_statement(self.con, first, "USD", "bank")
+        personal.import_statement(self.con, second, "USD", "bank")
+        with self.assertRaisesRegex(personal.InputError, "No matching file"):
+            personal.import_statement(self.con, first, "USD", "different", undo=True)
+        preview = personal.import_statement(self.con, first, "USD", "bank", undo=True)
+        self.assertIn("3 shared rows kept", preview)
+        self.assertIn("Removed 2", self.run_cmd(preview.splitlines()[-1]))
+        self.assertIn("3 entries", self.run_cmd("/accounts"))
+        self.assertIn("Skipped 3", personal.import_statement(self.con, second, "USD", "bank"))
+
+    def test_clear_account_scoped_and_stale(self):
+        import openpyxl
+        raw = workbook([["Account number: 1234567890"], *self.rows])
+        personal.import_statement(self.con, raw, "USD", "bank")
+        personal.import_statement(self.con, raw, "RUB", "bank")
+        personal.import_statement(self.con, workbook(self.rows), "RUB", "spare")
+        self.run_cmd("/budget 2026-12 RUB 100")
+        self.assertIn("exact nickname", self.run_cmd("/clearaccount RUB bogus"))
+        cmd = "/clearaccount RUB bank"
+        confirm = self.run_cmd(cmd).splitlines()[-1]
+        self.run_cmd("/category 6 transfer")
+        self.assertIn("Account changed", self.run_cmd(confirm))
+        with patch.object(personal.time, "time", return_value=1):
+            confirm = self.run_cmd(cmd).splitlines()[-1]
+        self.assertIn("expired", self.run_cmd(confirm))
+        preview = self.run_cmd(cmd)
+        self.assertIn("ALL transactions", preview)
+        self.assertIn("Removed 5", self.run_cmd(preview.splitlines()[-1]))
+        accounts = self.run_cmd("/accounts")
+        self.assertNotIn("RUB · bank", accounts)
+        self.assertIn("USD · bank", accounts)
+        self.assertIn("RUB · spare", accounts)
+        self.assertIn("Budget 100.00", self.run_cmd("/month 2026-12 RUB"))
+        with closing(openpyxl.load_workbook(personal.DB.with_name("lorry.xlsx"), read_only=True)) as book:
+            self.assertEqual(book["Transactions"].max_row, 11)
+        self.assertIn("Added 5", personal.import_statement(self.con, raw, "RUB", "correct"))
+
     def test_learn_layout(self):
         data = workbook([["Total credits", "500"], ["Total debits", "9.50"],
                          ["When", "Purpose", "Movement", "Balance"],
@@ -488,17 +587,64 @@ class CaptionlessStatements(unittest.TestCase):
     def test_ledger_with_spaces(self):
         self.assertIn("Books open", self.send(r"\lorry")[2])
         self.send(file="one.xlsx")
-        self.assertEqual(self.send("RUB main alfa")[0], "/statement RUB main-alfa")
+        self.assertEqual(self.send("RUB main alfa")[0], "/statement RUB main-alfa existing")
+
+    def test_undo_upload_and_cancellation(self):
+        self.assertIn("preview", self.send("/undostatement RUB main-alfa")[2])
+        self.assertEqual(self.send(file="wrong.pdf"), ("/undostatement RUB main-alfa", "id2", None))
+        self.assertIsNone(self.send("/clearaccount RUB main-alfa", user=8))
+        self.send("/lorry")
+        self.send(file="wrong.pdf")
+        self.send("/cancel")
+        self.assertIsNone(self.send("new RUB checking")[1])
+
+    def test_selection_to_cleanup_through_worker(self):
+        self.enterContext(patch.object(personal, "DB", Path(os.environ["QUEUE_DB"]).with_name("personal.db")))
+        self.enterContext(patch.dict(os.environ, WORKER_TOKEN="secret"))
+        client = TestClient(relay.app, headers={"Authorization":"Bearer secret"})
+        raw = workbook([["Account number", "012345678910"], ["Date","Description","Amount"],
+                        ["2026-12-01","Salary",100]])
+        def post(path, payload):
+            if path == "/statement":
+                return {"content": base64.b64encode(raw)}
+            return client.post(path, json=payload).json()
+        def process():
+            job = client.post("/poll").json()
+            with patch.object(worker, "relay", post):
+                worker.process(job)
+            with closing(relay.db()) as con:
+                return con.execute("SELECT reply FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
+        self.send("/lorry")
+        self.send(file="bank.xlsx")
+        self.assertIn("Where should I import", process())
+        with closing(personal.database()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone()[0], 0)
+        self.send("new RUB checking")
+        self.assertIn("Added 1", process())
+        self.send("/lorry")
+        self.send(file="bank.xlsx")
+        self.assertIn("matches RUB checking", process())
+        self.send("/undostatement RUB checking")
+        self.send(file="bank.xlsx")
+        preview = process()
+        self.assertIn("Preview only", preview)
+        self.send(preview.splitlines()[-1])
+        self.assertIn("Removed 1", process())
+        self.send("/lorry")
+        self.send(file="bank.xlsx")
+        self.assertIn("no saved match", process())
+        self.send("new RUB savings")
+        self.assertIn("Account savings", process())
 
     def test_first_import_and_switch(self):
         self.assertIn("without a caption", self.send("Lorry")[2])
-        self.assertIn("Which ledger", self.send(file="one.pdf")[2])
-        self.assertEqual(self.send("RUB bank1"), ("/statement RUB bank1","id2",None))
+        self.assertEqual(self.send(file="one.pdf"), ("/statement","id2",None))
+        self.assertEqual(self.send("new RUB bank1"), ("/statement RUB bank1 new","id2",None))
         self.assertIsNone(self.send(file="extra.pdf")[1])
         relay.initialize()
-        self.assertIn("RUB bank1", self.send("/lorry")[2])
+        self.assertIn("ask where", self.send("/lorry")[2])
         self.assertIsNone(self.send(file="bad.pdf", user=8))
-        self.assertEqual(self.send(file="two.xlsx"), ("/statement RUB bank1","id7",None))
+        self.assertEqual(self.send(file="two.xlsx"), ("/statement","id7",None))
         self.send("Lorry USD bank2")
         self.assertEqual(self.send(file="three.pdf"), ("/statement USD bank2","id9",None))
 

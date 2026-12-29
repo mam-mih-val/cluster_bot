@@ -121,6 +121,51 @@ class ProductionTest(unittest.TestCase):
         self.assertIn("unconfirmed", self.request("/approve " + token)[0])
         self.assertFalse(marker.exists())
 
+    def test_buildlog_read_and_redaction(self):
+        log = self.repo / "build/ornith-build.S982yGBD"
+        log.parent.mkdir()
+        log.write_bytes(b"token=private\nhttps://user:private@host/path\n" +
+                        b"x\n" * (prod.LOG_LIMIT // 2) +
+                        b"\xff\x1b[31mld: undefined reference to foo\x1b[0m\n")
+        reply, token = self.request("/buildlog bmn " + log.name)
+        self.assertIsNone(token)
+        self.assertIn("Linking failed", reply)
+        self.assertIn("First and last", reply)
+        sent = []
+        prod.report_tick(lambda _, data: sent.append(data) or {"accepted": True})
+        self.assertIn(b"middle of build log omitted", sent[0])
+        self.assertIn(b"undefined reference", sent[0])
+        self.assertNotIn(b"private", sent[0])
+        self.assertNotIn(b"\x1b", sent[0])
+
+    def test_buildlog_path_limits(self):
+        command = "/buildlog bmn "
+        with patch.object(prod.subprocess, "run") as run:
+            for bad in ("../ornith-build.S982yGBD", "CMakeCache.txt", "ornith-build.S982yGBD;id"):
+                with self.assertRaises(prod.PreflightError):
+                    self.request(command + bad)
+            run.assert_not_called()
+        log = self.repo / "build/ornith-build.S982yGBD"
+        log.parent.mkdir()
+        log.symlink_to(self.script)
+        self.assertIn("Could not read", self.request(command + log.name)[0])
+        prod.report_tick(lambda *_: self.fail("Unexpected attachment"))
+
+    def test_build_timeout_with_partial_log(self):
+        log = self.repo / "build/ornith-build.S982yGBD"
+        log.parent.mkdir()
+        log.write_text("Disk quota exceeded\n")
+        real_run = subprocess.run
+        def timeout(args, **kwargs):
+            if kwargs["timeout"] == 540:
+                raise subprocess.TimeoutExpired(args, 540, output=b"build/ornith-build.S982yGBD\n")
+            return real_run(args, **kwargs)
+        profile = prod.settings(prod.profiles(), "bmn", "hpc", "")
+        with patch.object(prod.subprocess, "run", side_effect=timeout):
+            reply = prod.query(["bash", "-c"], profile, "build", "", "snapshot")
+        self.assertIn("Status unknown", reply)
+        self.assertIn("storage quota", reply)
+
     def test_pull_collision(self):
         upstream = self.repo.parent / "upstream"
         self.git("clone", "-q", str(self.repo), str(upstream))

@@ -24,7 +24,6 @@ def initialize():
         con.executescript("""
         CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
-        CREATE TABLE IF NOT EXISTS statement_defaults(owner INTEGER PRIMARY KEY, ledger TEXT);
         CREATE TABLE IF NOT EXISTS statement_wait(owner INTEGER PRIMARY KEY, ledger TEXT, file TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
@@ -97,17 +96,18 @@ def statement_message(con, owner, prompt, document, count):
 
     # Require uppercase currency in free text so ordinary chat cannot select a ledger.
     details = r"([A-Z]{3})\s+([A-Za-z0-9_-]{1,32})"
-    start = re.fullmatch(r"(?i:(?:hey[, ]+)?/?lorry|/statement)[,!]?(?:\s+" + details + ")?", prompt)
+    undo = re.fullmatch(r"/undostatement\s+" + details, prompt)
+    start = undo or re.fullmatch(r"(?i:(?:hey[, ]+)?/?lorry|/statement)[,!]?(?:\s+" + details + ")?", prompt)
     if not document and start:
-        if start[1]:
-            ledger = " ".join(start.groups())
-            con.execute("INSERT OR REPLACE INTO statement_defaults VALUES(?,?)", (owner, ledger))
-        else:
-            saved = con.execute("SELECT ledger FROM statement_defaults WHERE owner=?", (owner,)).fetchone()
-            ledger = saved[0] if saved else None
+        ledger = " ".join(start.groups()) if start[1] else None
+        if undo:
+            ledger = "/undostatement " + ledger
         con.execute("INSERT OR REPLACE INTO statement_wait VALUES(?,?,NULL,?)", (owner, ledger, now+600))
-        hint = (f"I’ll use {ledger}. To switch, send Lorry RUB checking with your currency and account."
-                if ledger else "I’ll ask for the currency and account nickname after the file.")
+        if undo:
+            return (f"Lorry · Send the exact original file for {undo[1]} {undo[2]} without a caption "
+                    "within 10 minutes. I’ll preview the removal first. /cancel to stop."), "", None
+        hint = (f"I’ll use {ledger} for this file only." if ledger else
+                "I’ll check for an account match and ask where to import it.")
         return ("Lorry · Books open. Send one PDF or Excel (.xlsx) without a caption within 10 minutes. "
                 + hint + " /cancel to stop."), "", None
 
@@ -127,23 +127,24 @@ def statement_message(con, owner, prompt, document, count):
                 or document.get("file_size", 0) > 5242880):
             return "Lorry · Attach an .xlsx or .pdf up to 5 MiB.", "", None
         if not ledger:
+            if count >= 25:
+                return "Lorry · Queue full. Try again shortly.", "", None
             con.execute("UPDATE statement_wait SET file=?,expires=? WHERE owner=?", (file_id, now+600, owner))
-            return ("Lorry · Which ledger? Reply with currency and account nickname, e.g. RUB checking. "
-                    "I’ll remember this for next time. Never send your account number."), "", None
+            return None, "/statement", file_id
     elif waiting and waiting[1] and not prompt.startswith("/"):
         # Normalize multi-word replies only while waiting for a ledger.
-        if re.fullmatch(r"[A-Z]{3}\s+[A-Za-z0-9_-]+(?:\s+[A-Za-z0-9_-]+)*", prompt):
-            prompt = prompt[:3] + " " + "-".join(prompt.split()[1:])
-        if not re.fullmatch(details, prompt):
-            return "Lorry · Use a three-letter currency in capitals and a nickname, e.g. RUB checking. Or /cancel.", "", None
-        ledger, file_id = " ".join(prompt.split()), waiting[1]
-        con.execute("INSERT OR REPLACE INTO statement_defaults VALUES(?,?)", (owner, ledger))
+        choice = "new" if prompt.lower().startswith("new ") else "existing"
+        words = prompt.split()[1:] if choice == "new" else prompt.split()
+        ledger = words[0] + " " + "-".join(words[1:])
+        if not re.fullmatch(details, ledger):
+            return "Lorry · Reply RUB checking for an existing account or new RUB savings. Or /cancel.", "", None
+        ledger, file_id = ledger + " " + choice, waiting[1]
     else:
         return None
     if count >= 25:
         return "Lorry · Queue full. Try again shortly.", "", None
     con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
-    return None, "/statement " + ledger, file_id
+    return None, ledger if ledger.startswith("/undostatement ") else "/statement " + ledger, file_id
 
 
 def ingest(update, owner):
@@ -197,7 +198,7 @@ def ingest(update, owner):
                 answer, approval = update_command(con, prompt, callback)
 
             elif prompt in ("/start", "/help"):
-                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /buildlog NAME ornith-build.XXXXXXXX /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -224,6 +225,7 @@ def ingest(update, owner):
                 "/gitstatus",
                 "/pull",
                 "/build",
+                "/buildlog",
                 "/submit",
                 "/unhealthy",
                 "/flo",
@@ -498,16 +500,30 @@ document_lock = asyncio.Lock()
 async def document(token: str, filename: str, request: Request,
                    authorization: str = Header("")):
     authorize(authorization)
+    log = re.fullmatch(r"ornith-build\.[A-Za-z0-9]{8}\.log", filename)
     if not (re.fullmatch("[a-f0-9]{32}", token)
-            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename)):
+            and (log or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename))):
         raise HTTPException(400, "Invalid document metadata")
+    limit = (4 if log else 20) * 1024 * 1024
     data = bytearray()
     async for chunk in request.stream():
-        if len(data) + len(chunk) > 20 * 1024 * 1024:
-            raise HTTPException(413, "PDF too large")
+        if len(data) + len(chunk) > limit:
+            raise HTTPException(413, "Document too large")
         data.extend(chunk)
-    if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
-        raise HTTPException(400, "Invalid PDF")
+    if log:
+        try:
+            if not data.decode("utf-8").strip() or b"\0" in data:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid text log") from None
+        mime = "text/plain"
+        caption = "Austin · CMake build log"
+    else:
+        if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
+            raise HTTPException(400, "Invalid PDF")
+        mime = "application/pdf"
+        caption = ("Lorry · Your monthly spending breakdown." if filename.startswith("lorry-")
+                   else "Austin · Report ready. That’s the paperwork sorted.")
     async with document_lock:
         with closing(db()) as con:
             if con.execute("SELECT 1 FROM documents WHERE token=?", (token,)).fetchone():
@@ -516,13 +532,11 @@ async def document(token: str, filename: str, request: Request,
             try:
                 async with httpx.AsyncClient(timeout=100) as client:
                     response = await client.post(
-                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": (
-                            "Lorry · Your monthly spending breakdown." if filename.startswith("lorry-")
-                            else "Austin · Report ready. That’s the paperwork sorted.")},
-                        files={"document": (filename, bytes(data), "application/pdf")},
+                        url, data={"chat_id": os.environ["OWNER_ID"], "caption": caption},
+                        files={"document": (filename, bytes(data), mime)},
                     )
                 if not response.is_success or not response.json().get("ok"):
-                    raise HTTPException(502, "Telegram rejected report")
+                    raise HTTPException(502, "Telegram rejected document")
             except (httpx.HTTPError, ValueError):
                 raise HTTPException(502, "Telegram upload failed") from None
             con.execute("INSERT INTO documents VALUES(?)", (token,))

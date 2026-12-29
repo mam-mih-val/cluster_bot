@@ -25,12 +25,15 @@ opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def post(url, data, token=None):
-    pdf = isinstance(data, bytes)
-    headers = {"Content-Type": "application/pdf" if pdf else "application/json"}
+    document = isinstance(data, bytes)
+    mime = "application/json"
+    if document:
+        mime = "text/plain; charset=utf-8" if url.endswith(".log") else "application/pdf"
+    headers = {"Content-Type": mime}
     if token:
         headers["Authorization"] = "Bearer " + token
-    req = urllib.request.Request(url, data if pdf else json.dumps(data).encode(), headers)
-    with opener.open(req, timeout=150 if pdf else 15 if token else 360) as response:
+    req = urllib.request.Request(url, data if document else json.dumps(data).encode(), headers)
+    with opener.open(req, timeout=150 if document else 15 if token else 360) as response:
         return json.load(response)
 
 
@@ -729,7 +732,7 @@ def process(job):
             data = None
             try:
                 with personal.closing(personal.database()) as con:
-                    if words[0] == "/statement":
+                    if words[0] in ("/statement", "/undostatement"):
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
                             lambda labels: lorry.categorize(labels, personal_model), personal_model)
@@ -806,11 +809,12 @@ def process(job):
 
 def deliver_reports():
     while True:
-        try:
-            production.report_tick(relay)
-            production.chain_notify(cluster_notice)
-        except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
-            print("Report retry", type(exc).__name__, flush=True)
+        # A rejected attachment must not suppress the failure diagnosis.
+        for tick, send in ((production.chain_notify, cluster_notice), (production.report_tick, relay)):
+            try:
+                tick(send)
+            except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
+                print("Delivery retry", tick.__name__, type(exc).__name__, flush=True)
         time.sleep(10)
 
 

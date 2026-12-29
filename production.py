@@ -17,7 +17,7 @@ CONFIG = Path.home() / ".config/ornith/projects.json"
 DB = Path.home() / ".local/share/ornith/approvals.db"
 NAME = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}"
 PATH = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*"
-ACTIONS = {"/flo", "/report", "/merge", "/projects", "/gitstatus", "/pull", "/build", "/submit", "/approve", "/reject"}
+ACTIONS = {"/flo", "/report", "/merge", "/projects", "/gitstatus", "/pull", "/build", "/buildlog", "/submit", "/approve", "/reject"}
 
 
 class PreflightError(ValueError):
@@ -274,15 +274,20 @@ if [[ $3 == pull ]]; then
     git merge --ff-only --no-overwrite-ignore --quiet "$target" >&2 || exit 17
     git rev-parse HEAD
 elif [[ $3 == build ]]; then
+    ornith_build_log=$(mktemp build/ornith-build.XXXXXXXX)
+    readonly ornith_build_log
+    echo "$ornith_build_log"
     if [[ -n $7 ]]; then
+        # Keep setup output private, including any shell tracing.
+        echo "Ornith: setup did not complete before CMake started." > "$ornith_build_log"
+        trap 'exit 18' EXIT
         set +u
         source "$7" >&2
         set -euo pipefail
         cd -- "$1"
+        trap - EXIT
     fi
-    log=$(mktemp build/ornith-build.XXXXXXXX)
-    echo "$log"
-    cmake --build build -- -j4 > "$log" 2>&1 || exit 18
+    cmake --build build -- -j4 > "$ornith_build_log" 2>&1 || exit 18
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
@@ -293,6 +298,90 @@ else
     fi
 fi
 """
+
+
+BUILD_LOG = r"ornith-build\.[A-Za-z0-9]{8}"
+BUILD_LOG_NOTICE = "Failed build logs go to Telegram (up to 1 MiB)."
+LOG_LIMIT = 1024 * 1024
+READ_BUILD_LOG = r"""
+set -euo pipefail
+cd -P -- "$1"
+[[ $PWD == "$1" && ! -L build && -d build ]]
+file=build/$2
+[[ -f $file && ! -L $file && -O $file && $(stat -c %h -- "$file") == 1 ]]
+size=$(stat -c %s -- "$file")
+echo "$size"
+if (( size > $3 )); then
+    head -c "$(($3 / 2))" -- "$file"
+    printf '\n[... middle of build log omitted ...]\n'
+    tail -c "$(($3 / 2))" -- "$file"
+else
+    head -c "$3" -- "$file"
+fi
+"""
+
+
+def diagnose_build(text):
+    """Treat build output as data. Prefer the root error over Make's exit code."""
+    rules = [
+        (r"(?:GLIBCXX|CXXABI)_[\d.]+.{0,40}not found",
+         "The loaded libstdc++.so.6 is too old for this toolchain. Load the matching GCC "
+         "runtime, CMake and ROOT in the project's Bash setup. Austin skips .zshrc."),
+        (r"Ornith: setup did not complete",
+         "Check the setup script in non-interactive Bash. CMake did not run."),
+        (r"disk quota exceeded|no space left on device",
+         "Check disk space and your storage quota on the build filesystem."),
+        (r"killed signal terminated program|out of memory",
+         "The compiler may have run out of memory. Check memory limits and build parallelism."),
+        (r"undefined reference|cannot find -l",
+         "Linking failed. Check the library versions and link paths in the CMake configuration."),
+        (r"error while loading shared libraries",
+         "Check the runtime library paths exported by the project's setup script."),
+        (r"fatal error: .{0,1024}no such file or directory",
+         "A required file is missing. Check installed dependencies and include paths."),
+        (r"cmake: command not found|unknown argument -j",
+         "Check the CMake version and PATH in the project's Bash setup."),
+        (r"cmake error", "CMake reported a configuration error. Check the cache and dependencies."),
+        (r"\berror:", "Check the first compiler diagnostic and its source location."),
+    ]
+    for pattern, hint in rules:
+        match = re.search(pattern, text, re.I)
+        if match:
+            start = text.rfind("\n", 0, match.start()) + 1
+            line = text[max(start, match.start() - 180):match.end() + 180].partition("\n")[0]
+            return f"{hint}\nLog excerpt · {line.strip()[:420]}"
+    return "I found no specific cause in the available output. Check the log for the first failed command."
+
+
+def build_log(ssh, root, filename):
+    if not re.fullmatch(BUILD_LOG, filename):
+        raise PreflightError("Use the exact ornith-build.XXXXXXXX filename.")
+    cmd = ["bash", "-c", READ_BUILD_LOG, "ornith", root, filename, str(LOG_LIMIT)]
+    try:
+        run = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired):
+        return "Could not retrieve the build log over SSH."
+    size, _, raw = run.stdout.partition(b"\n")
+    if run.returncode or not re.fullmatch(rb"[0-9]{1,20}", size):
+        return "Could not read the build log. Check the filename, ownership and SSH access."
+    if not raw:
+        return "The build log is empty."
+    text = raw.decode("utf-8", errors="replace")
+    text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]|[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    text = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[hidden]@", text)
+    text = re.sub(r"(?im)^.*(?:authorization:|(?:password|token|secret|api_key)\s*[:=]).*$",
+                  "[sensitive line removed]", text)
+    if not text.strip():
+        return "No readable text in the build log."
+    diagnosis = diagnose_build(text)
+    try:
+        with closing(report_database()) as con:
+            con.execute("INSERT INTO report_outbox VALUES(?,?,?)",
+                        (secrets.token_hex(16), filename + ".log", text.encode()))
+    except (OSError, sqlite3.Error):
+        return diagnosis + "\nCould not queue the log. Check worker storage."
+    label = "First and last 512 KiB" if int(size) > LOG_LIMIT else "Build log"
+    return f"{diagnosis}\n{label} queued for Telegram."
 
 
 def query(ssh, p, action, out, snapshot="", exclude=""):
@@ -313,17 +402,26 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
         run = subprocess.run(
             [*ssh, shlex.join(args)],
             capture_output=True,
-            text=True,
+            encoding="utf-8", errors="replace",
             timeout=540 if action == "build" and snapshot else 45,
             check=False,
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired as exc:
+        if action == "build" and snapshot:
+            log = (exc.stdout or b"").decode(errors="replace").strip()
+            if re.fullmatch("build/" + BUILD_LOG, log):
+                return (f"Build timed out. Status unknown. Log: {p['directory']}/{log}\n"
+                        + build_log(ssh, p["directory"], log.split("/")[1]))
+        return None
+    except OSError:
         return None
     if action == "build" and snapshot:
         log = run.stdout.strip()
-        if run.returncode in (0, 18) and re.fullmatch(r"build/ornith-build\.[a-zA-Z0-9]{8}", log):
-            status = "Build failed" if run.returncode else "Build succeeded"
-            return f"{status}. Log: {p['directory']}/{log}"
+        if run.returncode in (0, 18) and re.fullmatch("build/" + BUILD_LOG, log):
+            path = f"{p['directory']}/{log}"
+            if run.returncode:
+                return f"Build failed. Log: {path}\n" + build_log(ssh, p["directory"], log.split("/")[1])
+            return f"Build succeeded. Log: {path}"
         return None
     if run.returncode:
         if run.returncode == 17:
@@ -599,6 +697,11 @@ def handle(prompt, host, ssh):
         return flo_handle(ssh, words[1:])
     elif action == "report":
         return report_handle(ssh, words[1:])
+    elif action == "buildlog":
+        if len(words) != 3 or not re.fullmatch(NAME, words[1]):
+            raise PreflightError("Use /buildlog PROJECT ornith-build.XXXXXXXX")
+        root = settings(profiles(), words[1], host, "")["directory"]
+        return build_log(ssh, root, words[2]), None
     elif action == "merge":
         if len(words) == 3:
             return recent_merges(ssh, words[1:]), None
@@ -678,7 +781,7 @@ def handle(prompt, host, ssh):
             return "Exclusion preview too long. No submission.", None
     elif action == "build":
         text += (f"cmake --build build -- -j4 via SSH\nSetup {p['setup'] or 'none'}\n"
-                 f"Cache and setup SHA256 {target}\nApprove only trusted build files.")
+                 f"Cache and setup SHA256 {target}\n{BUILD_LOG_NOTICE}\nApprove only trusted build files.")
     else:
         if head == target:
             return "Already up to date.", None
@@ -966,7 +1069,9 @@ def queue_pdf(token, pdf, data, log):
 
 def report_tick(relay):
     with closing(report_database()) as con:
-        row = con.execute("SELECT * FROM report_outbox ORDER BY rowid LIMIT 1").fetchone()
+        # An older relay can reject logs during an upgrade. Keep PDFs moving.
+        row = con.execute("""SELECT * FROM report_outbox
+            ORDER BY filename LIKE '%.log', rowid LIMIT 1""").fetchone()
         if row:
             token, filename, data = row
             if relay(f"/document/{token}/{filename}", data).get("accepted"):
@@ -1322,7 +1427,7 @@ def chain_request(ssh, args, approved=None):
         return f"Queued {name}/{run}. Check /flo {name} {run} status", None
     descriptions = {
         "pull": f"Fast-forward origin/{branch} · {head} → {target}",
-        "build": "cmake --build build -- -j4",
+        "build": f"cmake --build build -- -j4\n{BUILD_LOG_NOTICE}",
         "seed": f"Copy output/{source}/" + ("fill tasks" if mode == "from-fill" else "CnSn.h16.root"),
         "fill": f"sbatch fill 1–{count}",
         "calibrate": "SSH hadd -j 32 → CnSn.h16.root",

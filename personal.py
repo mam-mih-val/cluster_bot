@@ -6,12 +6,15 @@ from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 import base64
+import hmac
 import io
 import json
 import os
 from pathlib import Path
 import re
+import secrets
 import sqlite3
+import time
 import zipfile
 
 import lorry
@@ -19,17 +22,20 @@ from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
 FINANCE = {"/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
+           "/undostatement", "/clearaccount", "/confirmcleanup",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
             "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/dismiss"}
 HELP = """Books open. Let’s see where every last penny went.
-Send Lorry USD checking, then attach a PDF or .xlsx without a caption.
+Send /lorry, attach a PDF or .xlsx and choose an existing or new account.
 Use your currency and an account nickname. Telegram receives the entire file.
 /month 2026-12 USD · combined monthly totals and savings ideas
 /forecast RUB · bills, necessities and estimated free money
 /recurring · review unclear recurring charges
 /classify 42 utilities bill · remember a recurring expense
 /accounts · list accounts and statement coverage
+/undostatement RUB checking · send the original file to undo one import
+/clearaccount RUB checking · preview removing all transactions in one account
 /transfer 17 29 · exclude both sides of a transfer
 /ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
@@ -61,16 +67,27 @@ class InputError(ValueError):
     pass
 
 
+ENTRIES = """CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT UNIQUE, day TEXT, currency TEXT, account TEXT, description TEXT,
+    cents INTEGER, category TEXT)"""
+
+
 def database():
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     con = sqlite3.connect(DB, timeout=10)
     os.chmod(DB, 0o600)
     con.row_factory = sqlite3.Row
+    con.execute(ENTRIES)
     con.executescript("""
-        CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, fingerprint TEXT UNIQUE,
-            day TEXT, currency TEXT, account TEXT, description TEXT, cents INTEGER, category TEXT);
         CREATE TABLE IF NOT EXISTS imports(currency TEXT, digest TEXT, account TEXT,
             PRIMARY KEY(currency,digest));
+        CREATE TABLE IF NOT EXISTS import_entries(currency TEXT, digest TEXT, entry_id INTEGER,
+            PRIMARY KEY(currency,digest,entry_id));
+        CREATE TABLE IF NOT EXISTS account_key(id INTEGER PRIMARY KEY, key BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS account_numbers(currency TEXT, digest TEXT, signature BLOB,
+            PRIMARY KEY(currency,digest));
+        CREATE TABLE IF NOT EXISTS ledger_cleanup(token TEXT PRIMARY KEY, expires INTEGER,
+            currency TEXT, account TEXT, digest TEXT, entry_ids TEXT, snapshot TEXT);
         CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
             PRIMARY KEY(month,currency));
         CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
@@ -256,7 +273,7 @@ def excel_value(value):
     return value
 
 
-def workbook_rows(raw, currency=None, layout=None):
+def open_workbook(raw):
     try:
         import defusedxml
         import openpyxl
@@ -265,8 +282,11 @@ def workbook_rows(raw, currency=None, layout=None):
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         if sum(f.file_size for f in archive.infolist()) > 32 * 1024 * 1024:
             raise InputError("Expanded workbook exceeds 32 MiB.")
-    with closing(openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False,
-                                       keep_links=False)) as book:
+    return openpyxl.load_workbook(io.BytesIO(raw), read_only=True, data_only=False, keep_links=False)
+
+
+def workbook_rows(raw, currency=None, layout=None):
+    with closing(open_workbook(raw)) as book:
         if book.sheetnames == ["Monthly budget", "Accounts", "Transactions"]:
             raise InputError("This is Lorry’s combined workbook. Upload the bank statement instead.")
         found = False
@@ -644,12 +664,188 @@ def refresh_ledger(con):
     return "Updated lorry.xlsx on the worker."
 
 
-def import_statement(con, raw, currency, account, suggest=None, ask=None):
+ACCOUNT_LABEL = re.compile(
+    r"^(?:(?:bank )?account(?: number| no\.?)?|номер сч[её]та|сч[её]т(?: клиента)?|выписка по сч[её]ту)"
+    r"(?:\s*[:№#]|\s+|$)[\s:№#-]*(.*)$", re.I)
+
+
+def account_headers(raw):
+    """Only inspect the statement header. A payee or card is not the account owner."""
+    if raw.startswith(b"%PDF-"):
+        try:
+            import pdfplumber
+            with pdfplumber.open(io.BytesIO(raw)) as pdf:
+                if not 1 <= len(pdf.pages) <= 100:
+                    raise InputError("Use a PDF with 1 to 100 pages.")
+                for page in pdf.pages:
+                    header = []
+                    for line in page.extract_text().splitlines()[:50]:
+                        if re.match(r"^(?:date\s+description|дата\s+операции|\d{2}[.]\d{2}[.]|\d{4}-\d{2}-)", line.strip(), re.I):
+                            break
+                        header.append(line)
+                    yield header
+                    page.close()
+        except ImportError:
+            raise InputError("Run enable-personal.sh on the PC to install PDF support.")
+        except InputError:
+            raise
+        except Exception:
+            raise InputError("Cannot read PDF. Use an unlocked PDF with selectable text.") from None
+    else:
+        with closing(open_workbook(raw)) as book:
+            for sheet in book.worksheets:
+                if sheet.sheet_state != "visible":
+                    continue
+                header = []
+                for row in sheet.iter_rows(max_row=50, max_col=80, values_only=True):
+                    if "date" in excel_columns(row, None) or dated(row):
+                        break
+                    # Long numeric Excel cells may have lost digits or leading zeros.
+                    header.append(" ".join(str(v) if isinstance(v, str) or
+                                           (type(v) is int and 0 <= v < 10**15) else "?"
+                                           for v in row if v is not None))
+                yield header
+
+
+def account_signature(con, raw):
+    numbers = set()
+    for lines in account_headers(raw):
+        for i, line in enumerate(lines):
+            match = ACCOUNT_LABEL.fullmatch(" ".join(line.split()))
+            if not match:
+                continue
+            value = match[1] or (lines[i+1] if i+1 < len(lines) else "")
+            number = re.sub(r"[\s-]", "", value)
+            if re.fullmatch("[0-9]{8,34}", number):
+                numbers.add(number)
+    if len(numbers) > 1:
+        raise InputError("Several account numbers found. Split the statement by account.")
+    if not numbers:
+        return None
+    with con:
+        con.execute("INSERT OR IGNORE INTO account_key VALUES(1,randomblob(32))")
+        key = con.execute("SELECT key FROM account_key WHERE id=1").fetchone()[0]
+    return hmac.digest(key, numbers.pop().encode("ascii"), "sha256")
+
+
+def account_choices(con, raw):
+    signature = account_signature(con, raw)
+    accounts = [f"{c} {a}" for c, a in con.execute(
+        "SELECT DISTINCT currency,account FROM entries ORDER BY currency,account")]
+    matches = [f"{c} {a}" for c, a in con.execute("""SELECT DISTINCT currency,account
+        FROM imports JOIN account_numbers USING(currency,digest) WHERE signature=?""", (signature,))]
+    if matches:
+        hint = "Account number matches " + ", ".join(matches)
+    elif signature:
+        hint = "This account number has no saved match."
+    else:
+        hint = "I couldn't verify a full account number."
+    previous = con.execute("SELECT currency,account FROM imports WHERE digest=? LIMIT 1",
+                           (sha256(raw).hexdigest(),)).fetchone()
+    if previous:
+        c, a = previous
+        hint += (f"\nThis file is already in {c} {a}. If that's wrong, send "
+                 f"/undostatement {c} {a} and attach the file again.")
+    existing = ", ".join(accounts)[:2800] or "None yet"
+    return (f"{hint[:700]}\nWhere should I import this statement?\nExisting accounts · {existing}\n"
+            "Reply with an existing currency and nickname, or type new RUB savings to create one. "
+            "Use your own currency and nickname. Never send an account number. /cancel to stop.")
+
+
+def cleanup_state(con, currency, account):
+    """Include shared rows and import history in the confirmation check."""
+    state = sha256()
+    entries = {}
+    for row in con.execute("""SELECT * FROM entries WHERE currency=? AND account=? ORDER BY id""",
+                           (currency, account)):
+        entries[row["id"]] = row
+        state.update(json.dumps(tuple(row)).encode())
+    files = {}
+    for digest, entry, signature in con.execute("""SELECT i.digest,e.entry_id,hex(n.signature) FROM imports i
+            LEFT JOIN import_entries e USING(currency,digest)
+            LEFT JOIN account_numbers n USING(currency,digest)
+            WHERE i.currency=? AND i.account=? ORDER BY i.digest,e.entry_id""", (currency, account)):
+        state.update(json.dumps([digest, entry, signature]).encode())
+        ids = files.setdefault(digest, set())
+        if entry is not None:
+            ids.add(entry)
+    return entries, files, state.hexdigest()
+
+
+def preview_cleanup(con, currency, account, digest=None, matched=None):
+    entries, files, snapshot = cleanup_state(con, currency, account)
+    if not entries and not files:
+        return f"No records for {currency} {account}. Check /accounts for the exact nickname."
+    warning = ""
+    if digest is None:
+        selected = set(entries)
+        scope = f"ALL transactions and {len(files)} statement records"
+    else:
+        if digest not in files or not matched or (files[digest] and matched != files[digest]):
+            raise InputError("This file does not match the saved import. Nothing removed.")
+        selected = matched.copy()
+        for other, ids in files.items():
+            if other != digest:
+                selected.difference_update(ids)
+                if not ids:
+                    warning = ("Older statements may share identical transactions. To protect those rows, "
+                               "re-import the other original files to this account before requesting a new preview.\n")
+        scope = f"One statement · {len(matched)} matched · {len(matched)-len(selected)} shared rows kept"
+    rows = [entries[i] for i in selected]
+    details = ""
+    if rows:
+        days = [r["day"] for r in rows]
+        credits = sum(max(0, r["cents"]) for r in rows)
+        debits = sum(max(0, -r["cents"]) for r in rows)
+        details = f"{min(days)} to {max(days)} · credits {fmt(credits)} · debits {fmt(debits)}\n"
+    token = secrets.token_hex(8)
+    con.execute("DELETE FROM ledger_cleanup")
+    con.execute("INSERT INTO ledger_cleanup VALUES(?,?,?,?,?,?,?)",
+                (token, int(time.time()) + 600, currency, account, digest, json.dumps(sorted(selected)), snapshot))
+    return (f"Preview only · {currency} {account}\n{scope}\n"
+            f"Remove {len(rows)} transactions. {len(entries)-len(rows)} will remain.\n{details}"
+            f"{warning}Budgets and saved rules stay. To confirm within 10 minutes, send\n/confirmcleanup {token}")
+
+
+def confirm_cleanup(con, token):
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        plan = con.execute("DELETE FROM ledger_cleanup WHERE token=? RETURNING *", (token,)).fetchone()
+        if not plan or plan["expires"] <= time.time():
+            return "Invalid or expired confirmation. Nothing removed. Request a new preview."
+        currency, account, digest = plan["currency"], plan["account"], plan["digest"]
+        if cleanup_state(con, currency, account)[2] != plan["snapshot"]:
+            return "Account changed since the preview. Nothing removed. Request a new preview."
+        # Older databases used reusable row IDs. A reply to an old /classify
+        # question must never apply to a new transaction after a deletion.
+        schema = con.execute("SELECT sql FROM sqlite_master WHERE name='entries'").fetchone()[0]
+        if "AUTOINCREMENT" not in schema.upper():
+            con.execute("ALTER TABLE entries RENAME TO old_entries")
+            con.execute(ENTRIES)
+            con.execute("INSERT INTO entries SELECT * FROM old_entries")
+            con.execute("DROP TABLE old_entries")
+        ids = plan["entry_ids"]
+        con.execute("DELETE FROM entry_sources WHERE entry_id IN (SELECT value FROM json_each(?))", (ids,))
+        removed = con.execute("""DELETE FROM entries WHERE currency=? AND account=?
+            AND id IN (SELECT value FROM json_each(?))""", (currency, account, ids)).rowcount
+        files = con.execute("""DELETE FROM imports WHERE currency=? AND account=?
+            AND (? IS NULL OR digest=?) RETURNING digest""", (currency, account, digest, digest)).fetchall()
+        con.executemany("DELETE FROM import_entries WHERE currency=? AND digest=?",
+                        ((currency, row[0]) for row in files))
+        con.executemany("DELETE FROM account_numbers WHERE currency=? AND digest=?",
+                        ((currency, row[0]) for row in files))
+    return (f"Removed {removed} transactions and {len(files)} statement records from {currency} {account}. "
+            f"{refresh_ledger(con)}\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
+
+
+def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None):
     if not re.fullmatch("[A-Z]{3}", currency) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", account):
         raise InputError(HELP)
     if len(raw) > 5 * 1024 * 1024:
         raise InputError("Maximum statement size is 5 MiB.")
-    layout = StatementLayout(con, account, currency, ask)
+    digest = sha256(raw).hexdigest()
+    signature = None if undo else account_signature(con, raw)
+    layout = StatementLayout(con, account, currency, None if undo else ask)
     rows = (pdf_rows(raw, currency, layout) if raw.startswith(b"%PDF-")
             else workbook_rows(raw, currency, layout))
     duplicates = Counter()
@@ -657,7 +853,27 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
     inserted = total = holds = 0
     unknown = {}
     saved = lorry.merchant_rules(con, currency)
+    matched = set()
     with con:
+        if not con.in_transaction:
+            con.execute("BEGIN IMMEDIATE")
+        if undo:
+            if not con.execute("SELECT 1 FROM imports WHERE currency=? AND account=? AND digest=?",
+                               (currency, account, digest)).fetchone():
+                raise InputError(f"No matching file in {currency} {account}. Send the exact original file. Nothing removed.")
+        if choice:
+            exists = con.execute("SELECT 1 FROM entries WHERE currency=? AND account=? LIMIT 1",
+                                 (currency, account)).fetchone()
+            if bool(exists) != (choice == "existing"):
+                raise InputError("Account choice does not match /accounts. Nothing imported. Restart with /lorry.")
+        if signature:
+            for nickname, known in con.execute("""SELECT DISTINCT account,signature FROM imports
+                    JOIN account_numbers USING(currency,digest) WHERE currency=?""", (currency,)):
+                if known == signature and nickname != account:
+                    raise InputError(f"Account number matches {currency} {nickname}. Nothing imported into {account}.")
+                if nickname == account and known != signature:
+                    raise InputError(f"Different account number from {currency} {account}. Nothing imported. "
+                                     "Send /lorry and choose a different account.")
         for num, row in rows:
             try:
                 try:
@@ -690,6 +906,15 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
                 duplicates[tuple(key)] += 1
                 key.append(duplicates[tuple(key)])
             fingerprint = sha256(json.dumps(key).encode()).hexdigest()
+            if undo:
+                # Reconstruct pre-upgrade file membership without guessing from dates.
+                existing = con.execute("""SELECT id FROM entries WHERE fingerprint=? AND currency=?
+                    AND account=? AND day=? AND description=? AND cents=?""",
+                    (fingerprint, currency, account, day, desc, amount)).fetchone()
+                if not existing:
+                    raise InputError("A statement row differs from the ledger. Nothing removed.")
+                matched.add(existing[0])
+                continue
             category = classify(str(row.get("category", "")) + " " + desc, amount)
             rule = saved.get((account, lorry.merchant(desc))) if amount < 0 else None
             if rule:
@@ -698,6 +923,9 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
                 (fingerprint,day,currency,account,description,cents,category) VALUES(?,?,?,?,?,?,?)""",
                 (fingerprint, day, currency, account, desc, amount, category))
             inserted += result.rowcount
+            # Record duplicates too, so undoing one file preserves overlapping imports.
+            con.execute("""INSERT OR IGNORE INTO import_entries
+                SELECT ?,?,id FROM entries WHERE fingerprint=?""", (currency, digest, fingerprint))
             if suggest and not rule and result.rowcount and category == "other" and amount < 0:
                 merchant_name = lorry.merchant(desc) if "место совершения операции:" in desc.casefold() else desc
                 label = re.sub(r"\d+", "#", merchant_name)[:64]
@@ -706,14 +934,18 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None):
             holds += str(row.get("posting")).strip().upper() == "HOLD"
             months.add(day[:7])
             total += 1
+        if undo:
+            return preview_cleanup(con, currency, account, digest, matched)
         if not total:
             raise InputError("No transactions found.")
-        digest = sha256(raw).hexdigest()
         con.execute("INSERT OR IGNORE INTO imports VALUES(?,?,?)", (currency, digest, account))
         original = con.execute("SELECT account FROM imports WHERE currency=? AND digest=?",
                                (currency, digest)).fetchone()[0]
         if original != account:
-            raise InputError(f"File already imported for {original}. No rows added to {account}.")
+            raise InputError(f"File already imported for {original}. No rows added to {account}. "
+                             f"To undo that import, send /undostatement {currency} {original} and resend this file.")
+        if signature:
+            con.execute("INSERT OR IGNORE INTO account_numbers VALUES(?,?,?)", (currency, digest, signature))
         con.executemany("INSERT OR IGNORE INTO statement_layouts VALUES(?,?)", layout.pending.items())
     if unknown:
         guesses = suggest(list(unknown))
@@ -813,6 +1045,15 @@ def summary(con, month, currency, compact=False):
 
 def accountant(con, args, fetch, suggest=None, ask=None):
     cmd, *parts = args
+    if cmd == "/clearaccount":
+        if (len(parts) != 2 or not re.fullmatch("[A-Z]{3}", parts[0].upper())
+                or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", parts[1])):
+            return "Use /clearaccount RUB checking. See /accounts for exact nicknames."
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            return preview_cleanup(con, parts[0].upper(), parts[1])
+    if cmd == "/confirmcleanup" and len(parts) == 1:
+        return confirm_cleanup(con, parts[0])
     if cmd == "/recurring" and len(parts) <= 1:
         return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
     if cmd == "/forecast":
@@ -862,13 +1103,19 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             con.execute("UPDATE entries SET category='transfer' WHERE id IN (?,?)", parts)
             con.executemany("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", [(i,) for i in parts])
         return "Both entries excluded from income and spending. " + refresh_ledger(con)
-    if cmd == "/statement" and len(parts) == 2:
+    if cmd in ("/statement", "/undostatement"):
+        if not (len(parts) == 2 or (cmd == "/statement" and
+                (not parts or (len(parts) == 3 and parts[2] in ("new", "existing"))))):
+            return "Send /undostatement RUB checking or /lorry, then attach one file."
         try:
             raw = base64.b64decode(fetch()["content"], validate=True)
         except (OSError, KeyError, ValueError, TypeError):
             raise InputError("Statement download failed. Send /lorry and attach the file again.")
         try:
-            return import_statement(con, raw, parts[0].upper(), parts[1], suggest, ask)
+            if not parts:
+                return account_choices(con, raw)
+            return import_statement(con, raw, parts[0].upper(), parts[1], suggest, ask,
+                                    undo=cmd == "/undostatement", choice=parts[2] if len(parts) == 3 else None)
         except InputError:
             raise
         except zipfile.BadZipFile:

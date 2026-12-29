@@ -359,19 +359,27 @@ To import in Telegram without a caption, follow these steps.
 
 1. Send `Lorry` or `/lorry` in your private bot chat.
 2. Send one PDF or Excel document within ten minutes. Leave the caption empty.
-3. On first use, reply with the currency and an account nickname, for example
-   `RUB checking`. Use uppercase currency letters. Do not send an account number.
-   The relay remembers this setting and displays it before the next upload.
+3. Lorry checks for an account number and lists the accounts on the worker.
+   Reply within ten minutes. Send `RUB checking` to use that existing account
+   or `new RUB savings` to create one. Use your currency and a nickname.
+   Never type your bank account number into chat.
 
-For another bank, send `Lorry RUB savings` before the file. This changes
-the saved setting. You can also start this way on first use. Repeat the
-prompt for each file. Use `/cancel` to clear the pending upload and queue.
-The original document caption `/statement USD checking` still works for a
-single import without changing the saved setting.
+Plain `/lorry` asks every time. To choose the destination in advance, send
+`Lorry RUB savings` before the file or use the caption `/statement USD checking`.
+These shortcuts select or create that account for one file. Use `/cancel` to
+clear the pending upload and queue.
 
-The relay downloads the file when the worker
-requests it. It holds the file in memory and clears its queued file ID
-after the worker returns a result. Telegram may retain the original file.
+Lorry checks for a full numeric account number in the PDF or Excel header,
+for example under `Номер счёта` or `Account number`. The worker compares a
+keyed hash (HMAC-SHA256) and saves it with the import. It keeps the key in
+the private database. Lorry suggests the matching nickname and blocks a
+conflicting number or nickname in the same currency. Masked numbers, card
+numbers and unsupported layouts require manual selection. For an older
+account, import a known statement again to teach Lorry its number.
+
+The relay can download a file twice, first for account selection and then
+for import. It keeps the Telegram file ID while waiting for your choice.
+Telegram may retain the original document, including any account numbers.
 
 **PDF statements.** Use a PDF with selectable text, up to 5 MiB and 100 pages.
 For Russian debit card statements with “ДАТА ОПЕРАЦИИ (МСК)” and
@@ -430,12 +438,33 @@ within the file. Check identical purchases when importing partial statements.
 | `/category 18 transfer` | Exclude one transfer entry from both totals. |
 | `/transfer 18 29` | Mark both sides of a transfer. Use equal and opposite amounts in the same currency from different accounts. |
 | `/accounts` | List account names, dates and transaction counts. |
+| `/undostatement RUB checking` | Ask for the original file and preview removing one import. |
+| `/clearaccount RUB checking` | Preview clearing every transaction for this currency and nickname. |
 | `/ledger` | Rebuild the private Excel workbook on the worker PC. |
 
 Categories use keywords. Check the results, especially transfers and refunds.
 Refunds count as credits. Net income is credits minus spending. The budget
 uses gross spending. The summary combines accounts in one currency and never
 converts between currencies. Balances reflect only the statements you import.
+
+### Correct a statement imported into the wrong account
+
+1. Send `/accounts` to find the exact nickname.
+2. Send `/undostatement RUB main-alfa` and attach the same original file
+   without a caption. Lorry verifies the file and its transactions.
+3. Check the number of transactions, dates, credits and debits. Send the
+   exact `/confirmcleanup` command from the preview within ten minutes.
+4. Send `/lorry`, upload the file again and select the correct account.
+
+Lorry keeps transactions shared with other tracked statements. Earlier
+versions did not record these links. If Lorry warns about older imports,
+re-import the other original statements under the correct nickname first.
+This protects identical rows. Then request a fresh preview.
+
+Use `/clearaccount RUB main-alfa` only to start that account over. It also
+requires confirmation. Both commands remove the selected import records,
+refresh the workbook and keep budgets, saved rules and other accounts.
+Only the latest preview works. Changes to the account invalidate it.
 
 ### Use one budget for several accounts
 
@@ -444,8 +473,7 @@ converts between currencies. Balances reflect only the statements you import.
 3. Send `/month 2026-12 RUB` to check the combined totals and account breakdown.
 4. Set one monthly limit for both accounts with `/budget 2026-12 RUB 75000`.
 
-Use the same nickname every time you import from that account. `/lorry`
-reuses the last selection. Check the account name before sending a file.
+Use the same nickname every time you import from that account.
 Lorry rejects an identical file already imported with this feature under a
 different nickname in the same currency. Review transfers with `/entries`.
 Only entries marked as transfers are excluded. The remaining budget is the
@@ -827,8 +855,62 @@ the cluster setup script. Check with `command -v cmake` and `cmake --version`.
 
 Configure `build/` with CMake before the first build. The worker runs the
 project's `setup` script if configured. Otherwise it uses `REPORT_SETUP` if set.
-It waits up to nine minutes. Check `build/ornith-build.*` for the log.
+It waits up to nine minutes. The log stays in `build/ornith-build.*`.
 You can build even if Git is up to date. A pull does not start a build or a job.
+
+#### Set up the cluster environment
+
+Austin runs `ssh -nT` and `bash -c`. This shell does not read `~/.zshrc`.
+If a build works in your terminal, put the commands that load the matching
+GCC runtime, CMake and ROOT in a Bash script on the cluster. Use the same
+environment that you used to configure `build/`. Leave out prompts, aliases
+and interactive commands. You can also source this script from `~/.zshrc`
+if it works in both shells.
+
+On the worker PC, add this field to the existing project in
+`~/.config/ornith/projects.json`. Replace the example with the absolute
+cluster path.
+
+```json
+"setup": "/path/to/flo-setup.sh"
+```
+
+Check the setup path in a new `/build ncx-flo` preview. No restart is needed.
+The same setting applies to `/flo` builds, submissions, merges and reports.
+
+If a log mentions `GLIBCXX_*` or `CXXABI_*` versions missing from
+`/lib64/libstdc++.so.6`, check the CMake binary recorded in the build cache.
+Make can call this binary even when your shell finds a different CMake.
+Run this check from the project directory on the cluster.
+
+```bash
+bash -c '
+  set -eo pipefail
+  source /path/to/flo-setup.sh
+  cached=$(sed -n "s/^CMAKE_COMMAND:INTERNAL=//p" build/CMakeCache.txt)
+  cmake --version
+  "$cached" --version
+  ldd "$cached" | grep -F libstdc++
+'
+```
+
+Both version checks must work. If the library is too old, load the site's
+matching GCC environment in the setup script. Keep system libraries unchanged.
+
+#### Read a build log
+
+When `/build` or `/flo ... auto` fails during the build, Austin checks the
+log for common errors, sends a diagnosis when possible and queues a text
+attachment. To check an earlier log without running another build, send
+`/buildlog ncx-flo ornith-build.S982yGBD`. Use the filename from the failure
+message. Austin only reads regular logs owned by the cluster user in the
+registered project's `build/` directory.
+
+For logs over 1 MiB, Austin reads the first and last 512 KiB. The full log
+stays on the cluster. Austin filters common credential patterns, but build
+output can still contain sensitive data. Telegram and the VPS receive this
+output. Keep secrets out of build commands. Setup script output stays out
+of the attachment.
 
 ### Submit a batch job
 
