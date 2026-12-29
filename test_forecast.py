@@ -82,6 +82,35 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual(worker.route_voice("Lorry, 2 is shopping flexible"),
                          ("Lorry", "/classify 2 shopping flexible"))
 
+    def test_charge_ids_across_review_forecast_and_followup(self):
+        receipt = self.upload([("2026-01-08", "Bright", -60), ("2025-12-08", "Bright", -60),
+                               ("2025-12-09", "Cloud", -40), ("2026-01-09", "Cloud", -40)])
+        for text in (receipt, self.cmd("/recurring RUB"), self.cmd("/classify")):
+            self.assertIn("#1 · “bright”", text)
+            self.assertIn("/classify 1 utilities bill", text)
+        forecast = lorry.monthly(self.con, "RUB", "2026-02")
+        self.assertRegex(forecast, r"bright .*latest #1")
+        self.assertRegex(forecast, r"cloud .*latest #4")
+        self.assertIn("Use /classify 4 CATEGORY", self.cmd("/classify #4 invalid"))
+        self.assertIn("#4 · “cloud”", self.cmd("/classify #1 utilities bill"))
+        self.assertIn("Updated 2 charges", self.cmd("/classify #4 shopping flexible"))
+        self.assertIn("No unclear", self.cmd("/recurring"))
+        self.assertEqual(worker.route_voice("Lorry, show spending IDs"), ("Lorry", "/classify"))
+
+    def test_classification_help_without_recurring_charges(self):
+        self.assertIn("No spending", self.cmd("/classify"))
+        self.upload([("2026-01-01", "Salary", 300), ("2026-01-02", "Metro ref 12345678", -10),
+                     ("2026-01-03", "Internal transfer", -70)])
+        help_text = self.cmd("/classify")
+        self.assertIn("#2 · 2026-01-02 · metro", help_text)
+        self.assertIn("/entries 2026-01 RUB", help_text)
+        for excluded in ("#1", "#3", "12345678"):
+            self.assertNotIn(excluded, help_text)
+        invalid = self.cmd("/classify 1 shopping")
+        self.assertIn("Nothing changed", invalid)
+        self.assertIn("#2 · 2026-01-02", invalid)
+        self.assertIn("Category updated", self.cmd("/category #2 transport"))
+
     def test_merchant_normalization_and_budget_reply(self):
         rows = []
         for month in ("2025-12", "2026-01"):

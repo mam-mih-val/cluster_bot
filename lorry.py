@@ -24,6 +24,7 @@ RULES = {
     "entertainment": "cinema|theater|concert|кино|развлеч",
 }
 CATEGORIES = set(RULES) | {"other"}
+CHARGE_CATEGORIES = CATEGORIES | {"transfer"}
 DEFAULT_NEEDS = {"housing", "utilities", "health", "groceries", "transport"}
 BILLS = {"housing", "utilities", "subscriptions", "fees"}
 
@@ -160,11 +161,39 @@ def review(con, currency=None, account=None):
     if not pending:
         return ""
     amount, cur, entry, (name, text), count = max(pending, key=lambda p: (p[1], p[0]))
-    return (f"How should I classify “{label(text)}” on {name}? "
-            f"About {fmt(amount)} {cur}/month in {count} months.\n"
-            f"Reply /classify {entry} CATEGORY TYPE for matching charges on this account. "
-            "Or tap Reply and type a category and type, e.g. utilities bill or groceries essential. "
-            "Types: bill, essential, flexible. Use /classify for categories or /recurring to review later.")
+    return (f"How should I classify #{entry} · “{label(text)}” on {name}? "
+            f"About {fmt(amount)} {cur}/month over {count} months.\n"
+            "Tap Reply and type a category and type, such as groceries essential.\n"
+            f"Reply /classify {entry} CATEGORY TYPE to set a rule for this merchant on {name}.\n"
+            f"Example · /classify {entry} utilities bill\n"
+            "Types · bill, essential, flexible")
+
+
+def classification_help(con, entry=None):
+    """Keep a supplied debit in focus, even if another merchant is next for review."""
+    lines = []
+    if entry and not con.execute("SELECT 1 FROM entries WHERE id=? AND cents<0", (entry,)).fetchone():
+        lines.append(f"#{entry} is not a recorded debit. Nothing changed.")
+        entry = None
+    rows = []
+    question = review(con) if not entry else ""
+    if question:
+        lines.append(question)
+    elif not entry:
+        rows = con.execute("""SELECT id,day,description,account,cents,currency FROM entries
+            WHERE cents<0 AND category!='transfer' ORDER BY day DESC,id DESC LIMIT 5""").fetchall()
+        if rows:
+            lines.append("Recent spending · choose the number next to the charge")
+            lines.extend(f"#{r['id']} · {r['day']} · {label(merchant(r['description']))} · "
+                         f"{r['account']} · {fmt(-r['cents'])} {r['currency']}" for r in rows)
+            lines.append(f"More IDs · /entries {rows[0]['day'][:7]} {rows[0]['currency']}")
+        else:
+            lines.append("No spending to classify. Send /lorry to import a statement.")
+    if not question and (entry or rows):
+        lines.append(f"Use /classify {entry or 'ID'} CATEGORY [bill|essential|flexible] for past and future "
+                     "matching charges on this account.")
+    lines.append("Categories · " + ", ".join(sorted(CHARGE_CATEGORIES)))
+    return "\n".join(lines)
 
 
 def remember_charge(con, entry, category, kind):
@@ -260,7 +289,8 @@ def monthly(con, currency, now=None, limit=6, compact=False):
             day = min(day, monthrange(int(now[:4]), int(now[5:]))[1])
             status = f"paid {fmt(current)}" if current else f"reserve {fmt(due)}"
             prefix = "Unconfirmed" if unknown else cat.title()
-            details.append((bool(current), day, f"~{now}-{day:02} · {prefix} · {label(key[1])} ({key[0]}) · {status}"))
+            details.append((bool(current), day, f"~{now}-{day:02} · {prefix} · {label(key[1])} ({key[0]}) "
+                            f"· {status} · latest #{rows[-1]['id']}"))
             continue
         for row in past + posted:
             everyday(row, kind)
@@ -459,7 +489,8 @@ def analyse(con, question, q, job, ask, history, prefs):
     elif q != "what spending can't i avoid":
         advice = ask("You are Lorry, a meticulous, frugal accountant. Answer briefly in the user's "
                      "language using current ledger facts and remembered replies. Past figures may be stale. "
-                     "Never invent amounts or claim to make changes. No tools. If unsure ask a question.",
+                     "Never invent amounts or claim to make changes. No tools. For transaction IDs or "
+                     "classification, direct the user to /classify. Never invent or request IDs.",
                      dict(history=history, preferences=prefs, facts=lines, question=question), False)
         if advice:
             lines.insert(0, advice[:1000])

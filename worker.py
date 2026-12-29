@@ -453,7 +453,9 @@ def route_voice(prompt):
             # Slash commands must go through the normal relay allowlist.
             return voice, ""
         shortcuts = {
-            "Lorry": {"show my accounts": "/accounts", "list my accounts": "/accounts"},
+            "Lorry": {"show my accounts": "/accounts", "list my accounts": "/accounts",
+                      "what do i need to classify": "/classify", "show spending ids": "/classify",
+                      "show transaction ids": "/classify", "classify": "/classify"},
             "Jane": {"show my tasks": "/tasks", "what's on my calendar": "/agenda",
                      "show my agenda": "/agenda", "check my mail": "/mail"},
             "Austin": {"show my jobs": "/jobs", "what failed": "/failed", "show my projects": "/projects"},

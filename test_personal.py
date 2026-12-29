@@ -760,6 +760,17 @@ class CaptionlessStatements(unittest.TestCase):
             original["from"]["id"] = 99
             self.assertEqual(self.send("utilities bill", reply_to=original)[0], "utilities bill")
 
+    def test_reply_to_live_classification_help(self):
+        with patch.object(personal, "DB", Path(self.enterContext(tempfile.TemporaryDirectory())) / "db"), \
+                patch.dict(os.environ, BOT_TOKEN="123:test"), closing(personal.database()) as con:
+            raw = workbook([["Date", "Description", "Amount"],
+                            ["2026-01-02", "Example", -30], ["2026-02-02", "Example", -30]])
+            personal.import_statement(con, raw, "RUB", "bank")
+            text = worker.signed("Lorry", personal.accountant(con, ["/classify"], None))
+            original = {"from": {"id": 123, "is_bot": True}, "text": text}
+            self.assertIn("#2 ·", text)
+            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "/classify 2 utilities bill")
+
     def test_ledger_with_spaces(self):
         self.assertIn("Books open", self.send(r"\lorry")[2])
         self.send(file="one.xlsx")

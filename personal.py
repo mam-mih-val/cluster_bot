@@ -33,7 +33,7 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /month 2026-12 USD · combined monthly totals and savings ideas
 /forecast RUB · bills, necessities and estimated free money
 /recurring · review unclear recurring charges
-/classify 42 utilities bill · remember a recurring expense
+/classify · show spending IDs and categories
 /accounts · list accounts and statement coverage
 /undostatement RUB checking · send the original file to undo one import
 /clearaccount RUB checking · preview removing all transactions in one account
@@ -1098,12 +1098,15 @@ def summary(con, month, currency, compact=False):
                 lines.append(f"Cutting {key} by 10% would save about {fmt(value//10)}.")
             break
     if groups["other"]:
-        lines.append("Review uncategorized spending with /entries.")
+        lines.append(f"Review uncategorized spending and IDs with /entries {month} {currency}.")
     return "\n".join(lines)
 
 
 def accountant(con, args, fetch, suggest=None, ask=None):
     cmd, *parts = args
+    if cmd in ("/classify", "/category", "/transfer"):
+        for i in range(min(len(parts), 2 if cmd == "/transfer" else 1)):
+            parts[i] = parts[i].removeprefix("#")
     if cmd == "/clearaccount":
         if (len(parts) != 2 or not re.fullmatch("[A-Z]{3}", parts[0].upper())
                 or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", parts[1])):
@@ -1125,24 +1128,21 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             return lorry.monthly(con, parts[0].upper())
         return "Choose a currency with /forecast " + " or /forecast ".join(currencies)
     if cmd == "/classify":
-        choices = set(RULES) | {"other", "transfer"}
-        help_text = ("Use /classify ID CATEGORY [bill|essential|flexible]. "
-                     "This applies to past and future matching charges on this account. "
-                     "Categories: " + ", ".join(sorted(choices)))
-        if len(parts) not in (2, 3) or not parts[0].isdigit():
-            return help_text
+        entry = parts[0] if parts and re.fullmatch(r"[0-9]{1,19}", parts[0]) else None
+        if len(parts) not in (2, 3) or not entry:
+            return lorry.classification_help(con, entry)
         category = {"rent": "housing", "subscription": "subscriptions"}.get(parts[1].lower(), parts[1].lower())
-        if category not in choices:
-            return help_text
+        if category not in lorry.CHARGE_CATEGORIES:
+            return lorry.classification_help(con, entry)
         kind = parts[2].lower() if len(parts) == 3 else None
         if kind not in (None, "bill", "essential", "flexible") or (category == "transfer" and kind):
-            return help_text
+            return lorry.classification_help(con, entry)
         if not kind:
             kind = ("bill" if category in lorry.BILLS else
                     "essential" if category in lorry.DEFAULT_NEEDS else "flexible")
-        reply = lorry.remember_charge(con, parts[0], category, kind)
+        reply = lorry.remember_charge(con, entry, category, kind)
         if not reply:
-            return "Choose a debit ID from /entries."
+            return lorry.classification_help(con, entry)
         return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con)]))
     if cmd == "/ledger" and not parts:
         return refresh_ledger(con)

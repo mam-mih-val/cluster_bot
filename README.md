@@ -534,8 +534,9 @@ estimate. It does not show the balance available in your bank accounts.
 ### Answer a question about a recurring charge
 
 After importing a statement, Lorry may ask about one repeated charge.
-The question includes a shortened merchant name, account nickname and
-typical amount. Telegram and the VPS can see these details. Tap **Reply**
+The question shows the latest transaction ID next to the merchant, the
+account nickname and the typical amount. The forecast also shows the latest
+ID for each listed charge. Telegram and the VPS can see these details. Tap **Reply**
 on the question and type one of these answers.
 
 | Answer | How Lorry will treat matching charges |
@@ -547,7 +548,9 @@ on the question and type one of these answers.
 
 Use `/recurring RUB` to review later, including charges from earlier
 imports. For example, `/classify 42 utilities bill` uses transaction 42
-to identify the merchant. Send `/classify` for all categories. You can
+to identify the merchant. You can also use `/classify #42 utilities bill`.
+Send `/classify` for all categories and the next charge to review. If there
+are no pending questions, it lists up to five recent expenses with IDs. You can
 change an answer by classifying the same ID again. The rule applies to
 matching debits on that account in that currency, including earlier
 entries. Individual corrections made with `/category` or `/transfer`
