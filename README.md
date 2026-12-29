@@ -329,9 +329,29 @@ replies and alerts. The worker formats financial totals, reminders and
 approval previews directly.
 
 For general advice, try `/jane Help me break a big project into three steps`.
-Austin and Jane use local Ollama without saving named chat history.
+Austin and Jane use local Ollama and keep separate chat histories on the worker.
 Ask “Jane, did I miss anything?” for a Gmail review. Do not paste account details or private mail
-into chat. Unmatched questions without a name still go to Ornith.
+into chat. Unaddressed messages go to Ornith unless a shortcut or follow-up applies.
+
+### Answer a follow-up
+
+The relay remembers one delivered question per agent for 30 minutes, even
+after a restart. Answer the latest question directly. If you switch topics,
+use the agent’s name or Telegram **Reply** on the pending question. A new
+question from that agent replaces the previous one. Use `/memory` to check
+the topic and time left. Use `/cancel` to drop all questions and queued work.
+
+| Agent | Example | What happens |
+| --- | --- | --- |
+| Austin | Send `/build`, then `ncx-flo` | Austin prepares the usual approval preview. He also accepts missing project names, job IDs and flo stages. |
+| Jane | Send `/schedule`, then `8`, then `tomorrow at 14:00` if asked | Jane shows the exact command for the task in local time. Send that command to confirm the calendar entry. |
+| Lorry | Send `/forecast`, then `RUB` if asked | Lorry calculates the forecast in that currency. He also accepts replies to merchant questions. |
+
+Austin and Jane can continue an ordinary chat when their reply ends in a
+question mark. A chat answer cannot replace the approval buttons. Statement
+uploads and cluster approvals still use their own ten-minute windows.
+The relay stores the question type, Telegram message ID, expiry and any
+needed identifiers such as the project, run or task number.
 
 ## Accountant and secretary
 
@@ -777,10 +797,14 @@ The relay handles help, status, queue and cancel requests. Other commands wait
 for the worker in queue order. The relay stores reply previews during delivery.
 Telegram keeps its own messages.
 
-By default, the worker saves up to five exchanges in plain text in
+By default, the worker keeps up to five exchanges each for general chat,
+Austin and Jane. The histories are separate and stored in plain text in
 `~/.local/share/ornith/history.json`. It estimates message size in UTF-8
-bytes and drops the oldest exchanges first. To stop saving history, send
-`/clear` and then set `HISTORY_MESSAGES=0`.
+bytes and drops the oldest exchanges first. Direct command results do not
+automatically enter these histories. To stop saving them, send `/clear` and
+then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
+separately. Clearing general chat leaves finance history, saved rules,
+tasks, calendar entries and project settings intact.
 
 The default model settings use six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.

@@ -24,6 +24,8 @@ def initialize():
         con.executescript("""
         CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS questions(owner INTEGER, agent TEXT, kind TEXT, mid INTEGER,
+            expires INTEGER, active INTEGER, PRIMARY KEY(owner,agent));
         CREATE TABLE IF NOT EXISTS charge_wait(owner INTEGER PRIMARY KEY, entry INTEGER, expires INTEGER);
         CREATE TABLE IF NOT EXISTS statement_wait(owner INTEGER PRIMARY KEY, ledger TEXT, file TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
@@ -36,6 +38,10 @@ def initialize():
             until_ts INTEGER DEFAULT 0, reply TEXT);
         """)
 
+        con.execute("""INSERT OR IGNORE INTO questions
+            SELECT owner,'Lorry',CAST(entry AS TEXT),NULL,expires,1 FROM charge_wait WHERE expires>?""",
+                    (int(time.time()),))
+        con.execute("DELETE FROM charge_wait")
         columns = {r[1] for r in con.execute("PRAGMA table_info(jobs)")}
         for name, kind in (
             ("attachment", "TEXT"),
@@ -43,6 +49,7 @@ def initialize():
             ("mid", "INTEGER"),
             ("approval", "TEXT"),
             ("charge_id", "INTEGER"),
+            ("follow", "TEXT"),
         ):
             if name not in columns:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -256,22 +263,80 @@ def contextual_answer(prompt, entry):
     return prompt
 
 
+def continue_question(agent, kind, text):
+    # Only explicit, validated values can complete a command. Model questions are chat only.
+    if agent == "Lorry":
+        if kind.isdigit():
+            return contextual_answer(text, kind)
+        if kind == "/forecast" and re.fullmatch("[a-zA-Z]{3}", text):
+            return "/forecast " + text.upper()
+    if agent == "Jane":
+        if kind == "/schedule" and re.fullmatch(r"#?[0-9]{1,18}", text):
+            return "/schedule " + text.lstrip("#") + " preview"
+        if re.fullmatch(r"/schedule [0-9]{1,18}", kind) and re.fullmatch(
+                r"(?:\d{4}-\d\d-\d\d|today|tomorrow)(?: at)? \d\d:\d\d", text, re.I):
+            return kind + " preview " + text.lower().replace(" at ", " ")
+    if agent == "Austin":
+        name = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}"
+        if kind == "/job" and re.fullmatch(r"#?[0-9]{1,18}(?:_[0-9]{1,10})?", text):
+            return "/job " + text.lstrip("#")
+        if kind in ("/pull", "/build", "/buildlog", "/gitstatus", "/scripts") and re.fullmatch(name, text):
+            return kind + " " + text
+        if kind == "/flo" and re.fullmatch(rf"{name} {name}", text):
+            return kind + " " + text
+        if re.fullmatch(rf"/flo {name} {name}", kind) and text.lower() in (
+                "status", "auto", "fill", "calibrate", "correlations", "merge", "report"):
+            return kind + " " + text.lower()
+    if kind == "chat" and agent in ("Austin", "Jane"):
+        return "/" + agent.lower() + " " + text
+
+
 def follow_up(con, owner, msg, prompt):
     now = int(time.time())
-    pending = con.execute("SELECT entry FROM charge_wait WHERE owner=? AND expires>?", (owner, now)).fetchone()
-    con.execute("DELETE FROM charge_wait WHERE owner=?", (owner,))
-    if msg.get("document"):
+    con.execute("DELETE FROM questions WHERE expires<=?", (now,))
+    if prompt in ("/cancel", "/clear"):
+        con.execute("DELETE FROM questions WHERE owner=?", (owner,))
+        con.execute("DELETE FROM charge_wait WHERE owner=?", (owner,))
         return prompt
+    address = re.match(r"(?i)^(?:hey[, ]+)?/?(austin|jane|lorry)\b[,!: ]*", prompt)
+    agent = address[1].title() if address else None
+    text = prompt[address.end():].strip() if address else prompt
     original = msg.get("reply_to_message")
+    pending = None
     if original:
-        # An explicit Telegram reply takes precedence, even when it points elsewhere.
         sender = original.get("from", {})
         bot_id = os.environ.get("BOT_TOKEN", "").split(":")[0]
-        question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", original.get("text", ""))
-        if sender.get("is_bot") and str(sender.get("id")) == bot_id and question:
-            return contextual_answer(prompt, question[1])
-    elif pending:
-        return contextual_answer(prompt, pending[0])
+        if sender.get("is_bot") and str(sender.get("id")) == bot_id:
+            pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND mid=?",
+                                  (owner, original.get("message_id"))).fetchone()
+            question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", original.get("text", ""))
+            if not pending and question:
+                pending = ("Lorry", question[1])
+    elif agent:
+        pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND agent=?",
+                              (owner, agent)).fetchone()
+    else:
+        pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND active=1", (owner,)).fetchone()
+    if prompt == "/memory":
+        return prompt
+    con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
+    if personal.is_book_reset(prompt) or prompt.split(" ", 1)[0] in {
+            "/classify", "/category", "/transfer", "/statement", "/clearaccount"}:
+        con.execute("DELETE FROM questions WHERE owner=? AND agent='Lorry'", (owner,))
+        return prompt
+    if prompt.startswith("/schedule "):
+        con.execute("DELETE FROM questions WHERE owner=? AND agent='Jane'", (owner,))
+    if (not pending or (agent and pending[0] != agent) or msg.get("document")
+            or not text or text.startswith("/") or (not agent and re.search(
+                r"(?i)\b(?:austin|jane|lorry)\b", text))):
+        return prompt
+    if pending[1] == "chat" and agent:
+        con.execute("DELETE FROM questions WHERE owner=? AND agent=?", (owner, agent))
+        return prompt
+    result = continue_question(*pending, text)
+    if result and result != text:
+        con.execute("DELETE FROM questions WHERE owner=? AND agent=? AND kind=?", (owner, *pending))
+        return result
     return prompt
 
 
@@ -333,7 +398,7 @@ def ingest(update, owner):
                     "Pending requests cleared. Running inference may finish locally."
                 )
             elif prompt == "/job" or prompt.startswith("/job "):
-                if not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
+                if prompt != "/job" and not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
                     answer = "Use /job 12345 or /job 12345_7."
                 elif count >= 25:
                     answer = "Queue full. Try later."
@@ -494,9 +559,13 @@ async def publish(call, owner, uid, reply, preview, mid):
         if reply:
             # Bind only the latest delivered question. A newer owner request supersedes it.
             con.execute("BEGIN IMMEDIATE")
-            con.execute("""INSERT OR REPLACE INTO charge_wait(owner,entry,expires)
-                SELECT ?,charge_id,? FROM jobs WHERE id=? AND charge_id IS NOT NULL
-                AND id+1=(SELECT cursor FROM state)""", (owner, int(time.time()) + 1800, uid))
+            row = con.execute("""SELECT charge_id,follow FROM jobs WHERE id=?
+                AND id+1=(SELECT cursor FROM state)""", (uid,)).fetchone()
+            if row and any(row):
+                agent, kind = ("Lorry", str(row[0])) if row[0] else row[1].split(" ", 1)
+                con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
+                con.execute("INSERT OR REPLACE INTO questions VALUES(?,?,?,?,?,1)",
+                            (owner, agent, kind, mid, int(time.time()) + 1800))
             con.execute("DELETE FROM jobs WHERE id=?", (uid,))
             con.commit()
         else:
@@ -542,6 +611,7 @@ async def poll(authorization: str = Header("")):
     with closing(db()) as con:
         con.execute("UPDATE state SET seen=?", (now,))
         con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
+        con.execute("DELETE FROM questions WHERE expires<=?", (now,))
         row = con.execute(
             "SELECT id,prompt,until_ts FROM jobs WHERE reply IS NULL ORDER BY id LIMIT 1"
         ).fetchone()
@@ -557,6 +627,7 @@ async def poll(authorization: str = Header("")):
 class Result(BaseModel):
     id: int
     lease: str
+    follow: str | None = Field(default=None, pattern=r"^(Austin|Lorry|Jane) .+$", max_length=200)
     charge_id: int | None = Field(default=None, gt=0, le=2**63-1)
     approval: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     reply: str = Field(min_length=1, max_length=4000)
@@ -566,10 +637,19 @@ class Result(BaseModel):
 async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
+        if con.execute("SELECT 1 FROM jobs WHERE id=? AND lease=? AND prompt='/memory'",
+                       (item.id, item.lease)).fetchone():
+            lines = []
+            for agent, kind, expires, active in con.execute(
+                    "SELECT agent,kind,expires,active FROM questions WHERE expires>? ORDER BY agent", (time.time(),)):
+                topic = "classify #" + kind if kind.isdigit() else kind
+                minutes = max(1, int((expires - time.time() + 59) // 60))
+                lines.append(f"{agent} · {topic} · {minutes} min" + (" · next reply" if active else ""))
+            item.reply = (item.reply + "\nPending questions · " + ("\n".join(lines) or "none"))[:4000]
         changed = con.execute(
-            """UPDATE jobs SET reply=?,approval=?,charge_id=?,prompt='',attachment=NULL,lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,charge_id=?,follow=?,prompt='',attachment=NULL,lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, item.approval, item.charge_id, item.id, item.lease),
+            (item.reply, item.approval, item.charge_id, item.follow, item.id, item.lease),
         ).rowcount
         return {"accepted": bool(changed)}
 

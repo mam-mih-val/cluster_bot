@@ -219,13 +219,71 @@ class TestBot(unittest.TestCase):
         self.send(4, "groceries")
         self.assertEqual(self.client.post("/poll").json()["prompt"], "groceries")
 
+    def test_interleaved_questions(self):
+        import personal
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(personal, "DB", root / "db"))
+        with relay.closing(personal.database()) as con, con:
+            con.execute("INSERT INTO tasks(id,title,state) VALUES(8,'Call','suggested')")
+
+        def run(uid, prompt):
+            self.send(uid, prompt)
+            job = self.client.post("/poll").json()
+            with patch.object(worker, "relay", lambda path, payload: self.client.post(path, json=payload).json()):
+                worker.process(job)
+            with relay.closing(relay.db()) as con:
+                row = con.execute("SELECT id,reply,preview,mid FROM jobs").fetchone()
+            asyncio.run(relay.publish(AsyncMock(return_value={"message_id": uid}), 7, *row))
+            return row[1]
+
+        self.assertIn("Which project", run(1, "/build"))
+        self.assertIn("Which task", run(2, "/schedule"))
+        relay.initialize()
+        self.assertIn("future local time", run(3, "#8"))
+        with patch.object(worker, "AUTH", "key"), patch.object(worker.production, "handle",
+                return_value=("Approve?", "a"*32)) as handle:
+            self.assertIn("Approve?", run(4, "Austin, ncx-flo"))
+            self.assertEqual(handle.call_args.args[0], "/build ncx-flo")
+        with patch.object(worker.secretary, "api") as api:
+            self.assertIn("/schedule 8 2099-01-02 11:30", run(5, "Jane, 2099-01-02 11:30"))
+            api.assert_not_called()
+        self.assertIn("Which stage", run(6, "/flo demo run42"))
+        self.send(7, "/cancel")
+        self.send(8, "auto")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "auto")
+
+    def test_memory_keeps_next_reply(self):
+        with relay.closing(relay.db()) as con:
+            con.execute("INSERT INTO questions VALUES(7,'Jane','/schedule 8',42,?,1)",
+                        (int(relay.time.time()) + 1800,))
+        self.send(1, "/memory")
+        job = self.client.post("/poll").json()
+        self.client.post("/result", json=dict(job, reply="History"))
+        with relay.closing(relay.db()) as con:
+            self.assertIn("Jane · /schedule 8", con.execute("SELECT reply FROM jobs").fetchone()[0])
+        self.send(2, "tomorrow at 14:00")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "/schedule 8 preview tomorrow 14:00")
+
+    def test_scoped_chat_history(self):
+        data = {"pairs": [["private", "general"]], "think": False}
+        with patch.object(worker, "generate", return_value=("Which date?", {"calls": []})) as generate:
+            worker.answer({"voice": "Jane", "prompt": "plan my week"}, data)
+            worker.save(data)
+            worker.answer({"voice": "Austin", "prompt": "hello"}, worker.load())
+            self.assertEqual(len(generate.call_args.args[0]["messages"]), 2)
+            worker.answer({"voice": "Jane", "prompt": "Friday"}, worker.load())
+            self.assertEqual([m["content"] for m in generate.call_args.args[0]["messages"][1:]],
+                             ["plan my week", "Which date?", "Friday"])
+        worker.command("/clear", data)
+        self.assertFalse(data["chats"])
+
     def test_charge_answers_require_clear_intent(self):
         for answer in ["transfer flexible", "That was a transfer!", "это перевод", "groceries essential"]:
             self.assertTrue(relay.charge_answer(answer, 2601).startswith("/classify 2601 "))
         for answer in ["is it a transfer?", "not a transfer", "Jane, transfer", "maybe groceries", "yes"]:
             self.assertIsNone(relay.charge_answer(answer, 2601))
         with relay.closing(relay.db()) as con:
-            con.execute("INSERT INTO charge_wait VALUES(7,2601,0)")
+            con.execute("INSERT INTO questions VALUES(7,'Lorry','2601',1,0,1)")
         self.send(1, "transfer")
         self.assertEqual(self.client.post("/poll").json()["prompt"], "transfer")
 

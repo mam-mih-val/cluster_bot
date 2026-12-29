@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.client import HTTPException
 from pathlib import Path
 
@@ -355,6 +355,8 @@ def load():
     data = json.loads(FILE.read_text()) if FILE.exists() else {}
     data.setdefault("think", os.getenv("THINKING", "false").lower() == "true")
     data["pairs"] = data.get("pairs", [])[-LIMIT:] if LIMIT else []
+    data["chats"] = {name: rows[-LIMIT:] for name, rows in data.get("chats", {}).items()
+                     if LIMIT and name in ("Austin", "Jane")}
     return data
 
 
@@ -362,6 +364,7 @@ def save(data):
     FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(data))
+    tmp.chmod(0o600)
     tmp.replace(FILE)
 
 
@@ -380,9 +383,14 @@ def command(prompt, data):
         return "Thinking mode enabled." if data["think"] else "Fast mode enabled."
     if prompt == "/clear":
         data["pairs"] = []
+        data["chats"] = {}
         return "Local conversation cleared. Telegram messages remain."
     if prompt == "/memory":
-        return f"{len(pairs) * 2}/{LIMIT * 2} messages · {sum(len(q) + len(a) for q, a in pairs)} characters on laptop"
+        counts = [f"{name} {len(data.get('chats', {}).get(name, []))}/{LIMIT}"
+                  for name in ("Austin", "Jane")]
+        return (f"Chat exchanges · General {len(pairs)}/{LIMIT} · " + " · ".join(counts)
+                + "\nLorry keeps up to 8 finance exchanges separately. "
+                "Follow-up questions expire after 30 minutes. /cancel drops pending questions.")
     if prompt == "/stats":
         return data.get("stats", "No completed generation yet.")
     if prompt == "/model":
@@ -662,7 +670,8 @@ def answer(job, data):
     if info:
         return info
     voice = job.get("voice")
-    context = messages(prompt, [] if voice else data["pairs"], voice)
+    history = data.get("chats", {}).get(voice, []) if voice else data["pairs"]
+    context = messages(prompt, history, voice)
     if context is None:
         return "Message exceeds the local context budget. Shorten it or increase CONTEXT_SIZE."
     payload = {
@@ -742,6 +751,8 @@ def answer(job, data):
     )
     if names:
         data["stats"] += " · tools: " + ", ".join(names)
+    if LIMIT and voice in ("Jane", "Austin"):
+        data.setdefault("chats", {})[voice] = (history + [[prompt, reply]])[-LIMIT:]
     if LIMIT and not voice:
         data["pairs"] = (data["pairs"] + [[prompt, reply]])[-LIMIT:]
     return reply
@@ -920,6 +931,46 @@ def agent_request(original, voice, routed, job_id):
     return "\n\n".join(answers)
 
 
+def clarification(voice, prompt):
+    """Ask for missing inputs before running a tool. Return a narrowly scoped continuation."""
+    if voice == "Austin":
+        cmd = {"build": "/build", "rebuild": "/build", "pull": "/pull",
+                "show the build log": "/buildlog", "check git status": "/gitstatus",
+                "check a job": "/job"}.get(prompt.lower().rstrip(".!?"), prompt)
+        if cmd in ("/build", "/pull", "/buildlog", "/gitstatus", "/scripts"):
+            return f"Which project for {cmd}? Send its registered name.", cmd
+        if cmd == "/job":
+            return "Which Slurm job? Send the job ID or array task ID.", cmd
+        if cmd == "/flo":
+            return "Which project and run? Send PROJECT RUN, for example ncx-flo run42.", cmd
+        if re.fullmatch(rf"/flo {production.NAME} {production.NAME}", cmd):
+            return "Which stage? Send status, auto, fill, calibrate, correlations, merge or report.", cmd
+    if voice == "Jane":
+        if prompt.lower() in ("/schedule", "schedule a meeting", "schedule it"):
+            return "Which task? Send its ID from /tasks. I’ll show the calendar command first.", "/schedule"
+        match = re.fullmatch(r"/schedule (\d+) preview(?: ((?:\d{4}-\d\d-\d\d|today|tomorrow) \d\d:\d\d))?", prompt)
+        if match:
+            with personal.closing(personal.database()) as con:
+                row = con.execute("SELECT title,due,state,event FROM tasks WHERE id=?", (match[1],)).fetchone()
+            if not row or row["state"] in ("done", "dismissed") or row["event"]:
+                return "No unscheduled open task with that ID. Check /tasks.", ""
+            due = row["due"]
+            if match[2]:
+                try:
+                    day, clock = match[2].split()
+                    if day in ("today", "tomorrow"):
+                        today = datetime.now(secretary.zone()).date()
+                        day = (today + timedelta(days=int(day == "tomorrow"))).isoformat()
+                    due = secretary.stamp(day + " " + clock)
+                except (ValueError, personal.InputError):
+                    due = None
+            cmd = "/schedule " + match[1]
+            if not due or due <= time.time():
+                return f"What future local time for #{match[1]}? Send YYYY-MM-DD HH:MM or tomorrow at 14:00.", cmd
+            return f"{row['title'][:140]} · Confirm with {cmd} {secretary.local(due)}. Calendar unchanged.", ""
+    return None
+
+
 def process(job):
     token = None
     question = {}
@@ -935,6 +986,11 @@ def process(job):
             data = None
             with personal.closing(personal.database()) as con:
                 reply = personal.reset_books(con, job["id"])
+        elif (missing := clarification(job["voice"], job["prompt"])):
+            data = None
+            reply, continuation = missing
+            if continuation:
+                question["follow"] = job["voice"] + " " + continuation
         elif not words:
             data = None
             reply = INTRO[job["voice"]]
@@ -957,6 +1013,11 @@ def process(job):
                         reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:
                         reply = secretary.handle(con, words, job["id"], personal_model)
+                    if words[0] == "/schedule" and len(words) >= 2 and reply.startswith("Choose a future time"):
+                        reply = f"What future local time for #{words[1]}? Send YYYY-MM-DD HH:MM or tomorrow at 14:00."
+                        question["follow"] = "Jane /schedule " + words[1]
+                    if words[0] == "/forecast" and reply.startswith("Choose a currency"):
+                        question["follow"] = "Lorry /forecast"
                     # Only deterministic ledger handlers may open a follow-up, never chat or mail.
                     if words[0] in {"/statement", "/vendors", "/recurring", "/classify"}:
                         match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", reply)
@@ -978,6 +1039,10 @@ def process(job):
         else:
             data = load()
             reply = answer(job, data)
+            voice = job["voice"]
+            if (voice in ("Jane", "Austin") and reply and reply.rstrip().endswith("?")
+                    and data.get("chats", {}).get(voice, [])[-1:] == [[job["prompt"], reply]]):
+                question["follow"] = voice + " chat"
         if reply is None:
             return
     except production.PreflightError as exc:
