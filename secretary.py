@@ -24,19 +24,7 @@ SCOPES = ["https://www.googleapis.com/auth/gmail.readonly",
 MAIL = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
 EVENTS = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
 LOCK = threading.Lock()
-HELP = """Let’s get the busy bits out of your head and onto the list. ✨
-/task 2027-01-15 14:00 Submit assignment · local reminder
-/tasks · open tasks and Gmail suggestions
-/mail · scan the last 100 received messages for tasks
-/recheckmail · reassess pending suggestions in the last 100 messages
-/mail review · check for missed requests
-/mail TOPIC · look for matching messages
-/schedule 3 · confirm the displayed Google Calendar entry
-/schedule 3 2027-01-15 15:30 · confirm with a different time
-/dismiss 3 · discard a suggestion
-/done 3 · close a local task
-/agenda · Google Calendar for the next seven days
-Calendar entries last 30 minutes. Use local time."""
+HELP = personal.JANE_HELP
 
 
 def zone():

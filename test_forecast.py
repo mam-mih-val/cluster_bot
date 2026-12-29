@@ -111,6 +111,31 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("#2 · 2026-01-02", invalid)
         self.assertIn("Category updated", self.cmd("/category #2 transport"))
 
+    def test_generic_bank_transfer_rule_finds_counterpart(self):
+        self.upload([("2026-01-03", "Альфа-банк. Операция по счету", -90)], "sber")
+        self.upload([("2026-01-04", "Входящий перевод", 90)], "alfa")
+        self.assertIn("Matched 1 of 1", self.cmd("/classify 1 transfer flexible"))
+        self.assertIn("alfa #2", self.cmd("/transfer 1"))
+        self.assertIn("sber #1", self.cmd("/transfer 2"))
+        self.assertIn("sber #1 → alfa #2", self.cmd("/transfers"))
+        self.upload([("2026-01-03", "Incoming transfer", 90)], "third")
+        self.assertIn("Possible matches", self.cmd("/transfer 1"))
+        self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
+                         ["transfer", "income", "income"])
+
+    def test_charge_explanation_never_writes(self):
+        self.upload([("2026-01-03", "Example", -90)])
+        ask = Mock(return_value='{"category":"housing","kind":"bill"}')
+        self.assertIn("housing bill", lorry.suggest_charge(self.con, 1, "that is rent", ask))
+        self.assertFalse(self.con.execute("SELECT * FROM merchant_rules").fetchall())
+        self.assertIn("unsure", lorry.suggest_charge(self.con, 1, "maybe", Mock(return_value="")))
+
+    def test_accept_redundant_transfer_type(self):
+        self.upload([("2026-01-03", "Example", -90), ("2026-02-03", "Example", -90)])
+        for suffix in ["flexible", "bill", "essential"]:
+            self.assertIn("excluded from spending", self.cmd("/classify 2 transfer " + suffix))
+        self.assertIn("Use /classify 2", self.cmd("/classify 2 transfer bogus"))
+
     def test_merchant_normalization_and_budget_reply(self):
         rows = []
         for month in ("2025-12", "2026-01"):

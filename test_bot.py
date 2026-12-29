@@ -46,6 +46,38 @@ class TestBot(unittest.TestCase):
             7,
         )
 
+    def test_help_topics_are_local(self):
+        prompts = ["/help", "/start", "/help austin", "/help flo", "/accountant",
+                   "/help lorry", "/secretary", "/help jane", "/help unknown", "/queue"]
+        for i, prompt in enumerate(prompts, 1):
+            self.send(i, prompt)
+        with relay.closing(relay.db()) as con:
+            replies = [r[0] for r in con.execute("SELECT reply FROM jobs ORDER BY id")]
+            self.assertFalse(con.execute("SELECT * FROM statement_wait").fetchall())
+        self.assertEqual(replies[0], replies[1])
+        self.assertNotIn("/queue", replies[0])
+        self.assertIn("/jobs count", replies[2])
+        self.assertIn("auto from", replies[3])
+        self.assertEqual(replies[4], replies[5])
+        self.assertEqual(replies[6], replies[7])
+        self.assertIn("Unknown help topic", replies[8])
+        self.assertIn("0 pending", replies[9])
+        self.assertTrue(all(0 < len(reply) < 4096 for reply in replies))
+
+    def test_grouped_commands(self):
+        commands = {"/jobs 123_4": "/job 123_4", "/jobs count": "/n_jobs",
+                    "/jobs history": "/history", "/jobs failed": "/failed",
+                    "/monitor stop all": "/unmonitor all", "/monitor list": "/monitors",
+                    "/project": "/projects", "/mode fast": "/fast", "/mode think": "/think",
+                    "/transfer review": "/transfers", "/jobs": "/jobs", "/n_jobs": "/n_jobs"}
+        for i, prompt in enumerate(commands, 1):
+            self.send(i, prompt)
+        with relay.closing(relay.db()) as con:
+            self.assertEqual([r[0] for r in con.execute("SELECT prompt FROM jobs ORDER BY id")],
+                             list(commands.values()))
+        for prompt in ("/jobs count extra", "/monitor stop all extra", "/project list"):
+            self.assertEqual(relay.direct_command(prompt), prompt)
+
     def test_chat(self):
         self.send(1, "hello")
         self.send(1, "duplicate")
@@ -153,6 +185,49 @@ class TestBot(unittest.TestCase):
             asyncio.run(run())
         self.assertEqual(sent[0]["chat_id"], 7)
         self.assertIn("offline", sent[0]["text"])
+
+    def test_lorry_delivered_question_survives_restart(self):
+        import personal
+        from test_personal import workbook
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(personal, "DB", root / "books.db"))
+        self.enterContext(patch.object(personal, "refresh_ledger", return_value=""))
+        raw = workbook([["Date", "Description", "Amount"],
+                        ["2026-01-02", "Example", -30], ["2026-02-02", "Example", -30]])
+        with relay.closing(personal.database()) as con:
+            personal.import_statement(con, raw, "RUB", "bank")
+
+        def run(prompt, uid):
+            self.send(uid, prompt)
+            job = self.client.post("/poll").json()
+            with patch.object(worker, "relay", lambda path, payload: self.client.post(path, json=payload).json()):
+                worker.process(job)
+            with relay.closing(relay.db()) as con:
+                row = con.execute("SELECT id,reply,preview,mid FROM jobs").fetchone()
+            asyncio.run(relay.publish(AsyncMock(return_value={"message_id": uid}), 7, *row))
+            return row[1]
+
+        self.assertIn("Reply /classify 2", run("/vendors", 1))
+        relay.initialize()
+        with patch.object(worker, "personal_model", return_value='{"category":"housing","kind":"bill"}'):
+            self.assertIn("housing bill", run("That's what I pay my landlord", 2))
+        with relay.closing(personal.database()) as con:
+            self.assertFalse(con.execute("SELECT * FROM merchant_rules").fetchall())
+        self.assertIn("Updated 2 charges", run("Lorry, those were transfers between my accounts.", 3))
+        with relay.closing(personal.database()) as con:
+            self.assertEqual(con.execute("SELECT count(*) FROM entries WHERE category='transfer'").fetchone()[0], 2)
+        self.send(4, "groceries")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "groceries")
+
+    def test_charge_answers_require_clear_intent(self):
+        for answer in ["transfer flexible", "That was a transfer!", "это перевод", "groceries essential"]:
+            self.assertTrue(relay.charge_answer(answer, 2601).startswith("/classify 2601 "))
+        for answer in ["is it a transfer?", "not a transfer", "Jane, transfer", "maybe groceries", "yes"]:
+            self.assertIsNone(relay.charge_answer(answer, 2601))
+        with relay.closing(relay.db()) as con:
+            con.execute("INSERT INTO charge_wait VALUES(7,2601,0)")
+        self.send(1, "transfer")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "transfer")
 
     def test_preview_edit(self):
         self.send(1, "hi")

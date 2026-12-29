@@ -24,6 +24,7 @@ def initialize():
         con.executescript("""
         CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS charge_wait(owner INTEGER PRIMARY KEY, entry INTEGER, expires INTEGER);
         CREATE TABLE IF NOT EXISTS statement_wait(owner INTEGER PRIMARY KEY, ledger TEXT, file TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS documents (token TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS notices (token TEXT PRIMARY KEY);
@@ -41,6 +42,7 @@ def initialize():
             ("preview", "TEXT"),
             ("mid", "INTEGER"),
             ("approval", "TEXT"),
+            ("charge_id", "INTEGER"),
         ):
             if name not in columns:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -147,6 +149,132 @@ def statement_message(con, owner, prompt, document, count):
     return None, ledger if ledger.startswith("/undostatement ") else "/statement " + ledger, file_id
 
 
+HELP_TOPICS = {
+    "": """Ornith · Ask by name or choose a guide
+/help austin · cluster, jobs and projects
+/help flo · production runs and reports
+/help lorry · statements and budgets
+/help jane · mail, tasks and calendar
+/help bot · updates, laptop and chat settings
+
+/status · worker and pending requests
+/cancel · clear pending requests""",
+    "austin": """Austin · Cluster
+/cluster · connection and Slurm version
+/jobs · active jobs
+/jobs ID · details for a job or array task
+/jobs count · running tasks, including arrays
+/jobs failed · failures
+/jobs history · recent jobs
+/quota · /nodes · /unhealthy
+
+/project · list projects
+/project NAME · inspect one project
+/addproject NAME /path · /removeproject NAME
+/scripts NAME · /gitstatus NAME
+/pull NAME · /build NAME · /buildlog NAME [ornith-build.XXXXXXXX]
+/submit NAME FILE.sh OUTPUT [--exclude-unhealthy]
+
+/monitor [ID] · watch active jobs or one job
+/monitor list · show watches
+/monitor stop ID|all · stop watching
+/help flo · production and merging""",
+    "flo": """Austin · Production
+/flo PROJECT RUN auto · full run
+/flo PROJECT RUN auto from SOURCE_RUN · reuse calibration
+/flo PROJECT RUN auto from-fill SOURCE_RUN · reuse fill files
+/flo PROJECT RUN auto only SOURCE_RUN · correlations and merge, skip PDF
+/flo PROJECT RUN status · check progress
+/flo PROJECT RUN stop · stop automation
+
+Single stages
+/flo PROJECT RUN fill|calibrate|correlations|merge|report
+
+Custom files and scripts
+/merge PROJECT OUTPUT [fill|correlations|FILE.root]
+/monitor ID PROJECT OUTPUT fill|correlations|FILE.root
+/report PROJECT OUTPUT SCRIPT PDF""",
+    "lorry": personal.HELP,
+    "jane": personal.JANE_HELP,
+    "bot": """Ornith · Worker and laptop
+/status · worker and pending requests
+/cancel · clear pending requests
+/updatebot [both|pc|vps|status]
+/time · /resources · /battery · /disk
+/model · installed models
+/ollama · service and loaded model
+/mode fast|think · Austin and general chat
+/stats · last response timing
+/memory · inspect chat history
+/clear · clear chat history""",
+}
+
+
+# Translate only complete commands. Keep worker jobs compatible with older PCs.
+SHORTCUTS = {
+    "/start": "/help", "/queue": "/status",
+    "/accountant": "/help lorry", "/secretary": "/help jane",
+    "/project": "/projects", "/jobs count": "/n_jobs",
+    "/jobs failed": "/failed", "/jobs history": "/history",
+    "/monitor list": "/monitors", "/transfer review": "/transfers",
+    "/mode fast": "/fast", "/mode think": "/think",
+}
+
+
+def direct_command(prompt):
+    if re.fullmatch(r"/jobs [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
+        return "/job " + prompt.split()[1]
+    if re.fullmatch(r"/monitor stop (?:all|[0-9]{1,18}(?:_[0-9]{1,10})?)", prompt):
+        return "/unmonitor " + prompt.split()[2]
+    return SHORTCUTS.get(prompt, prompt)
+
+
+def charge_answer(prompt, entry):
+    """Only unambiguous statements can set an account-wide rule."""
+    text = " ".join(prompt.casefold().replace("’", "'").split()).rstrip(".!")
+    text = re.sub(r"^(?:hey[, ]+)?/?lorry[,!: ]+", "", text)
+    text = re.sub(r"^(?:please )?(?:(?:mark|classify|count|treat) (?:it|that|these|them) as |"
+                  r"(?:it|this|that)(?:'s| is| was) |(?:they|those|these) (?:are|were) )?(?:an? )?", "", text)
+    text = re.sub(r",? please$", "", text)
+    if re.fullmatch(r"(?:(?:internal|bank|money) )?transfers?(?: between (?:my|my own) accounts)?|"
+                    r"i (?:transferred|moved) (?:it|money) between my accounts|"
+                    r"(?:это )?перевод(?:ы)?(?: между своими счетами)?", text):
+        text = "transfer"
+    match = re.fullmatch(r"([a-z]+)(?:[, ]+(bill|essential|flexible))?", text)
+    if match and match[1] in personal.lorry.CHARGE_CATEGORIES | {"rent", "subscription"}:
+        return f"/classify {entry} {match[1]} {match[2] or ''}".strip()
+
+
+def contextual_answer(prompt, entry):
+    direct = charge_answer(prompt, entry)
+    if direct:
+        return direct
+    # Leave commands, changes of topic and other agents alone.
+    if re.match(r"(?i)^(?:/lorry\s+|(?:hey[, ]+)?lorry[,!: ]+)?(?:that|this|those|these|it|"
+                r"they|i paid|i sent|i send|i moved|i transferred|это|я перевел|я перевёл)\b", prompt):
+        return f"/classify {entry} explain {prompt}"
+    return prompt
+
+
+def follow_up(con, owner, msg, prompt):
+    now = int(time.time())
+    pending = con.execute("SELECT entry FROM charge_wait WHERE owner=? AND expires>?", (owner, now)).fetchone()
+    con.execute("DELETE FROM charge_wait WHERE owner=?", (owner,))
+    if msg.get("document"):
+        return prompt
+    original = msg.get("reply_to_message")
+    if original:
+        # An explicit Telegram reply takes precedence, even when it points elsewhere.
+        sender = original.get("from", {})
+        bot_id = os.environ.get("BOT_TOKEN", "").split(":")[0]
+        question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", original.get("text", ""))
+        if sender.get("is_bot") and str(sender.get("id")) == bot_id and question:
+            return contextual_answer(prompt, question[1])
+    elif pending:
+        return contextual_answer(prompt, pending[0])
+    return prompt
+
+
 def ingest(update, owner):
     uid = update["update_id"]
     msg = update.get("message", {})
@@ -165,17 +293,8 @@ def ingest(update, owner):
         prompt = msg.get("caption", "").strip()
     elif re.match(r"^\\lorry\b", prompt, re.I):
         prompt = "/lorry" + prompt[6:]
-    elif not callback and msg.get("reply_to_message"):
-        # Only a direct reply to this bot's recurring-charge question can use the short form.
-        original = msg["reply_to_message"]
-        sender = original.get("from", {})
-        bot_id = os.environ.get("BOT_TOKEN", "").split(":")[0]
-        question = re.search(r"(?m)^Reply /classify (\d+) CATEGORY TYPE ", original.get("text", ""))
-        answer = re.fullmatch(r"(?:(?:it|that)(?:['’]s| is) )?([a-z]+)(?: (bill|essential|flexible))?[.!]?",
-                              prompt.casefold())
-        if (sender.get("is_bot") and str(sender.get("id")) == bot_id and question and answer
-                and answer[1] in set(personal.RULES) | {"rent", "subscription", "other", "transfer"}):
-            prompt = f"/classify {question[1]} {answer[1]} {answer[2] or ''}".strip()
+    if not document and not callback:
+        prompt = direct_command(prompt)
     attachment = None
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
@@ -191,15 +310,18 @@ def ingest(update, owner):
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
             answer = approval = None
+            if not callback:
+                prompt = follow_up(con, owner, msg, prompt)
             upload = None if callback else statement_message(con, owner, prompt, document, count)
             if upload:
                 answer, prompt, attachment = upload
             elif callback or prompt.split()[0] == "/updatebot":
                 answer, approval = update_command(con, prompt, callback)
 
-            elif prompt in ("/start", "/help"):
-                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /buildlog NAME [ornith-build.XXXXXXXX] /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
-            elif prompt in ("/status", "/queue"):
+            elif prompt.split()[0] == "/help":
+                topic = prompt.replace("\t", " ").partition(" ")[2].strip().lower()
+                answer = HELP_TOPICS.get(topic, "Unknown help topic.\n" + HELP_TOPICS[""])
+            elif prompt == "/status":
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
             elif prompt == "/cancel":
@@ -370,7 +492,13 @@ async def publish(call, owner, uid, reply, preview, mid):
         mid = sent["message_id"]
     with closing(db()) as con:
         if reply:
+            # Bind only the latest delivered question. A newer owner request supersedes it.
+            con.execute("BEGIN IMMEDIATE")
+            con.execute("""INSERT OR REPLACE INTO charge_wait(owner,entry,expires)
+                SELECT ?,charge_id,? FROM jobs WHERE id=? AND charge_id IS NOT NULL
+                AND id+1=(SELECT cursor FROM state)""", (owner, int(time.time()) + 1800, uid))
             con.execute("DELETE FROM jobs WHERE id=?", (uid,))
+            con.commit()
         else:
             updated = con.execute(
                 """UPDATE jobs SET mid=?,
@@ -429,6 +557,7 @@ async def poll(authorization: str = Header("")):
 class Result(BaseModel):
     id: int
     lease: str
+    charge_id: int | None = Field(default=None, gt=0, le=2**63-1)
     approval: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
     reply: str = Field(min_length=1, max_length=4000)
 
@@ -438,9 +567,9 @@ async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
         changed = con.execute(
-            """UPDATE jobs SET reply=?,approval=?,prompt='',attachment=NULL,lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,charge_id=?,prompt='',attachment=NULL,lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, item.approval, item.id, item.lease),
+            (item.reply, item.approval, item.charge_id, item.id, item.lease),
         ).rowcount
         return {"accepted": bool(changed)}
 

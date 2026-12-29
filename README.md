@@ -156,7 +156,7 @@ MODEL=ornith:9b
 
 ### 4. Stop the old worker
 
-Skip this step on your first installation. Wait until `/queue` is empty.
+Skip this step on your first installation. Wait until `/status` shows zero pending requests.
 On the old PC, stop the update timer first. An update can restart the worker.
 
 ```bash
@@ -182,7 +182,7 @@ To switch back, repeat steps 4 and 5 with the PCs reversed. Enable automatic
 updates only on the active worker.
 
 For cluster access, set up [SSH](#optional-slurm-access) on the new PC.
-Check `/projects`. Register missing projects again or transfer
+Check `/project`. Register missing projects again or transfer
 `~/.config/ornith/projects.json` securely if the SSH aliases match.
 
 ## Troubleshooting
@@ -336,7 +336,7 @@ into chat. Unmatched questions without a name still go to Ornith.
 ## Accountant and secretary
 
 Both assistants run on the worker PC. Basic commands work without Ollama and SSH.
-Send `/accountant` or `/secretary` for examples. Use the commands below so
+Send `/help lorry` or `/help jane` for examples. Use the commands below so
 you can work directly with saved records. See Lorry’s model access below.
 
 ### Install on the worker PC
@@ -457,8 +457,9 @@ within the file. Check identical purchases when importing partial statements.
 | `/entries 2026-12 USD 1` | Review 15 transactions. Increase the page number to see more. |
 | `/category 17 groceries` | Correct the category of transaction 17. |
 | `/category 18 transfer` | Exclude one transfer entry from both totals. |
+| `/transfer 18` | Look up the opposite entry or list up to five possible matches without changing the books. |
 | `/transfer 18 29` | Mark both sides of a transfer. Use equal and opposite amounts in the same currency from different accounts. |
-| `/transfers` | Check existing entries again, refresh the workbook and show up to 12 recent automatic matches. |
+| `/transfer review` | Check existing entries again, refresh the workbook and show up to 12 recent automatic matches. |
 | `/accounts` | List account names, dates and transaction counts. |
 | `/undostatement RUB checking` | Ask for the original file and preview removing one import. |
 | `/clearaccount RUB checking` | Preview clearing every transaction for this currency and nickname. |
@@ -515,12 +516,14 @@ monthly limit minus recorded spending. It does not represent your bank balance.
 Lorry excludes transfers between your own accounts from income and spending.
 An explicit description such as “Внутрибанковский перевод между счетами”
 is enough even when you have imported only one side. For less specific
-descriptions, both entries must mention a transfer. Lorry matches a debit
+descriptions, both entries must mention a transfer. A saved transfer rule
+also counts as evidence for the outgoing side. A debit on the sending
+account should have a credit on the receiving account. Lorry matches a debit
 and a credit in different accounts only when the amounts and currencies
 match, the dates are at most one day apart and each entry has one possible
 match. Fees and purchases still count as spending.
 
-Two unrelated transfers can look alike. Use `/transfers` to check the results.
+Two unrelated transfers can look alike. Use `/transfer review` to check the results.
 Correct a false match with `/category ID CATEGORY` or use `/transfer ID ID`
 to mark a missed pair. Lorry keeps your manual corrections.
 
@@ -573,8 +576,15 @@ stay in place.
 After importing a statement, Lorry may ask about one repeated charge.
 The question shows the latest transaction ID next to the merchant, the
 account nickname, charge count, total and up to three examples. The forecast also shows the latest
-ID for each listed charge. Telegram and the VPS can see these details. Tap **Reply**
-on the question and type one of these answers.
+ID for each listed charge. Telegram and the VPS can see these details. You can answer in your next message within 30 minutes, even after a restart.
+For an older question, use Telegram **Reply** on that question or give the ID.
+
+For example, send `that was a transfer` or `groceries essential`. A clear answer
+sets the rule immediately. For a longer explanation such as “that’s what I pay
+my landlord”, Lorry can ask local Ollama for a suggestion. Send the suggested
+category to confirm it or supply a correction. Transfers ignore spending types,
+so `/classify 2601 transfer flexible` works like `/classify 2601 transfer`.
+Check the reported match count. An unmatched credit may still count as income.
 
 | Answer | How Lorry will treat matching charges |
 | --- | --- |
@@ -735,15 +745,31 @@ This leaves manual tasks and Google Calendar unchanged.
 To disconnect, revoke access in your Google account and remove the local
 token file.
 
+## Direct commands
+
+Send `/help` for the short menu. The VPS can show these guides while the PC is offline.
+
+| Guide | Topics |
+| --- | --- |
+| `/help austin` | Jobs, watches and projects |
+| `/help flo` | Production stages, automatic runs and reports |
+| `/help lorry` | Statements, budgets and vendor review |
+| `/help jane` | Tasks, mail and calendar |
+| `/help bot` | Worker updates, chat settings and laptop readings |
+
+Existing shortcuts still work. For example, `/queue` gives the same answer as
+`/status`. Use `/jobs count` to count running tasks and `/jobs` to list active
+jobs. Use `/monitor list` to inspect watches. Sending `/monitor` starts a watch.
+
 ## Settings and privacy
 
 | Telegram command | What it does |
 | --- | --- |
-| `/help` or `/start` | List commands. |
-| `/status` or `/queue` | Check the worker or the request queue. |
+| `/help` | Show the topic menu. |
+| `/status` | Check the worker or the request queue. |
 | `/cancel` | Discard pending requests, including queued commands. It cannot undo an action or cancel a Slurm job. Local generation may continue until the next preview. |
 | `/model` | Check the local model list. |
-| `/fast` or `/think` | Set the response mode for Austin and general chat. This overrides `THINKING` and survives a restart. |
+| `/mode fast` or `/mode think` | Set the response mode for Austin and general chat. This overrides `THINKING` and survives a restart. |
 | `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
 | `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
 
@@ -758,12 +784,12 @@ bytes and drops the oldest exchanges first. To stop saving history, send
 
 The default model settings use six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.
-Try `/fast` if the reply is empty. Set `STREAMING=false` for final replies
+Try `/mode fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
 Edit `~/.config/ornith/worker.env` and restart the worker.
 
 Jane and Lorry request Ollama thinking mode by default, including after a
-restart or `/fast`. Thinking may take longer. Use a model that supports it.
+restart or `/mode fast`. Thinking may take longer. Use a model that supports it.
 If your model cannot run in thinking mode, set `PERSONAL_THINKING=false`
 in the worker environment and restart the worker.
 
@@ -852,10 +878,10 @@ set `CLUSTER_AUTH=key` and restart the worker.
 | --- | --- |
 | /cluster | SSH login and squeue version |
 | /jobs | Your active jobs, partition, elapsed time and reason |
-| /n_jobs | Your running jobs across all partitions, counting each running array task separately without the 30-row limit |
-| /job 12345 or /job 12345_7 | Live queue first, then accounting for one job or array task |
-| /failed | Failed, cancelled, preempted and timed-out jobs in the past 24 hours |
-| /history | Completed jobs in the past 24 hours |
+| /jobs count | Your running jobs across all partitions, counting each running array task separately without the 30-row limit |
+| /jobs 12345 or /jobs 12345_7 | Live queue first, then accounting for one job or array task |
+| /jobs failed | Failed, cancelled, preempted and timed-out jobs in the past 24 hours |
+| /jobs history | Completed jobs in the past 24 hours |
 | /quota | Standard quota -s output |
 | /nodes | Partition summary from sinfo -s |
 
@@ -865,7 +891,7 @@ if it uses a different quota command. Queries time out after 22 seconds.
 Most results show up to 30 lines of 180 bytes each.
 
 You can also ask “Which of my jobs failed today?” Large results go directly
-to chat. Check model summaries with `/failed` or `/history`.
+to chat. Check model summaries with `/jobs failed` or `/jobs history`.
 
 ## Optional BMN production workflow
 
@@ -882,7 +908,7 @@ Send each command separately. Approve the first request before you continue.
 
 ```text
 /addproject bmn /path/to/qntools_macros
-/projects
+/project
 /project bmn
 /scripts bmn
 ```
@@ -1148,8 +1174,8 @@ The report has a six-minute SSH timeout and a 20 MiB PDF limit.
 | `/monitor` | Watch all jobs active now. If the queue is empty, no watch starts. |
 | `/monitor 5156057` | Watch one job or its active array tasks. |
 | `/monitor 5156057_268` | Watch one array task. |
-| `/monitors` | Show watches and the last successful check. |
-| `/unmonitor ID` or `/unmonitor all` | Stop one watch or all watches on this cluster. Jobs continue to run. |
+| `/monitor list` | Show watches and the last successful check. |
+| `/monitor stop ID` or `/monitor stop all` | Stop one watch or all watches on this cluster. Jobs continue to run. |
 
 Active jobs include pending and suspended jobs. A watch excludes jobs you
 submit later. Keep the worker awake and connected to SSH.
@@ -1160,7 +1186,7 @@ Set `MONITOR_SECONDS` in `worker.env` to change the interval. The minimum is
 sends one alert per watch. This usually takes five to ten minutes.
 
 A job can leave the queue after success, failure or cancellation.
-Check `/failed`, `/history` and your output files. Failed checks do not count.
+Check `/jobs failed`, `/jobs history` and your output files. Failed checks do not count.
 The worker restores watches from `~/.local/share/ornith/monitors.db`
 after a restart. It retries pending alerts after reconnection. The relay
 filters duplicate retries, but a crash can still cause duplicate messages.

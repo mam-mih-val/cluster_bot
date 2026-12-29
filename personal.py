@@ -27,6 +27,20 @@ FINANCE = {"/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/tr
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
             "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/recheckmail", "/dismiss"}
+JANE_HELP = """Let’s get the busy bits out of your head and onto the list. ✨
+/task 2027-01-15 14:00 Submit assignment · local reminder
+/tasks · open tasks and Gmail suggestions
+/mail · scan the last 100 received messages for tasks
+/recheckmail · reassess pending suggestions in the last 100 messages
+/mail review · check for missed requests
+/mail TOPIC · look for matching messages
+/schedule 3 · confirm the displayed Google Calendar entry
+/schedule 3 2027-01-15 15:30 · confirm with a different time
+/dismiss 3 · discard a suggestion
+/done 3 · close a local task
+/agenda · Google Calendar for the next seven days
+Calendar entries last 30 minutes. Use local time."""
+
 HELP = """Books open. Let’s see where every last penny went.
 Send /lorry, attach a PDF or .xlsx and choose an existing or new account.
 Use your currency and an account nickname. Telegram receives the entire file.
@@ -39,12 +53,13 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /undostatement RUB checking · send the original file to undo one import
 /clearaccount RUB checking · preview removing all transactions in one account
 /lorry reset · immediately delete transactions from ALL accounts and currencies
+/transfer 17 · find the other side across accounts
 /transfer 17 29 · exclude both sides of a transfer
-/transfers · recheck transfers across existing accounts
+/transfer review · recheck transfers across existing accounts
 /ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
-/category 17 transfer · correct an entry. Transfers are excluded.
+/category 17 groceries · correct one entry and recheck uncertain matches
 Lorry, what's my budget?
 Lorry, graph spending for the last 6 months
 Lorry, transport is essential
@@ -1160,8 +1175,11 @@ def accountant(con, args, fetch, suggest=None, ask=None):
         if category not in lorry.CHARGE_CATEGORIES:
             return lorry.classification_help(con, entry)
         kind = parts[2].lower() if len(parts) == 3 else None
-        if kind not in (None, "bill", "essential", "flexible") or (category == "transfer" and kind):
+        if kind not in (None, "bill", "essential", "flexible"):
             return lorry.classification_help(con, entry)
+        if category == "transfer":
+            # Transfers never enter the spending forecast, regardless of the supplied type.
+            kind = "flexible"
         if not kind:
             kind = ("bill" if category in lorry.BILLS else
                     "essential" if category in lorry.DEFAULT_NEEDS else "flexible")
@@ -1192,6 +1210,8 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             GROUP BY currency,account ORDER BY currency,account""")
         return "\n".join(f"{c} · {a} · {start} to {end} · {n} entries"
                          for c,a,start,end,n in rows)[:3800] or "No accounts yet. Send /lorry to import a statement."
+    if cmd == "/transfer" and len(parts) == 1 and parts[0].isdigit():
+        return lorry.transfer_detail(con, parts[0])
     if cmd == "/transfer" and len(parts) == 2 and all(x.isdigit() for x in parts):
         with con:
             con.execute("BEGIN IMMEDIATE")

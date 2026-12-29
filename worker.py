@@ -922,6 +922,7 @@ def agent_request(original, voice, routed, job_id):
 
 def process(job):
     token = None
+    question = {}
     job = dict(job)
     try:
         # Check the literal command before voice shortcuts or chat normalization.
@@ -945,7 +946,10 @@ def process(job):
             data = None
             try:
                 with personal.closing(personal.database()) as con:
-                    if words[0] in ("/statement", "/undostatement"):
+                    if (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
+                            and re.fullmatch(r"[0-9]{1,19}", words[1])):
+                        reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
+                    elif words[0] in ("/statement", "/undostatement"):
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
                             lambda labels: lorry.categorize(labels, personal_model), personal_model)
@@ -953,6 +957,11 @@ def process(job):
                         reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:
                         reply = secretary.handle(con, words, job["id"], personal_model)
+                    # Only deterministic ledger handlers may open a follow-up, never chat or mail.
+                    if words[0] in {"/statement", "/vendors", "/recurring", "/classify"}:
+                        match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", reply)
+                        if match:
+                            question["charge_id"] = int(match[1])
             except personal.InputError as exc:
                 reply = str(exc)
             except Exception as exc:
@@ -998,6 +1007,7 @@ def process(job):
                     "lease": job["lease"],
                     "reply": signed(job.get("voice"), reply),
                     "approval": token,
+                    **question,
                 },
             )
         except (
