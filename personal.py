@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
+from itertools import chain, islice
 import base64
 import hmac
 import io
@@ -22,7 +23,7 @@ from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
 FINANCE = {"/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
-           "/undostatement", "/clearaccount", "/confirmcleanup",
+           "/undostatement", "/clearaccount", "/confirmcleanup", "/transfers",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
             "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/recheckmail", "/dismiss"}
@@ -38,6 +39,7 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /clearaccount RUB checking · preview removing all transactions in one account
 /lorry reset · immediately delete transactions from ALL accounts and currencies
 /transfer 17 29 · exclude both sides of a transfer
+/transfers · recheck transfers across existing accounts
 /ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
@@ -96,6 +98,7 @@ def database():
         CREATE TABLE IF NOT EXISTS merchant_rules(currency TEXT, account TEXT, merchant TEXT,
             category TEXT, kind TEXT, PRIMARY KEY(currency,account,merchant));
         CREATE TABLE IF NOT EXISTS entry_sources(entry_id INTEGER PRIMARY KEY, source TEXT);
+        CREATE TABLE IF NOT EXISTS transfer_pairs(entry_id INTEGER PRIMARY KEY, partner INTEGER, original TEXT);
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
             title TEXT, due INTEGER, state TEXT, event TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS reminders(key TEXT PRIMARY KEY);
@@ -119,7 +122,7 @@ def money(value):
 
 def classify(text, amount):
     text = text.casefold()
-    if re.search("own account|internal transfer|между своими|перевод себе|между моими счетами", text):
+    if lorry.transfer_hint(text) == "own":
         return "transfer"
     if amount > 0:
         if re.search("payroll|salary|зарплат", text):
@@ -172,6 +175,11 @@ def excel_columns(row, currency):
             for alias in reversed(aliases) if alias in names}
 
 
+def transaction_header(columns):
+    return ({"date", "description"} <= columns.keys() and
+            ("amount" in columns or {"credit", "debit"} <= columns.keys()))
+
+
 class StatementLayout:
     """Ask only for column positions. Never execute model output or accept generated amounts."""
     def __init__(self, con, account, currency, ask):
@@ -213,9 +221,19 @@ class StatementLayout:
 
     def infer(self, labels, kind, known):
         names = {i: " ".join(str(x).split())[:64] for i, x in enumerate(labels) if x}
-        digest = sha256(json.dumps([self.account, self.currency, kind, names]).encode()).hexdigest()
+        # Layouts describe column positions, not an account or its transactions.
+        digest = sha256(json.dumps([self.currency, kind, names]).encode()).hexdigest()
         cached = self.con.execute("SELECT mapping FROM statement_layouts WHERE fingerprint=?",
                                   (digest,)).fetchone()
+        if not cached and digest not in self.pending:
+            # Migrate exact matches from the older, account-specific cache.
+            accounts = self.con.execute("SELECT DISTINCT account FROM imports WHERE currency=?", (self.currency,))
+            for account, in accounts:
+                old = sha256(json.dumps([account, self.currency, kind, names]).encode()).hexdigest()
+                cached = self.con.execute("SELECT mapping FROM statement_layouts WHERE fingerprint=?",
+                                          (old,)).fetchone()
+                if cached:
+                    break
         if cached:
             response = cached[0]
         elif digest in self.pending:
@@ -298,23 +316,30 @@ def workbook_rows(raw, currency=None, layout=None):
                 continue
             header = None
             candidate = None
-            for num, row in enumerate(sheet.iter_rows(values_only=True, max_col=80), 1):
+            rows = sheet.iter_rows(values_only=True, max_col=80)
+            first = list(islice(rows, 50))
+            # A dated account summary can look like a table. Give the actual
+            # bank header priority before asking the model to infer anything.
+            recognized = any(transaction_header(excel_columns(r, currency)) for r in first)
+            for num, row in enumerate(chain(first, rows), 1):
                 if num > 20050:
                     raise InputError("Split the worksheet into smaller files.")
                 if layout:
                     cells = [v for v in row if v is not None and v != ""]
                     if len(cells) == 2 and layout.total(str(cells[0]), cells[1]):
                         continue
+                    if header is None and len(cells) == 4:
+                        # Alfa places the account details and totals side by side.
+                        layout.total(str(cells[2]), cells[3])
                 if header is None:
                     cols = excel_columns(row, currency)
                     if len(cols) > len(best):
                         best = set(cols)
-                    if {"date", "description"} <= cols.keys() and (
-                            "amount" in cols or {"credit", "debit"} <= cols.keys()):
+                    if transaction_header(cols):
                         header = cols
                         header_date, header_desc = row[cols['date']], row[cols['description']]
                         continue
-                    if layout and candidate and dated(row):
+                    if layout and not recognized and candidate and dated(row):
                         known = excel_columns(candidate, currency)
                         for i, name in enumerate(candidate):
                             if str(name).casefold() in PDF_HEADERS["balance"]:
@@ -703,9 +728,12 @@ def account_headers(raw):
                     if "date" in excel_columns(row, None) or dated(row):
                         break
                     # Long numeric Excel cells may have lost digits or leading zeros.
-                    header.append(" ".join(str(v) if isinstance(v, str) or
-                                           (type(v) is int and 0 <= v < 10**15) else "?"
-                                           for v in row if v is not None))
+                    values = [str(v) if isinstance(v, str) or
+                              (type(v) is int and 0 <= v < 10**15) else "?"
+                              for v in row if v is not None and v != ""]
+                    if len(values) > 2 and ACCOUNT_LABEL.fullmatch(values[0].strip()):
+                        values = values[:2]
+                    header.append(" ".join(values))
                 yield header
 
 
@@ -832,6 +860,7 @@ def reset_books(con, job_id):
         preserve_entry_ids(con)
         con.execute("DELETE FROM ledger_cleanup")
         con.execute("DELETE FROM entry_sources")
+        con.execute("DELETE FROM transfer_pairs")
         con.execute("DELETE FROM import_entries")
         con.execute("DELETE FROM account_numbers")
         con.execute("DELETE FROM imports")
@@ -860,6 +889,7 @@ def confirm_cleanup(con, token):
                         ((currency, row[0]) for row in files))
         con.executemany("DELETE FROM account_numbers WHERE currency=? AND digest=?",
                         ((currency, row[0]) for row in files))
+        lorry.reconcile_transfers(con)
     return (f"Removed {removed} transactions and {len(files)} statement records from {currency} {account}. "
             f"{refresh_ledger(con)}\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
 
@@ -973,6 +1003,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
         if signature:
             con.execute("INSERT OR IGNORE INTO account_numbers VALUES(?,?,?)", (currency, digest, signature))
         con.executemany("INSERT OR IGNORE INTO statement_layouts VALUES(?,?)", layout.pending.items())
+        pairs = lorry.reconcile_transfers(con)
     if unknown:
         guesses = suggest(list(unknown))
         with con:
@@ -984,6 +1015,8 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
     lines.extend([f"Account {account} · Combined totals across all {currency} accounts", refresh_ledger(con)])
+    if pairs:
+        lines.append(f"Across the ledger, {pairs} matched transfer pairs excluded. Check /transfers.")
     for mapping in layout.used[:4]:
         lines.append("Check inferred columns (from 1) · " + mapping)
     if layout.checked:
@@ -1113,6 +1146,22 @@ def accountant(con, args, fetch, suggest=None, ask=None):
         return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con)]))
     if cmd == "/ledger" and not parts:
         return refresh_ledger(con)
+    if cmd == "/transfers" and not parts:
+        with con:
+            con.execute("BEGIN IMMEDIATE")
+            pairs = lorry.reconcile_transfers(con)
+        lines = [f"Matched {pairs} transfer pairs across accounts. Excluded from income and spending."]
+        for cur, outgoing, incoming in con.execute("""SELECT currency,
+                sum(CASE WHEN cents<0 THEN -cents ELSE 0 END),sum(CASE WHEN cents>0 THEN cents ELSE 0 END)
+                FROM entries WHERE category='transfer' GROUP BY currency ORDER BY currency"""):
+            lines.append(f"{cur} · All transfers out {fmt(outgoing)} · in {fmt(incoming)}")
+        for day, cur, cents, src, dest, debit, credit in con.execute("""SELECT d.day,d.currency,-d.cents,
+                d.account,c.account,d.id,c.id FROM transfer_pairs p JOIN entries d ON d.id=p.entry_id
+                JOIN entries c ON c.id=p.partner WHERE d.cents<0 ORDER BY d.day DESC,d.id DESC LIMIT 12"""):
+            lines.append(f"{day} · {fmt(cents)} {cur} · {src} #{debit} → {dest} #{credit}")
+        lines.extend(["Review /entries. Use /transfer ID ID to match a pair or /category ID CATEGORY to correct an entry.",
+                      refresh_ledger(con)])
+        return "\n".join(lines)
     if cmd == "/accounts" and not parts:
         rows = con.execute("""SELECT currency,account,min(day),max(day),count(*) FROM entries
             GROUP BY currency,account ORDER BY currency,account""")
@@ -1128,6 +1177,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
                 return "Choose equal and opposite amounts in the same currency from different accounts."
             con.execute("UPDATE entries SET category='transfer' WHERE id IN (?,?)", parts)
             con.executemany("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", [(i,) for i in parts])
+            lorry.reconcile_transfers(con)
         return "Both entries excluded from income and spending. " + refresh_ledger(con)
     if cmd in ("/statement", "/undostatement"):
         if not (len(parts) == 2 or (cmd == "/statement" and
@@ -1157,6 +1207,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             changed = con.execute("UPDATE entries SET category=? WHERE id=?", (parts[1], parts[0]))
             if changed.rowcount:
                 con.execute("INSERT OR REPLACE INTO entry_sources VALUES(?,'manual')", (parts[0],))
+                lorry.reconcile_transfers(con)
         return "Category updated. " + refresh_ledger(con) if changed.rowcount else "Entry not found."
     if cmd not in ("/month", "/entries", "/budget") or len(parts) not in (2, 3):
         return HELP

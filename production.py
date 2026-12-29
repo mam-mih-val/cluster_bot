@@ -205,8 +205,28 @@ def settings(projects, name, host, script):
     return {**p, "script": script}
 
 
+# Scan the entire file on the cluster, even when Telegram only gets the ends.
+# A target can finish while a different target fails in a parallel build.
+SCAN_BUILD = r"""
+scan_build() {
+    LC_ALL=C awk '
+        {
+            gsub(/\033\[[0-9;]*[a-zA-Z]/, "")
+            s = tolower($0)
+            if (s ~ /(^|[[:space:]])(fatal )?error:|^cmake error|undefined reference|cannot find -l|^failed: |^ninja: build stopped/ ||
+                s ~ /disk quota exceeded|no space left on device|killed signal terminated program|cmake: command not found|unknown argument -j/ ||
+                s ~ /(^|\/|[[:space:]])g?make(\[[0-9]+\])?: \*\*\*|error while loading shared libraries|(glibcxx|cxxabi)_[0-9.]+.*not found|ornith: setup did not complete/)
+                failed = 1
+            if (s ~ /\[100%\].*built target |^ninja: no work to do|^g?make: nothing to be done/)
+                complete = 1
+        }
+        END {print failed ? "error" : (complete ? "complete" : "clean")}
+    ' "$1"
+}
+"""
+
 # All remote commands are fixed. Data is passed as quoted positional arguments.
-CHECK = r"""
+CHECK = SCAN_BUILD + r"""
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
 cd -- "$1" || exit 19
@@ -300,6 +320,7 @@ elif [[ $3 == build ]]; then
         trap - EXIT
     fi
     cmake --build build -- -j4 > "$ornith_build_log" 2>&1 || exit 18
+    scan_build "$ornith_build_log" || exit 33
 else
     mkdir -p -- "$out"
     mkdir -- "$out/.ornith-submitted" || exit 14
@@ -314,15 +335,32 @@ fi
 
 BUILD_LOG = r"ornith-build\.[A-Za-z0-9]{8}"
 BUILD_LOG_NOTICE = "Failed build logs go to Telegram (up to 1 MiB)."
+SUBMIT_LOG_NOTICE = "Failed sbatch logs go to Telegram (up to 1 MiB)."
 LOG_LIMIT = 1024 * 1024
-READ_BUILD_LOG = r"""
+READ_BUILD_LOG = SCAN_BUILD + r"""
 set -euo pipefail
 cd -P -- "$1"
 [[ $PWD == "$1" && ! -L build && -d build ]]
-file=build/$2
-[[ -f $file && ! -L $file && -O $file && $(stat -c %h -- "$file") == 1 ]]
+eligible() {
+    [[ $1 =~ ^build/ornith-build\.[a-zA-Z0-9]{8}$ && -f $1 && -r $1 &&
+       ! -L $1 && -O $1 && $(stat -c %h -- "$1") == 1 ]]
+}
+if [[ -n $2 ]]; then
+    file=build/$2
+else
+    # Before the worker recorded build results, only the remote files existed.
+    file=
+    for candidate in build/ornith-build.????????; do
+        if [[ -z $file || $candidate -nt $file ]] && eligible "$candidate"; then
+            file=$candidate
+        fi
+    done
+    [[ -n $file ]] || exit 42
+fi
+eligible "$file"
 size=$(stat -c %s -- "$file")
-echo "$size"
+verdict=$(scan_build "$file")
+echo "${file##*/} $size $verdict"
 if (( size > $3 )); then
     head -c "$(($3 / 2))" -- "$file"
     printf '\n[... middle of build log omitted ...]\n'
@@ -355,45 +393,86 @@ def diagnose_build(text):
          "Check the CMake version and PATH in the project's Bash setup."),
         (r"cmake error", "CMake reported a configuration error. Check the cache and dependencies."),
         (r"\berror:", "Check the first compiler diagnostic and its source location."),
+        (r"(?:g?make(?:\[\d+\])?: \*\*\*|ninja: build stopped|^FAILED: )",
+         "A build target failed. Check the preceding diagnostics."),
     ]
     for pattern, hint in rules:
-        match = re.search(pattern, text, re.I)
+        match = re.search(pattern, text, re.I | re.M)
         if match:
             start = text.rfind("\n", 0, match.start()) + 1
             line = text[max(start, match.start() - 180):match.end() + 180].partition("\n")[0]
             return f"{hint}\nLog excerpt · {line.strip()[:420]}"
-    return "I found no specific cause in the available output. Check the log for the first failed command."
+    return "No recognized build errors in the available output."
 
 
 def build_log(ssh, root, filename):
-    if not re.fullmatch(BUILD_LOG, filename):
+    if filename and not re.fullmatch(BUILD_LOG, filename):
         raise PreflightError("Use the exact ornith-build.XXXXXXXX filename.")
+    status = ""
+    with closing(report_database()) as con:
+        saved = con.execute("SELECT filename,status FROM build_logs WHERE host=? AND root=?",
+                            (ssh[-1], root)).fetchone()
+    if saved and (not filename or filename == saved[0]):
+        filename, status = saved
+        if not re.fullmatch(BUILD_LOG, filename):
+            raise PreflightError("Invalid saved build log name.")
     cmd = ["bash", "-c", READ_BUILD_LOG, "ornith", root, filename, str(LOG_LIMIT)]
     try:
         run = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, timeout=25)
     except (OSError, subprocess.TimeoutExpired):
         return "Could not retrieve the build log over SSH."
-    size, _, raw = run.stdout.partition(b"\n")
-    if run.returncode or not re.fullmatch(rb"[0-9]{1,20}", size):
+    header, _, raw = run.stdout.partition(b"\n")
+    if run.returncode == 42:
+        return "No readable Austin build logs found in build/."
+    match = re.fullmatch(r"(" + BUILD_LOG + r") ([0-9]{1,20}) (error|clean|complete)",
+                         header.decode(errors="replace"))
+    if run.returncode or not match or (filename and match[1] != filename):
         return "Could not read the build log. Check the filename, ownership and SSH access."
+    filename, size, verdict = match.groups()
+    if verdict == "error" and not status.startswith("Build failed"):
+        status = "Build log shows a failure"
+    elif not status:
+        status = ("Build appears successful" if verdict == "complete" else "Build unconfirmed") + " (no saved exit status)"
+    summary = f"{status} · {filename}"
     if not raw:
-        return "The build log is empty."
+        return summary + "\nThe build log is empty."
+    text = clean_log(raw)
+    if not text.strip():
+        return summary + "\nNo readable text in the build log."
+    if verdict == "complete" and status.startswith(("Build succeeded", "Build appears successful")):
+        summary += "\nFound a completion message and no fatal errors."
+    else:
+        diagnosis = diagnose_build(text)
+        if verdict == "error" and diagnosis.startswith("No recognized"):
+            diagnosis = "The full log contains an error outside the readable excerpts."
+        summary += "\n" + diagnosis
+    label = "First and last 512 KiB" if int(size) > LOG_LIMIT else "Build log"
+    return summary + "\n" + queue_log(filename, text, label)
+
+
+def clean_log(raw):
     text = raw.decode("utf-8", errors="replace")
     text = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]|[\x00-\x08\x0b-\x1f\x7f]", "", text)
     text = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1[hidden]@", text)
     text = re.sub(r"(?im)^.*(?:authorization:|(?:password|token|secret|api_key)\s*[:=]).*$",
                   "[sensitive line removed]", text)
-    if not text.strip():
-        return "No readable text in the build log."
-    diagnosis = diagnose_build(text)
+    return text
+
+
+def queue_log(filename, text, label):
     try:
         with closing(report_database()) as con:
             con.execute("INSERT INTO report_outbox VALUES(?,?,?)",
                         (secrets.token_hex(16), filename + ".log", text.encode()))
     except (OSError, sqlite3.Error):
-        return diagnosis + "\nCould not queue the log. Check worker storage."
-    label = "First and last 512 KiB" if int(size) > LOG_LIMIT else "Build log"
-    return f"{diagnosis}\n{label} queued for Telegram."
+        return "Could not queue the log. Check worker storage."
+    return f"{label} queued for Telegram."
+
+
+def remember_build(ssh, root, log, status):
+    with closing(report_database()) as con:
+        con.execute("INSERT OR REPLACE INTO build_logs VALUES(?,?,?,?)",
+                    (ssh[-1], root, log.removeprefix("build/"), status))
 
 
 def git_remote_error(command, stderr):
@@ -444,6 +523,7 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
         if action == "build" and snapshot:
             log = (exc.stdout or b"").decode(errors="replace").strip()
             if re.fullmatch("build/" + BUILD_LOG, log):
+                remember_build(ssh, p["directory"], log, "Build timed out")
                 return (f"Build timed out. Status unknown. Log: {p['directory']}/{log}\n"
                         + build_log(ssh, p["directory"], log.split("/")[1]))
         return None
@@ -461,12 +541,22 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
     if run.returncode == 29:
         raise PreflightError(f"Build preview failed. Missing or unreadable setup file on the cluster: {p['setup']}")
     if action == "build" and snapshot:
-        log = run.stdout.strip()
-        if run.returncode in (0, 18) and re.fullmatch("build/" + BUILD_LOG, log):
+        log, _, verdict = run.stdout.strip().partition("\n")
+        if run.returncode in (0, 18, 33) and re.fullmatch("build/" + BUILD_LOG, log):
             path = f"{p['directory']}/{log}"
-            if run.returncode:
-                return f"Build failed. Log: {path}\n" + build_log(ssh, p["directory"], log.split("/")[1])
-            return f"Build succeeded. Log: {path}"
+            if run.returncode == 18:
+                status = "Build failed"
+            elif run.returncode or verdict not in ("error", "complete", "clean"):
+                status = "Build unconfirmed. Could not check the build log"
+            elif verdict == "error":
+                status = "Build failed. CMake returned 0 but the log shows a failure"
+            else:
+                status = "Build succeeded"
+            remember_build(ssh, p["directory"], log, status)
+            if status == "Build succeeded":
+                evidence = "Completion confirmed" if verdict == "complete" else "CMake returned 0"
+                return f"{status}. {evidence}, no errors found in the log. Log: {path}"
+            return f"{status}. Log: {path}\n" + build_log(ssh, p["directory"], log.split("/")[1])
         return None
     if run.returncode:
         if run.returncode == 17:
@@ -508,6 +598,9 @@ def normalize(prompt):
     git = r" from (?:git|github|origin)"
     patterns = [
         (rf"(?:update|pull|git pull|pull updates for) {project}(?:{cluster}(?:{git})?|{git}(?:{cluster})?)?", "pull"),
+        (rf"(?:check|read|show|send)(?: me)? (?:the )?(?:last |latest )?build log (?:of |for )?{project}", "buildlog"),
+        (rf"did {project} build(?: successfully)?", "buildlog"),
+        (rf"did (?:the )?(?:last |latest )?build (?:of |for ){project} (?:succeed|fail|finish)", "buildlog"),
         (rf"(?:build|rebuild) {project}(?:{cluster})?", "build"),
         (rf"(?:check |show )?(?:the )?git status (?:of |for )?{project}(?:{cluster})?", "gitstatus"),
     ]
@@ -700,7 +793,7 @@ def project_command(words, host, ssh, plan=None):
 def handle(prompt, host, ssh):
     normalized = normalize(prompt)
     words = normalized.split()
-    if normalized != prompt and words[0] in ("/pull", "/build", "/gitstatus", "/flo"):
+    if normalized != prompt and words[0] in ("/pull", "/build", "/buildlog", "/gitstatus", "/flo"):
         # Prefer the exact registered spelling. Never guess between two aliases.
         projects = profiles()
         if words[1] not in projects:
@@ -753,10 +846,10 @@ def handle(prompt, host, ssh):
     elif action == "report":
         return report_handle(ssh, words[1:])
     elif action == "buildlog":
-        if len(words) != 3 or not re.fullmatch(NAME, words[1]):
-            raise PreflightError("Use /buildlog PROJECT ornith-build.XXXXXXXX")
+        if len(words) not in (2, 3) or not re.fullmatch(NAME, words[1]):
+            raise PreflightError("Use /buildlog PROJECT [ornith-build.XXXXXXXX]")
         root = settings(profiles(), words[1], host, "")["directory"]
-        return build_log(ssh, root, words[2]), None
+        return build_log(ssh, root, words[2] if len(words) == 3 else ""), None
     elif action == "merge":
         if len(words) == 3:
             return recent_merges(ssh, words[1:]), None
@@ -1060,6 +1153,8 @@ def report_database():
     con = sqlite3.connect(DB, isolation_level=None)
     con.execute("""CREATE TABLE IF NOT EXISTS report_outbox(
         token TEXT PRIMARY KEY, filename TEXT, data BLOB)""")
+    con.execute("""CREATE TABLE IF NOT EXISTS build_logs(
+        host TEXT,root TEXT,filename TEXT,status TEXT,PRIMARY KEY(host,root))""")
     return con
 
 
@@ -1232,19 +1327,33 @@ case $stage in
         [[ ! -e $published && ! -L $published ]] || exit 13
         files+=("$work/$run.root") ;;
 esac
-for f in "${files[@]}"; do [[ -f $f && ! -L $f && -s $f ]] || exit 15; done
+# Bash before 4.4 treats an empty array expansion as unbound under set -u.
+# Fill and seed have no previous stage files to validate or fingerprint.
+if [[ $stage != fill && $stage != seed ]]; then
+    for f in "${files[@]}"; do [[ -f $f && ! -L $f && -s $f ]] || exit 15; done
+fi
 snapshot=$(
-    { echo "$base"; if (( ${#files[@]} )); then
+    { echo "$base"; if [[ $stage != fill && $stage != seed ]]; then
         printf '%s\0' "${files[@]}" | xargs -0 stat -c '%n %i %s %y %z'
     fi; } | sha256sum | cut -d' ' -f1
 )
 if [[ -z $expected ]]; then echo "$n $snapshot $revision"; exit; fi
 [[ $snapshot == "$expected" ]] || exit 14
 if [[ -n $setup ]]; then
+    # Site environment scripts often set generic variables such as root and
+    # script. Keep Slurm arguments and validated paths outside their scope.
+    load_flo_setup() {
+        local root run stage lists model efficiency expected exclude work dest script
+        local base n mode prior calibration files published
+        source "$setup" >&2
+    }
+    trap 'exit 18' EXIT
+    shopt -u nullglob
     set +u
-    source "$setup" >&2
+    load_flo_setup
     set -eu -o pipefail
     cd "$root"
+    trap - EXIT
 fi
 export FLO_LIST_DIR="$lists" FLO_CALIB_FILE="$work/CnSn.h16.root" FLO_EFFICIENCY_FILE="$efficiency"
 export LD_LIBRARY_PATH="$root/build:$root/build/_deps/qntools-build/src/base:$root/build/_deps/qntools-build/src/correction:${LD_LIBRARY_PATH:-}"
@@ -1267,14 +1376,25 @@ case $stage in
             mv -T "$work/.calibration.tmp" "$work/CnSn.h16.root"
         fi ;;
     fill|correlations)
-        mkdir -p output batch/log
-        if [[ $stage == fill ]]; then mkdir "$work"; echo "$base" > "$work/.flo"; fi
-        mkdir "$dest"
+        command -v sbatch >/dev/null || exit 19
+        mkdir -p output batch/log || exit 20
+        if [[ $stage == fill ]]; then
+            mkdir "$work" && echo "$base" > "$work/.flo" || exit 20
+        fi
+        mkdir "$dest" || exit 20
         # Retain generated SBATCH headers and mark only successful tasks.
-        copy=$(mktemp "$dest/.script.XXXXXXXX")
-        cat "$script" > "$copy"
-        printf '\ntouch -- "$out/.done"\n' >> "$copy"
-        sbatch "${opts[@]}" --array=1-"$n" "$copy" "$run/$stage" ;;
+        copy=$(mktemp "$dest/.script.XXXXXXXX") || exit 20
+        cat "$script" > "$copy" || exit 20
+        printf '\ntouch -- "$out/.done"\n' >> "$copy" || exit 20
+        log=$(mktemp "$dest/ornith-submit.XXXXXXXX") || exit 20
+        if job=$(sbatch "${opts[@]}" --array=1-"$n" "$copy" "$run/$stage" 2>"$log"); then
+            printf '%s\n' "$job"
+        else
+            rc=$?
+            printf '%s %s\n' "${log##*/}" "$rc"
+            head -c 1048576 -- "$log"
+            exit 21
+        fi ;;
     calibrate|merge)
         tmp=$(mktemp -d "$work/.$stage.XXXXXXXX")
         trap 'rm -f -- "$tmp/result.root" "$tmp/list"; rmdir -- "$tmp"' EXIT
@@ -1285,13 +1405,40 @@ case $stage in
         ln -T "$tmp/result.root" "$dest"
         echo "$dest" ;;
     report)
-        ./process "$work/$run.root" "$model" "$work/report" > "$work/process.log" 2>&1
+        ./process "$work/$run.root" "$model" "$work/report" > "$work/process.log" 2>&1 || exit 16
         pdf=$work/report/report.pdf
         [[ -f $pdf && ! -L $pdf ]] || exit 16
         ln -T "$pdf" "$published"
         head -c 20971521 "$published" ;;
 esac
 """
+
+
+def submission_failure(raw, work, stage):
+    header, _, output = raw.partition(b"\n")
+    match = re.fullmatch(rb"(ornith-submit\.[A-Za-z0-9]{8}) ([0-9]{1,3})", header)
+    if not match:
+        return f"Could not confirm sbatch. Check /jobs and {work}/{stage}/ornith-submit.* before retrying."
+    filename, code = (field.decode() for field in match.groups())
+    text = clean_log(output).strip()
+    lines = [f"sbatch failed (exit {code}). Check /jobs before retrying.",
+             f"Submission log · {work}/{stage}/{filename}"]
+    if text:
+        error = next((line for line in text.splitlines() if "error" in line.lower()), text.splitlines()[0])
+        lines.insert(1, error[:500])
+        for pattern, hint in (
+            ("invalid job array|array size", "Check the number of input lists against Slurm's maximum array size."),
+            ("partition", "Check the Slurm partition and your access to it."),
+            ("invalid account|qos|submit limit", "Check Slurm account, QoS and submission limits."),
+            ("node name|node list|hostlist", "Check the NCX exclusions in the preview."),
+            ("permission denied|disk quota|no space", "Check write permissions, free space and quota."),
+            ("unable to contact|socket timed out", "Check the Slurm controller connection from the login node."),
+        ):
+            if re.search(pattern, text, re.I):
+                lines.insert(2, hint)
+                break
+        lines.append(queue_log(filename, text, "Submission log"))
+    return "\n".join(lines)
 
 
 def flo_handle(ssh, args, plan=None, chain=None):
@@ -1335,6 +1482,16 @@ def flo_handle(ssh, args, plan=None, chain=None):
         raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
     work = f"{root}/output/{run}"
     if result.returncode:
+        if result.returncode == 21 and plan and stage in ("fill", "correlations"):
+            raise PreflightError(submission_failure(result.stdout, work, stage))
+        check = f"{work}/process.log" if stage == "report" else work
+        phase = "execution" if plan else "input check"
+        if not plan and result.returncode == 1:
+            diagnostic = clean_log(result.stderr)
+            error = next((line for line in diagnostic.splitlines()
+                          if re.match(r"^(?:bash|ornith|stat|sha256sum|git|xargs|grep|fatal):", line)), "")
+            raise PreflightError(f"{stage} input check failed before execution. "
+                                 + (error[:420] or "Check site tools and input file permissions."))
         raise PreflightError({
             11: "Check project path, symlinks and tracked changes.",
             12: "Check generated scripts, build, lists, model, geometry and efficiency.",
@@ -1342,7 +1499,12 @@ def flo_handle(ssh, args, plan=None, chain=None):
             14: "Run inputs or build changed. Check the run and preview again.",
             17: f"Merge failed. Check {work}/{stage}.*.log.",
             15: "Incomplete stage. Check job logs and all task outputs.",
-        }.get(result.returncode, f"flo_env failed ({result.returncode}). Check /jobs and {work} including process.log."))
+            16: f"Report generation failed. Check {work}/process.log.",
+            18: f"Environment setup failed before {stage}. Check {setup} in non-interactive Bash.",
+            19: "sbatch is missing from PATH after setup. No jobs submitted.",
+            20: f"Could not prepare {work}/{stage} or batch/log. Check permissions and quota. No jobs submitted.",
+            255: "SSH connection lost. Check /jobs and the output directory before retrying.",
+        }.get(result.returncode, f"{stage} {phase} failed (exit {result.returncode}). Check /jobs and {check}."))
     token = secrets.token_hex(16)
     if plan and stage == "report":
         return queue_pdf(token, f"report.{run}.pdf", result.stdout, work + "/process.log")
@@ -1365,7 +1527,8 @@ def flo_handle(ssh, args, plan=None, chain=None):
     n, snapshot, head = value.split()
     if chain:
         return flo_handle(ssh, args, {"snapshot": snapshot, "spec": spec}, chain)
-    preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage].format(run=run)}\n"
+    notice = SUBMIT_LOG_NOTICE + "\n" if stage in ("fill", "correlations") else ""
+    preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage].format(run=run)}\n{notice}"
                f"Tasks 1–{n} · lists {paths[0]}\nModel {paths[1]}\nEfficiency {paths[2]}\n"
                f"Setup {setup or 'none'} · exclude {exclude or 'none'}\n"
                f"Snapshot {snapshot}\nApprove trusted code within 10 minutes?")
@@ -1482,7 +1645,7 @@ def chain_request(ssh, args, approved=None):
         return f"Queued {name}/{run}. Check /flo {name} {run} status", None
     descriptions = {
         "pull": f"Fast-forward origin/{branch} · {head} → {target}",
-        "build": f"cmake --build build -- -j4\n{BUILD_LOG_NOTICE}",
+        "build": f"cmake --build build -- -j4\n{BUILD_LOG_NOTICE}\n{SUBMIT_LOG_NOTICE}",
         "seed": f"Copy output/{source}/" + ("fill tasks" if mode == "from-fill" else "CnSn.h16.root"),
         "fill": f"sbatch fill 1–{count}",
         "calibrate": "SSH hadd -j 32 → CnSn.h16.root",
@@ -1566,6 +1729,7 @@ def advance_chain(ssh, data, waiting):
             result = query(ssh, profile, "build", "", f"{branch} {data['target']} {digest}")
             if not result or not result.startswith("Build succeeded"):
                 raise PreflightError(result or "Build unconfirmed. Check build/ornith-build.*")
+            data["build_log"] = result.rsplit("/", 1)[-1]
     else:
         result, _ = flo_handle(ssh, [name, run, step], chain=data)
         if step in ("fill", "correlations"):
@@ -1578,6 +1742,8 @@ def advance_chain(ssh, data, waiting):
 
 
 def save_chain(con, name, run, data, state, detail):
+    if state == "failed" and data.get("build_log"):
+        detail += f"\nBuild succeeded. Log · /buildlog {name} {data['build_log']}"
     skipped = data.get("skipped", {})
     if skipped:
         detail += " · Partial results. Excluded " + ", ".join(

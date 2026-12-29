@@ -198,7 +198,7 @@ def ingest(update, owner):
                 answer, approval = update_command(con, prompt, callback)
 
             elif prompt in ("/start", "/help"):
-                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /buildlog NAME ornith-build.XXXXXXXX /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
+                answer = "Ornith · /austin cluster · /lorry accountant · /jane secretary · /accountant /secretary · /projects /addproject NAME /path /removeproject NAME /project NAME /scripts NAME · /gitstatus NAME /pull NAME /build NAME /buildlog NAME [ornith-build.XXXXXXXX] /unhealthy /submit NAME FILE.sh OUTPUT [--exclude-unhealthy] · /updatebot [both|pc|vps|status] · /status /queue /cancel · Laptop commands: /model /stats /fast /think /memory /clear · Live readings: /time /resources /battery /disk /ollama · Cluster: /flo PROJECT RUN auto [from|from-fill|only SOURCE_RUN] · /flo PROJECT RUN status|stop · /flo PROJECT RUN fill|calibrate|correlations|merge|report · /report PROJECT OUTPUT SCRIPT PDF · /merge PROJECT OUTPUT [fill|correlations|FILE.root] /monitor [ID [PROJECT OUTPUT fill|correlations|FILE.root]] /monitors /unmonitor ID|all /cluster /jobs /n_jobs /job ID /failed /history /quota /nodes"
             elif prompt in ("/status", "/queue"):
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -500,7 +500,7 @@ document_lock = asyncio.Lock()
 async def document(token: str, filename: str, request: Request,
                    authorization: str = Header("")):
     authorize(authorization)
-    log = re.fullmatch(r"ornith-build\.[A-Za-z0-9]{8}\.log", filename)
+    log = re.fullmatch(r"ornith-(?:build|submit)\.[A-Za-z0-9]{8}\.log", filename)
     if not (re.fullmatch("[a-f0-9]{32}", token)
             and (log or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename))):
         raise HTTPException(400, "Invalid document metadata")
@@ -517,7 +517,8 @@ async def document(token: str, filename: str, request: Request,
         except ValueError:
             raise HTTPException(400, "Invalid text log") from None
         mime = "text/plain"
-        caption = "Austin · CMake build log"
+        caption = ("Austin · Slurm submission log" if filename.startswith("ornith-submit.")
+                   else "Austin · CMake build log")
     else:
         if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
             raise HTTPException(400, "Invalid PDF")

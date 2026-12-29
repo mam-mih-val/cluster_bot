@@ -437,6 +437,7 @@ within the file. Check identical purchases when importing partial statements.
 | `/category 17 groceries` | Correct the category of transaction 17. |
 | `/category 18 transfer` | Exclude one transfer entry from both totals. |
 | `/transfer 18 29` | Mark both sides of a transfer. Use equal and opposite amounts in the same currency from different accounts. |
+| `/transfers` | Check existing entries again, refresh the workbook and show up to 12 recent automatic matches. |
 | `/accounts` | List account names, dates and transaction counts. |
 | `/undostatement RUB checking` | Ask for the original file and preview removing one import. |
 | `/clearaccount RUB checking` | Preview clearing every transaction for this currency and nickname. |
@@ -487,8 +488,20 @@ tasks stay in place. To remove just one statement, use `/undostatement`.
 Use the same nickname every time you import from that account.
 Lorry rejects an identical file already imported with this feature under a
 different nickname in the same currency. Review transfers with `/entries`.
-Only entries marked as transfers are excluded. The remaining budget is the
+The remaining budget is the
 monthly limit minus recorded spending. It does not represent your bank balance.
+
+Lorry excludes transfers between your own accounts from income and spending.
+An explicit description such as “Внутрибанковский перевод между счетами”
+is enough even when you have imported only one side. For less specific
+descriptions, both entries must mention a transfer. Lorry matches a debit
+and a credit in different accounts only when the amounts and currencies
+match, the dates are at most one day apart and each entry has one possible
+match. Fees and purchases still count as spending.
+
+Two unrelated transfers can look alike. Use `/transfers` to check the results.
+Correct a false match with `/category ID CATEGORY` or use `/transfer ID ID`
+to mark a missed pair. Lorry keeps your manual corrections.
 
 After each import, budget change or category correction, Lorry replaces
 `~/.local/share/ornith/lorry.xlsx` on the worker. The workbook has three
@@ -581,8 +594,10 @@ supported totals include Alfa's Поступления and Расходы, Total
 Total debits. A mismatch cancels the import. Check the amount columns and
 the statement period before retrying.
 
-Lorry saves successful mappings by account, currency, format and header
-fingerprint on the worker. Check the inferred column numbers in the receipt.
+Lorry checks the first 50 Excel rows for a known transaction header before
+asking Ollama about an unfamiliar table. He can reuse a verified mapping
+across accounts with the same currency, format and column headings.
+Check the inferred column numbers in the receipt.
 If totals are missing, verify the import with `/entries`. AI mapping can
 make mistakes. Dates, amounts and PDF text still need to meet the reader
 requirements above. Rename ambiguous columns in a copy if needed.
@@ -929,14 +944,21 @@ matching GCC environment in the setup script. Keep system libraries unchanged.
 
 #### Read a build log
 
-When `/build` or `/flo ... auto` fails during the build, Austin checks the
-log for common errors, sends a diagnosis when possible and queues a text
-attachment. To check an earlier log without running another build, send
-`/buildlog ncx-flo ornith-build.S982yGBD`. Use the filename from the failure
-message. Austin only reads regular logs owned by the cluster user in the
-registered project's `build/` directory.
+Send `/buildlog ncx-flo` or ask “Austin, did ncx-flo build successfully?”
+Austin remembers the latest build for each cluster and project directory.
+If there is no saved result, he checks the newest readable Austin log and
+reports whether it shows completion. For a specific file, send
+`/buildlog ncx-flo ornith-build.S982yGBD`. Austin only reads regular logs
+owned by the cluster user in the registered project's `build/` directory.
 
-For logs over 1 MiB, Austin reads the first and last 512 KiB. The full log
+For `/build` and `/flo ... auto`, Austin checks the CMake exit status and
+scans the full log on the cluster. A nonzero exit, a recognized fatal error
+or an unreadable log stops automation before submission. A quiet build can
+succeed if CMake returns zero and the log has no recognized errors.
+On failure Austin sends a diagnosis when possible and queues the log.
+If a later stage fails, the message includes the successful build's log name.
+
+For logs over 1 MiB, Austin sends the first and last 512 KiB. The full log
 stays on the cluster. Austin filters common credential patterns, but build
 output can still contain sensitive data. Telegram and the VPS receive this
 output. Keep secrets out of build commands. Setup script output stays out
@@ -1048,6 +1070,10 @@ for all five stages. The table shows paths under `output/run42/`.
 | 5 | `/flo flo run42 report` | The worker runs `./process` over SSH and saves `report.run42.pdf` in the run directory and queues it for the Telegram owner. |
 
 Send one command at a time. Approve each preview within ten minutes.
+If Slurm rejects a submission, Austin sends the error and up to 1 MiB
+of the submission log. Look in `fill/ornith-submit.*` or
+`correlations/ornith-submit.*` under the run directory. Check `/jobs`
+before retrying. Only the report stage writes `process.log`.
 Use `/monitor ID` for the fill and correlations arrays only. **Verify that the job succeeded before
 you start the next stage.** A queue alert alone does not confirm success.
 

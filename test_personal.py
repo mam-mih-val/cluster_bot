@@ -185,7 +185,65 @@ class Assistants(unittest.TestCase):
         self.assertIn("Net 490.50", result)
         self.assertNotIn("Private", str(ask.call_args))
         self.assertIn("Skipped 2", personal.import_statement(self.con, data, "USD", "bank", ask=ask))
+        another = workbook([["When", "Purpose", "Movement", "Balance"],
+                            ["2026-01-03", "Metro", -10, 100]])
+        self.assertIn("Added 1", personal.import_statement(self.con, another, "USD", "second", ask=ask))
         ask.assert_called_once()
+
+    def test_alfa_dated_summary_before_header(self):
+        rows = [["Номер счёта", "00112233445566778899", "Период", "за месяц"],
+                ["Валюта", "RUB", "Поступления", "120 RUB"],
+                ["Тип счёта", "Текущий", "Расходы", "45 RUB"],
+                ["Тип счёта", "Текущий", "Неподтвержденные операции", "0 RUB"],
+                ["Дата формирования выписки", datetime(2026, 12, 30), "На дату формирования выписки"],
+                ["Дата операции", "Дата проводки", "Категория", "Описание", "Сумма в валюте счета"],
+                ["2026-12-01", "2026-12-01", "Доходы", "Salary", 120],
+                ["2026-12-02", "2026-12-02", "Расходы", "Coffee", -45]]
+        ask = Mock(side_effect=AssertionError("The summary is not a transaction header"))
+        raw = workbook(rows)
+        result = personal.import_statement(self.con, raw, "RUB", "second", ask=ask)
+        self.assertIn("Matched 2 bank totals", result)
+        self.assertIn("matches RUB second", personal.account_choices(self.con, raw))
+        rows[-1][-1] = -46
+        with self.assertRaisesRegex(personal.InputError, "total does not match"):
+            personal.import_statement(self.con, workbook(rows), "RUB", "second", ask=ask)
+        self.assertEqual(self.con.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
+
+    def test_recheck_transfers_preserves_fees_and_corrections(self):
+        desc = "Внутрибанковский перевод между счетами"
+        raw = workbook([self.rows[0], ["2026-12-01", desc, -100],
+                        ["2026-12-01", "Комиссия за перевод между своими счетами", -5],
+                        ["2026-12-01", "Оплата по СБП", -30]])
+        personal.import_statement(self.con, raw, "RUB", "one")
+        with self.con:
+            self.con.execute("UPDATE entries SET category='other' WHERE id=1")
+        self.assertIn("out 100.00", self.run_cmd("/transfers"))
+        self.assertIn("35.00", self.run_cmd("/month 2026-12 RUB"))
+        self.run_cmd("/category 1 other")
+        self.assertNotIn("out 100.00", self.run_cmd("/transfers"))
+        self.assertIn("135.00", self.run_cmd("/month 2026-12 RUB"))
+
+    def test_pair_recalculation_and_ambiguity(self):
+        def add(name, day, desc, amount, currency="RUB"):
+            raw = workbook([self.rows[0], [day, desc, amount]])
+            personal.import_statement(self.con, raw, currency, name)
+
+        def categories():
+            return [r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")]
+
+        add("one", "2026-12-31", "Перевод по СБП", -55)
+        add("foreign", "2027-01-01", "Incoming transfer", 55, "USD")
+        add("two", "2027-01-01", "Salary", 55)
+        self.assertEqual(categories(), ["other", "income", "salary"])
+        add("two", "2027-01-01", "Входящий перевод", 55)
+        self.assertEqual(categories(), ["transfer", "income", "salary", "transfer"])
+        self.assertIn("one #1 → two #4", self.run_cmd("/transfers"))
+        add("three", "2026-12-31", "Incoming transfer", 55)
+        self.assertEqual(categories(), ["other", "income", "salary", "income", "income"])
+        self.run_cmd(self.run_cmd("/clearaccount RUB three").splitlines()[-1])
+        self.assertEqual(categories(), ["transfer", "income", "salary", "transfer"])
+        self.run_cmd("/category 1 shopping")
+        self.assertEqual(categories(), ["shopping", "income", "salary", "income"])
 
     def test_bad_layout_and_reconciliation(self):
         data = workbook([["Total debits", "50"], ["When", "Purpose", "Movement", "Balance"],

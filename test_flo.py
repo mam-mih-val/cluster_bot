@@ -185,6 +185,29 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         self.assertIn(b"cmake_check_build_system", sent[0][1])
         prod.report_tick(lambda *_: self.fail("Duplicate build log"))
 
+    def test_auto_checks_errors_even_when_cmake_returns_zero(self):
+        self.automation_setup()
+        (self.root / "cmake").write_text(
+            "#!/bin/bash\n"
+            "printf '%600000s\\n' ' '\n"
+            "echo 'source.cpp:42: error: missing symbol' >&2\n"
+            "printf '%600000s\\n' ' '\n"
+            "echo '[100%] Built target another_target'\n")
+        self.automate("first")
+        status = self.tick_until("first", "failed")
+        self.assertIn("CMake returned 0", status)
+        self.assertIn("outside the readable excerpts", status)
+        self.assertFalse((self.root / "output/first").exists())
+        self.assertIn("failure", self.request("/buildlog flo")[0])
+
+    def test_build_exit_status_overrides_partial_completion(self):
+        self.automation_setup()
+        (self.root / "cmake").write_text("#!/bin/bash\necho '[100%] Built target partial'\nexit 2\n")
+        self.automate("first")
+        self.assertIn("Build failed", self.tick_until("first", "failed"))
+        self.assertIn("Build failed", self.request("/buildlog flo")[0])
+        self.assertFalse((self.root / "output/first").exists())
+
     def test_auto_missing_setup_is_not_an_origin_error(self):
         self.automation_setup()
         config = prod.profiles()
@@ -194,6 +217,45 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
             self.request("/flo flo first auto")
         self.assertFalse((self.root / "rebuilt").exists())
         self.assertIn("No automation recorded", self.request("/flo flo first status")[0])
+
+    def test_sbatch_failure_preserves_successful_build_and_slurm_error(self):
+        self.automation_setup()
+        (self.root / "cmake").write_text("#!/bin/bash\necho '[100%] Built target flo'\n")
+        (self.root / "sbatch").write_text(
+            "#!/bin/bash\necho 'token=private' >&2\necho 'sbatch: error: Invalid job array specification' >&2\nexit 1\n")
+        self.automate("first")
+        status = self.tick_until("first", "failed")
+        self.assertIn("Build succeeded", status)
+        self.assertIn("Invalid job array", status)
+        self.assertNotIn("private", status)
+        self.assertNotIn("process.log", status)
+        self.assertIn("ornith-submit.", status)
+        newer = self.root / "build/ornith-build.xxxxxxxx"
+        newer.write_text("different build")
+        os.utime(newer, (2000000000, 2000000000))
+        reply, _ = self.request("/buildlog flo")
+        self.assertIn("Build succeeded", reply)
+        self.assertIn("completion message", reply)
+        self.assertNotIn(newer.name, reply)
+        sent = []
+        for _ in range(2):
+            prod.report_tick(lambda url, data: sent.append((url, data)) or {"accepted": True})
+        self.assertIn("/ornith-submit.", sent[0][0])
+        self.assertIn(b"Invalid job array", sent[0][1])
+        self.assertNotIn(b"private", sent[0][1])
+        self.assertEqual(sent[1][1], b"[100%] Built target flo\n")
+
+    def test_fill_setup_scope_and_errors(self):
+        setup = self.root / "setup.sh"
+        config = prod.profiles()
+        config["flo"]["setup"] = str(setup)
+        prod.CONFIG.write_text(json.dumps(config))
+        setup.write_text("echo private >&2\nfalse\n")
+        with self.assertRaisesRegex(prod.PreflightError, "Environment setup failed before fill"):
+            self.stage("fill")
+        self.assertFalse((self.root / "output/run").exists())
+        setup.write_text("n=77\nscript=wrong\nroot=wrong\nstage=wrong\n")
+        self.assertIn("Submitted fill job 123", self.stage("fill"))
 
     def test_build_setup_failure_and_recovery(self):
         self.automation_setup()

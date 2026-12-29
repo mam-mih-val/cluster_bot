@@ -526,6 +526,9 @@ class TestBot(unittest.TestCase):
             self.assertEqual(send.call_args.kwargs["data"]["chat_id"], "7")
             self.assertEqual(send.call_args.kwargs["files"]["document"], (filename, data, "text/plain"))
             self.assertIn("Austin", send.call_args.kwargs["data"]["caption"])
+            path = "/document/" + "a"*32 + "/ornith-submit.Abcde123.log"
+            self.assertTrue(self.client.post(path, content=b"sbatch: error\n").json()["accepted"])
+            self.assertIn("Slurm", send.call_args.kwargs["data"]["caption"])
 
     def test_log_upload_error_does_not_block_notice(self):
         with (patch.object(worker.production, "report_tick", autospec=True, side_effect=OSError),

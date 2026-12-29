@@ -55,6 +55,71 @@ def merchant_rules(con, currency):
         "SELECT account,merchant,category,kind FROM merchant_rules WHERE currency=?", (currency,))}
 
 
+def transfer_hint(description):
+    text = description.casefold().replace("ё", "е")
+    if re.search(r"\b(?:fee|commission|refund|purchase|комисси\w*|покупка|оплата|возврат)\b", text):
+        return None
+    if re.search(r"\b(?:own accounts?|internal transfer|self[- ]transfer|между (?:своими|моими|собственными)"
+                 r"|перевод (?:самому )?себе|внутрибанковский перевод между счетами\b)", text):
+        return "own"
+    if re.search(r"\b(?:transfers?|перевод(?:а|ом)?|перечисление|зачисление по сбп)\b", text):
+        return "possible"
+    return None
+
+
+def reconcile_transfers(con):
+    """Run inside the ledger write transaction. Re-evaluate pairs after imports and corrections."""
+    # Another import can add a competing match or cleanup can remove a leg.
+    # Restore the original categories first, except for manual corrections.
+    con.execute("""UPDATE entries SET category=(SELECT original FROM transfer_pairs WHERE entry_id=id)
+        WHERE category='transfer' AND id IN (SELECT entry_id FROM transfer_pairs)
+        AND id NOT IN (SELECT entry_id FROM entry_sources WHERE source='manual')""")
+    con.execute("DELETE FROM transfer_pairs")
+    rules = {tuple(r) for r in con.execute("SELECT currency,account,merchant FROM merchant_rules")}
+    buckets = defaultdict(list)
+    own = []
+    for row in con.execute("""SELECT id,day,currency,account,description,cents,category FROM entries
+            WHERE cents!=0 AND id NOT IN (SELECT entry_id FROM entry_sources WHERE source='manual')"""):
+        hint = transfer_hint(row["description"])
+        if not hint or (row["currency"], row["account"], merchant(row["description"])) in rules:
+            continue
+        if hint == "own":
+            if row["category"] != "transfer":
+                own.append((row["id"],))
+        elif row["category"] in ("salary", "refund", "fees", "transfer"):
+            continue
+        day = date.fromisoformat(row["day"]).toordinal()
+        buckets[row["currency"], row["cents"], day].append(row)
+    con.executemany("UPDATE entries SET category='transfer' WHERE id=?", own)
+
+    def unique_peer(currency, cents, day, account):
+        peer = None
+        for offset in (0, -1, 1):
+            for candidate in buckets.get((currency, -cents, day + offset), ()):
+                if candidate["account"] != account:
+                    if peer is not None:
+                        return None
+                    peer = candidate
+        return peer
+
+    pairs = []
+    for (currency, cents, day), rows in buckets.items():
+        if cents > 0:
+            continue
+        for debit in rows:
+            credit = unique_peer(currency, cents, day, debit["account"])
+            if credit is None:
+                continue
+            posted = date.fromisoformat(credit["day"]).toordinal()
+            if unique_peer(currency, -cents, posted, credit["account"]) is debit:
+                for entry, partner in ((debit, credit), (credit, debit)):
+                    original = "transfer" if transfer_hint(entry["description"]) == "own" else entry["category"]
+                    pairs.append((entry["id"], partner["id"], original))
+    con.executemany("INSERT INTO transfer_pairs VALUES(?,?,?)", pairs)
+    con.execute("UPDATE entries SET category='transfer' WHERE id IN (SELECT entry_id FROM transfer_pairs)")
+    return len(pairs) // 2
+
+
 def debits(con, currency, since="", until="9999-12", account=None):
     rows = con.execute("""SELECT e.id,day,account,description,-cents AS cost,category,s.source
         FROM entries e LEFT JOIN entry_sources s ON s.entry_id=e.id
@@ -116,7 +181,9 @@ def remember_charge(con, entry, category, kind):
             (SELECT entry_id FROM entry_sources WHERE source='manual')""", (cur, account))
                    if merchant(r[1]) == key]
         con.executemany("UPDATE entries SET category=? WHERE id=?", ((category, i) for i in matches))
+        con.executemany("DELETE FROM transfer_pairs WHERE entry_id=?", ((i,) for i in matches))
         con.executemany("DELETE FROM entry_sources WHERE entry_id=?", ((i,) for i in matches))
+        reconcile_transfers(con)
     choice = category if category == "transfer" else f"{category} · {kind}"
     return f"Remembered {label(key)} on {account} ({cur}) as {choice}. Updated {len(matches)} charges."
 

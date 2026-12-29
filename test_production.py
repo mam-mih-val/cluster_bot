@@ -138,6 +138,23 @@ class ProductionTest(unittest.TestCase):
         self.assertNotIn(b"private", sent[0])
         self.assertNotIn(b"\x1b", sent[0])
 
+    def test_latest_buildlog_before_upgrade(self):
+        build = self.repo / "build"
+        build.mkdir()
+        older = build / "ornith-build.zzzzzzzz"
+        older.write_text("old\n")
+        os.utime(older, (1, 1))
+        latest = build / "ornith-build.Abcde123"
+        latest.write_text("[100%] Built target flo\n")
+        (build / "ornith-build.secret12").symlink_to(self.script)
+        (build / "ornith-build.bad.name").write_text("private\n")
+        reply, _ = self.request("Did BMN build successfully?")
+        self.assertIn(latest.name, reply)
+        self.assertIn("appears successful", reply)
+        sent = []
+        prod.report_tick(lambda url, data: sent.append(data) or {"accepted": True})
+        self.assertEqual(sent, [b"[100%] Built target flo\n"])
+
     def test_buildlog_path_limits(self):
         command = "/buildlog bmn "
         with patch.object(prod.subprocess, "run") as run:
@@ -444,6 +461,9 @@ class ProductionTest(unittest.TestCase):
 
     def test_english_requests(self):
         self.assertEqual(prod.normalize("Please rebuild the bmn project."), "/build bmn")
+        for prompt in ("Read the latest build log for ncx-flo", "Did ncx-flo build successfully?",
+                       "Did the build for ncx-flo succeed?"):
+            self.assertEqual(prod.normalize(prompt), "/buildlog ncx-flo")
         self.assertEqual(prod.normalize("Start the full pipeline for bmn as run43 from run42"),
                          "/flo bmn run43 auto from run42")
         for prompt in ("Don't update bmn", "Update bmn and delete files", "How do I pull bmn?"):
