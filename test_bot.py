@@ -277,6 +277,11 @@ class TestBot(unittest.TestCase):
         worker.command("/clear", data)
         self.assertFalse(data["chats"])
 
+    def test_classify_shortcuts(self):
+        self.send(1, r"\classify")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "/classify")
+        self.assertEqual(relay.charge_answer("public transport", 7), "/classify 7 public transport")
+
     def test_charge_answers_require_clear_intent(self):
         for answer in ["transfer flexible", "That was a transfer!", "это перевод", "groceries essential"]:
             self.assertTrue(relay.charge_answer(answer, 2601).startswith("/classify 2601 "))

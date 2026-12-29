@@ -48,7 +48,7 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /forecast RUB · bills, necessities and estimated free money
 /vendors · recheck purchases and review similar vendors by account
 /recurring · review unclear recurring charges
-/classify · show spending IDs and categories
+/classify · refresh merchant categories across all accounts and show spending IDs
 /accounts · list accounts and statement coverage
 /undostatement RUB checking · send the original file to undo one import
 /clearaccount RUB checking · preview removing all transactions in one account
@@ -66,7 +66,8 @@ Lorry, transport is essential
 Lorry, forget me · clear finance chat and preferences"""
 CARD_CATEGORIES = {
     "5411": "groceries", "5499": "groceries", "5812": "dining", "5814": "dining",
-    "4111": "transport", "4121": "transport", "5541": "transport", "5542": "transport",
+    "4111": "public transport", "4112": "public transport", "4131": "public transport",
+    "4121": "taxi", "5541": "gas", "5542": "gas",
     "4814": "utilities", "4900": "utilities", "5912": "health",
 }
 CATEGORIES = set(RULES) | {"other", "transfer", "income", "salary", "refund"}
@@ -136,7 +137,7 @@ def money(value):
     return int(Decimal(raw.replace(",", ".")) * 100)
 
 
-def classify(text, amount):
+def classify(text, amount, description=None):
     text = text.casefold()
     if lorry.transfer_hint(text) == "own":
         return "transfer"
@@ -144,6 +145,8 @@ def classify(text, amount):
         if re.search("payroll|salary|зарплат", text):
             return "salary"
         return "refund" if re.search("refund|возврат", text) else "income"
+    if brand := lorry.brand_category(description if description is not None else text):
+        return brand
     mcc = re.search(r"\bmcc:\s*(\d{4})\b", text)
     if mcc and "место совершения операции:" in text:
         category = CARD_CATEGORIES.get(mcc[1])
@@ -988,7 +991,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
                     raise InputError("A statement row differs from the ledger. Nothing removed.")
                 matched.add(existing[0])
                 continue
-            category = classify(str(row.get("category", "")) + " " + desc, amount)
+            category = classify(str(row.get("category", "")) + " " + desc, amount, desc)
             rule = saved.get((account, lorry.merchant(desc))) if amount < 0 else None
             if rule:
                 category = rule[0]
@@ -1127,8 +1130,37 @@ def summary(con, month, currency, compact=False):
     return "\n".join(lines)
 
 
+def reclassify(con):
+    """Apply known merchants and transport categories across all imported accounts."""
+    changed = 0
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        rules = {}
+        for row in con.execute("""SELECT id,description,currency,account,category FROM entries
+                WHERE cents<0 AND category!='transfer' AND id NOT IN
+                (SELECT entry_id FROM entry_sources WHERE source IN ('manual','learned'))"""):
+            cur = row["currency"]
+            if cur not in rules:
+                rules[cur] = lorry.merchant_rules(con, cur)
+            desc = row["description"]
+            if (row["account"], lorry.merchant(desc)) in rules[cur] or lorry.transfer_hint(desc):
+                continue
+            category = classify(desc, -1)
+            if category not in {"gas", "taxi", "public transport"} and not lorry.brand_category(desc):
+                continue
+            changed += category != row["category"]
+            con.execute("UPDATE entries SET category=? WHERE id=?", (category, row["id"]))
+            con.execute("DELETE FROM entry_sources WHERE entry_id=?", (row["id"],))
+    return f"Reclassified {changed} purchases across all accounts. " + refresh_ledger(con)
+
+
 def accountant(con, args, fetch, suggest=None, ask=None):
     cmd, *parts = args
+    if cmd in ("/classify", "/category") and len(parts) >= 2:
+        if [s.lower() for s in parts[1:3]] == ["public", "transport"]:
+            parts[1:3] = ["public transport"]
+        elif parts[1].lower() in ("public_transport", "public-transport"):
+            parts[1] = "public transport"
     if cmd in ("/classify", "/category", "/transfer"):
         for i in range(min(len(parts), 2 if cmd == "/transfer" else 1)):
             parts[i] = parts[i].removeprefix("#")
@@ -1152,6 +1184,8 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             if not accounts:
                 return "No matching accounts. Check /accounts."
             changed = sum(lorry.relearn(con, cur, account) for cur, account in accounts)
+            if changed:
+                lorry.reconcile_transfers(con)
         question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True)
         return "\n".join(filter(None, [f"Checked {len(accounts)} account(s). Reclassified {changed} purchases.",
                             refresh_ledger(con) if changed else "",
@@ -1168,6 +1202,8 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             return lorry.monthly(con, parts[0].upper())
         return "Choose a currency with /forecast " + " or /forecast ".join(currencies)
     if cmd == "/classify":
+        if not parts:
+            return reclassify(con) + "\n" + lorry.classification_help(con)
         entry = parts[0] if parts and re.fullmatch(r"[0-9]{1,19}", parts[0]) else None
         if len(parts) not in (2, 3) or not entry:
             return lorry.classification_help(con, entry)
@@ -1181,8 +1217,7 @@ def accountant(con, args, fetch, suggest=None, ask=None):
             # Transfers never enter the spending forecast, regardless of the supplied type.
             kind = "flexible"
         if not kind:
-            kind = ("bill" if category in lorry.BILLS else
-                    "essential" if category in lorry.DEFAULT_NEEDS else "flexible")
+            kind = lorry.default_kind(con, category)
         reply = lorry.remember_charge(con, entry, category, kind)
         if not reply:
             return lorry.classification_help(con, entry)

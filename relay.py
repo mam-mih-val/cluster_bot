@@ -247,7 +247,7 @@ def charge_answer(prompt, entry):
                     r"i (?:transferred|moved) (?:it|money) between my accounts|"
                     r"(?:это )?перевод(?:ы)?(?: между своими счетами)?", text):
         text = "transfer"
-    match = re.fullmatch(r"([a-z]+)(?:[, ]+(bill|essential|flexible))?", text)
+    match = re.fullmatch(r"(public transport|[a-z]+)(?:[, ]+(bill|essential|flexible))?", text)
     if match and match[1] in personal.lorry.CHARGE_CATEGORIES | {"rent", "subscription"}:
         return f"/classify {entry} {match[1]} {match[2] or ''}".strip()
 
@@ -309,7 +309,7 @@ def follow_up(con, owner, msg, prompt):
         if sender.get("is_bot") and str(sender.get("id")) == bot_id:
             pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND mid=?",
                                   (owner, original.get("message_id"))).fetchone()
-            question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", original.get("text", ""))
+            question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY (?:TYPE )?", original.get("text", ""))
             if not pending and question:
                 pending = ("Lorry", question[1])
     elif agent:
@@ -356,6 +356,8 @@ def ingest(update, owner):
     prompt = msg.get("text", "").strip()
     if document:
         prompt = msg.get("caption", "").strip()
+    elif prompt == "\\classify":
+        prompt = "/classify"
     elif re.match(r"^\\lorry\b", prompt, re.I):
         prompt = "/lorry" + prompt[6:]
     if not document and not callback:

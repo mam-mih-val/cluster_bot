@@ -591,6 +591,27 @@ purchases and model guesses against your corrections. If your answers for
 a vendor disagree, he stops applying that inference. Individual corrections
 stay in place.
 
+### Refresh merchant categories
+
+Send `/classify` without an ID to check all accounts and rebuild `lorry.xlsx`.
+The bot also accepts `\classify`. No statement upload is needed. The refresh
+keeps individual corrections, learned corrections, saved vendor rules, transfers
+and incoming money. It reports how many purchases changed. New imports use
+these mappings automatically.
+
+| Names or transaction details | Category | Default |
+| --- | --- | --- |
+| Lavka, VkusVill, VV, Diksy, Diksi, Dixy, Magnit, Pyatyorochka, Perekrestok | groceries | essential |
+| Yandex Eda, Yeda, Eda | dining | flexible |
+| Gazprom, Lukoil, Lukoyl, Tatneft, Rosneft | gas | essential |
+| Gosuslugi | fees | flexible |
+| Yandex Go, Go | taxi | flexible |
+| Metro, train, bus fare, transit merchant codes | public transport | essential |
+
+Use `/classify 42 public transport` to set a vendor rule. You can still use
+`transport` for other travel costs. Public transport inherits an existing
+transport preference until you give it a separate one.
+
 ### Answer a question about a recurring charge
 
 After importing a statement, Lorry may ask about one repeated charge.
@@ -599,7 +620,7 @@ account nickname, charge count, total and up to three examples. The forecast als
 ID for each listed charge. Telegram and the VPS can see these details. You can answer in your next message within 30 minutes, even after a restart.
 For an older question, use Telegram **Reply** on that question or give the ID.
 
-For example, send `that was a transfer` or `groceries essential`. A clear answer
+For example, send `transfer` or `groceries`. A clear answer
 sets the rule immediately. For a longer explanation such as “that’s what I pay
 my landlord”, Lorry can ask local Ollama for a suggestion. Send the suggested
 category to confirm it or supply a correction. Transfers ignore spending types,
@@ -608,14 +629,20 @@ Check the reported match count. An unmatched credit may still count as income.
 
 | Answer | How Lorry will treat matching charges |
 | --- | --- |
-| `utilities bill` | Reserve a monthly payment and show the estimated date. |
-| `groceries essential` | Include the cost in everyday necessities. |
-| `shopping flexible` | Count actual spending without reserving future payments. |
+| `housing` | Reserve a bill and show the estimated date. |
+| `groceries`, `transport`, `gas` or `public transport` | Include the cost in everyday necessities. |
+| `fees`, `other` and remaining spending categories | Default to flexible spending. |
 | `transfer` | Exclude matching outgoing transfers. Review incoming entries separately. |
 
+A category alone is enough. You can override the default for a vendor
+with `fees essential` or `utilities bill`. Lorry uses your saved essential
+or flexible preferences for non-housing categories. Existing vendor rules
+stay in place. Run `/vendors` to recheck earlier purchases for name variations
+such as an extra country code or a terminal number.
+
 Use `/recurring RUB` to review later, including charges from earlier
-imports. For example, `/classify 42 utilities bill` uses transaction 42
-to identify the merchant. You can also use `/classify #42 utilities bill`.
+imports. For example, `/classify 42 groceries` uses transaction 42
+to identify the merchant. You can also use `/classify #42 groceries`.
 Send `/classify` for all categories and the next charge to review. If there
 are no pending questions, it lists up to five recent expenses with IDs. You can
 change an answer by classifying the same ID again. The rule applies to

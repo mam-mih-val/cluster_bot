@@ -87,7 +87,7 @@ class ForecastTests(unittest.TestCase):
                                ("2025-12-09", "Cloud", -40), ("2026-01-09", "Cloud", -40)])
         for text in (receipt, self.cmd("/recurring RUB"), self.cmd("/classify")):
             self.assertIn("#1 · “bright”", text)
-            self.assertIn("/classify 1 utilities bill", text)
+            self.assertIn("/classify 1 CATEGORY to apply", text)
         forecast = lorry.monthly(self.con, "RUB", "2026-02")
         self.assertRegex(forecast, r"bright .*latest #1")
         self.assertRegex(forecast, r"cloud .*latest #4")
@@ -168,14 +168,67 @@ class ForecastTests(unittest.TestCase):
         self.cmd("/classify 1 transfer")
         self.assertIn("previous month", lorry.monthly(self.con, "RUB", "2026-02"))
 
+    def test_category_defaults_and_override(self):
+        self.upload([("2026-01-03", "Example", -90)])
+        for cat, kind in [("groceries", "essential"), ("transport", "essential"), ("housing", "bill"),
+                          ("fees", "flexible"), ("other", "flexible"), ("shopping", "flexible")]:
+            self.assertIn(f"{cat} · {kind}", self.cmd("/classify 1 " + cat))
+        self.assertIn("fees · essential", self.cmd("/classify 1 fees essential"))
+        lorry.answer(self.con, "fees are essential", 1, Mock())
+        self.assertIn("fees · essential", self.cmd("/classify 1 fees"))
+
+    def test_vendor_noise_and_old_rule(self):
+        self.upload([("2026-01-03", "Альфа-банк. Операция по счету ****1234", -90),
+                     ("2026-01-05", "Альфа Банк RUS операция по счету ****5678", -100)])
+        with self.con:
+            self.con.execute("INSERT INTO merchant_rules VALUES(?,?,?,?,?)",
+                             ("RUB", "main", "альфа банк rus операция по счету", "transfer", "flexible"))
+        self.assertIn("Reclassified 2", self.cmd("/vendors"))
+        self.assertIn("No unclear", self.cmd("/vendors"))
+        self.assertEqual(lorry.merchant("Example*12345 MOSKVA RUS"), lorry.merchant("Example"))
+        self.assertNotEqual(lorry.merchant("Payment 12345"), lorry.merchant("Payment 65432"))
+        self.assertNotEqual(lorry.merchant("Example fees"), lorry.merchant("Example"))
+
+    def test_known_merchants(self):
+        for category, names in {
+            "groceries": ["Lavka", "Yandex*Lavka", "ВкусВилл", "vkusvill", "VV", "diksy", "diksi",
+                          "Dixy", "Дикси", "Magnit", "Pyatyorochka", "Пятёрочка", "Perekrestok"],
+            "dining": ["Yandex Eda", "YEDA", "eda", "Яндекс.Еда"],
+            "gas": ["Gazprom*189*GPN", "Lukoil", "Lukoyl", "Tatneft", "Rosneft", "Роснефть"],
+            "fees": ["Gosuslugi", "Госуслуги"],
+            "taxi": ["Yandex.Go", "GO", "Яндекс Го"],
+            "public transport": ["Metro", "Мосгортранс"],
+        }.items():
+            for name in names:
+                self.assertEqual(personal.classify(name + " MOSKVA RUS", -20), category, name)
+        for name in ["Gazprom Bank", "GO Fitness", "VV Records", "Mango", "Комиссия за Yandex Go"]:
+            self.assertIsNone(lorry.brand_category(name))
+        self.assertEqual(personal.classify("Dixy", 20), "income")
+
+    def test_refresh_all_accounts_and_protect_overrides(self):
+        self.upload([("2026-01-01", "Yandex Go", -10), ("2026-01-02", "Gazprom", -20)])
+        self.upload([("2026-01-02", "Diksi", -30), ("2026-01-03", "VV", -40),
+                     ("2026-01-04", "Lavka", -50)], "card")
+        self.cmd("/category 4 health")
+        self.cmd("/classify 5 shopping")
+        with self.con:
+            self.con.execute("UPDATE entries SET category='other' WHERE id<=3")
+        self.assertIn("Reclassified 3", self.cmd("/classify"))
+        self.assertIn("Reclassified 0", self.cmd("/classify"))
+        self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
+                         ["taxi", "gas", "groceries", "health", "shopping"])
+        self.assertIn("public transport · essential", self.cmd("/classify 1 public transport"))
+        self.assertIn("taxi · flexible", self.cmd("/classify 1 taxi"))
+        self.assertIn("gas · essential", self.cmd("/classify 2 gas"))
+
     def test_vendor_passes_and_saved_aliases(self):
         rows = [("2026-01-03", "gazprom*45231*gpn moskva rus", -75),
                 ("2026-01-07", "GAZPROM … GPN", -80),
                 ("2026-01-09", "Gazprom bank", -10)]
         reply = self.upload(rows)
-        self.assertIn("2 charges totaling 155.00 RUB", reply)
+        self.assertNotIn("How should I classify", reply)
         self.assertNotIn("45231", reply)
-        self.assertIn("#2", self.cmd("/vendors RUB main"))
+        self.assertIn("No unclear", self.cmd("/vendors RUB main"))
         self.upload([("2026-02-01", "Gazprom GPN", -60)], "second")
         self.assertIn("Checked 2", self.cmd("/vendors"))
         self.assertIn("Updated 2 charges", self.cmd("/classify 2 transport essential"))
@@ -183,7 +236,7 @@ class ForecastTests(unittest.TestCase):
         self.upload([("2026-02-02", "Gazprom*321*GPN Moscow RU", -100)], suggest=guess)
         guess.assert_not_called()
         self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
-                         ["transport", "transport", "other", "other", "transport"])
+                         ["transport", "transport", "other", "gas", "transport"])
         self.assertIn("No unclear", self.cmd("/vendors"))
         self.assertEqual(worker.route_voice("Lorry, please review similar vendors"), ("Lorry", "/vendors"))
 

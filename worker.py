@@ -538,7 +538,7 @@ def route_voice(prompt):
             return voice, "/vendors"
         if phrase == "classify":
             return voice, "/classify"
-        charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?([a-z]+(?: (?:bill|essential|flexible))?)", phrase)
+        charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?((?:public transport|[a-z]+)(?: (?:bill|essential|flexible))?)", phrase)
         if charge:
             return voice, f"/classify {charge[1]} {charge[2]}"
     if not voice and re.search(r"\b(slurm|sbatch|squeue|cluster jobs?|job array)\b", prompt, re.I):
@@ -916,7 +916,9 @@ def agent_request(original, voice, routed, job_id):
         else:
             try:
                 with personal.closing(personal.database()) as con:
-                    if cmd in ("budget", "graph spending"):
+                    if cmd == "/classify":
+                        result = lorry.classification_help(con)
+                    elif cmd in ("budget", "graph spending"):
                         result = lorry.answer(con, cmd, job_id, personal_model)
                     else:
                         result = secretary.handle(con, cmd.split(), job_id, personal_model)
@@ -1005,6 +1007,8 @@ def process(job):
                     if (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
                             and re.fullmatch(r"[0-9]{1,19}", words[1])):
                         reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
+                    elif words == ["/classify"] and original.lower() != "/classify":
+                        reply = lorry.classification_help(con)
                     elif words[0] in ("/statement", "/undostatement"):
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
@@ -1020,7 +1024,7 @@ def process(job):
                         question["follow"] = "Lorry /forecast"
                     # Only deterministic ledger handlers may open a follow-up, never chat or mail.
                     if words[0] in {"/statement", "/vendors", "/recurring", "/classify"}:
-                        match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY TYPE ", reply)
+                        match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY (?:TYPE )?", reply)
                         if match:
                             question["charge_id"] = int(match[1])
             except personal.InputError as exc:
