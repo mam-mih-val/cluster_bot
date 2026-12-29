@@ -1,0 +1,350 @@
+"""Regression coverage for agent routing, follow-ups and read isolation."""
+import asyncio
+from contextlib import closing
+import os
+from pathlib import Path
+import tempfile
+import time
+import unittest
+from unittest.mock import AsyncMock, patch
+
+import personal
+import production
+import relay
+import secretary
+import worker
+
+
+FLO = "What’s the status of flo task?"
+
+
+class AgentRequests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.dict(os.environ, QUEUE_DB=str(root / "relay.db"),
+                                    PERSONAL_TZ="UTC", WORKER_TOKEN="probe", BOT_TOKEN="123:probe"))
+        self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
+        self.enterContext(patch.object(production, "DB", root / "run.db"))
+        self.enterContext(patch.object(production, "CONFIG", root / "projects.json"))
+        self.enterContext(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=5))
+        self.enterContext(patch.object(personal, "refresh_ledger", return_value=""))
+        self.enterContext(patch.object(secretary, "api", side_effect=AssertionError("unexpected Google call")))
+        self.enterContext(patch.object(worker, "cluster_read", return_value="fake queue"))
+        self.send = self.enterContext(patch.object(worker, "relay", return_value={"accepted": True}))
+        self.model = self.enterContext(patch.object(worker, "personal_model", return_value=""))
+        self.chat = self.enterContext(patch.object(worker, "generate", return_value=("stub", {"calls": []})))
+        relay.initialize()
+        self.uid = 0
+        self.request_id = 0
+        self.enterContext(patch.object(worker, "_recent", {}))
+
+    def process(self, text):
+        self.send.reset_mock()
+        self.request_id += 1
+        worker.process({"id": self.request_id, "prompt": text, "lease": "fake"})
+        return self.send.call_args.args[1]
+
+    def ingest(self, text, **extra):
+        self.uid += 1
+        relay.ingest({"update_id": self.uid, "message": {
+            "from": {"id": 7}, "chat": {"id": 7, "type": "private"}, "text": text, **extra}}, 7)
+        with closing(relay.db()) as db:
+            return db.execute("SELECT prompt,reply FROM jobs WHERE id=?", (self.uid,)).fetchone()
+
+    def pending(self, agent, kind):
+        with closing(relay.db()) as db:
+            db.execute("INSERT INTO questions VALUES(7,?,?,9,?,1)", (agent, kind, int(time.time())+1800))
+
+    def record_run(self):
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('demo','run42','{}','ready','waiting to start')")
+
+    def test_plain_flo_during_jane_chat(self):
+        self.record_run()
+        self.pending("Jane", "chat")
+        self.assertEqual(self.ingest(FLO), (FLO, None))
+        job = asyncio.run(relay.poll("Bearer probe"))
+        self.assertEqual(job["chat_hint"], "Jane")
+        worker.process(job)
+        self.assertIn("Austin · demo/run42", self.send.call_args.args[1]["reply"])
+        self.model.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_paraphrases_and_true_followup(self):
+        self.record_run()
+        for text in [FLO, "How’s the FLO task going?", "Is my FLO task finished?",
+                     "Any update on the FLO task?", "Is it done?", "/flo status"]:
+            with self.subTest(text=text):
+                self.assertIn("demo/run42", self.process(text)["reply"])
+        self.chat.assert_not_called()
+        self.model.assert_not_called()
+
+    def test_no_automation_does_not_substitute_total_jobs(self):
+        self.assertIn("No automation recorded", self.process(FLO)["reply"])
+        worker.cluster_read.assert_not_called()
+
+    def test_historical_run_does_not_take_unrelated_question(self):
+        self.record_run()
+        with closing(production.chain_db()) as db, db:
+            db.execute("UPDATE chains SET state='complete',detail='finished'")
+        self.assertNotIn("demo/run42", self.process("Is it done?")["reply"])
+
+    def test_explicit_run_must_match(self):
+        self.record_run()
+        for request in ("/flo demo run99 status", "Austin, is flo run99 done?",
+                        "Is FLO run Zeta finished?", "How is FLO other/run42 going?"):
+            reply = self.process(request)["reply"]
+            self.assertNotIn("demo/run42", reply)
+            self.assertIn("No ", reply)
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('other','run42','{}','complete','finished')")
+        self.assertIn("More than one", self.process("Austin, is FLO run42 done?")["reply"])
+        self.assertIn("other/run42", self.process("Austin, is FLO other/run42 done?")["reply"])
+        self.assertIn("other/run42", self.process("Is it done?")["reply"])
+
+    def test_compound_request_executes_both_reads(self):
+        self.record_run()
+        reply = self.process("Austin, show flo status and check my quota")["reply"]
+        self.assertIn("demo/run42", reply)
+        self.assertIn("fake queue", reply)
+        worker.cluster_read.assert_called_once_with("quota")
+        self.model.assert_not_called()
+
+    def test_team_is_known_to_all_agents(self):
+        for name in worker.VOICES:
+            self.assertIn(name, self.process(f"Who is {name}?")["reply"])
+            self.assertIn(name, self.process("Who are your assistants?")["reply"])
+            for agent in [None, *worker.VOICES]:
+                self.assertIn(name, worker.messages("hello", [], agent)[0]["content"])
+        self.assertIn("cluster", self.process("Jane, who is Austin?")["reply"])
+        self.model.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_failed_selection_distinct_from_unsupported(self):
+        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), ('{"tools":[]}', "match")]:
+            self.model.return_value = raw
+            reply = self.process("Jane, am I free on Friday?")["reply"]
+            self.assertIn(expected, reply)
+            self.assertIn("/help jane", reply)
+        self.chat.assert_not_called()
+
+    def test_address_shared_between_relay_and_worker(self):
+        self.pending("Austin", "/job")
+        self.assertEqual(self.ingest("Oi Austin, 123")[0], "/job 123")
+        self.assertEqual(self.ingest("/Jane show my tasks"), ("/jane show my tasks", None))
+        self.assertEqual(worker.route_voice("Jane, /schedule 3"), ("Jane", ""))
+
+    def test_active_chat_cannot_take_other_agent_request(self):
+        self.pending("Jane", "chat")
+        self.ingest("Show my jobs")
+        worker.process(asyncio.run(relay.poll("Bearer probe")))
+        worker.cluster_read.assert_called_once_with("jobs")
+        self.assertEqual(self.send.call_args.args[1]["reply"], "Austin · fake queue")
+
+    def test_account_prompt_does_not_swallow_other_requests(self):
+        with closing(relay.db()) as db:
+            db.execute("INSERT INTO statement_wait VALUES(7,NULL,'example',?)", (int(time.time())+600,))
+        self.assertEqual(self.ingest("Jane, show my tasks"), ("Jane, show my tasks", None))
+        self.assertEqual(self.ingest("RUB checking")[0], "/statement RUB checking existing")
+
+    def test_intervening_status_keeps_explicit_reply(self):
+        self.ingest("/build")
+        with closing(relay.db()) as db:
+            db.execute("UPDATE jobs SET reply='Which project?',follow='Austin /build' WHERE id=1")
+        self.ingest("/status")
+        asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 9}), 7, 1, "Which project?", None, None))
+        reply_ref = {"from": {"id": 123, "is_bot": True}, "message_id": 9}
+        self.assertEqual(self.ingest("demo", reply_to_message=reply_ref)[0], "/build demo")
+
+    def test_calendar_reference_is_scoped_and_expires(self):
+        with patch.object(secretary, "meetings", return_value=[("e", None, "2030-01-02", "Orbit seminar")]):
+            self.assertIn("Orbit seminar", self.process("Jane, show my calendar tomorrow")["reply"])
+        self.assertFalse(worker.previous_read("Austin"))
+        with patch.object(secretary, "api", return_value={"organizer":{"displayName":"Sam"}}) as api:
+            self.assertIn("Sam", self.process("Jane, who organized that?")["reply"])
+            self.assertEqual(api.call_args.args[0], secretary.EVENTS + "/e")
+            with patch.object(worker.time, "monotonic", return_value=time.monotonic()+1900):
+                self.assertIn("Which event", self.process("Jane, who organized that?")["reply"])
+            self.assertEqual(api.call_count, 1)
+        self.model.assert_not_called()
+        self.chat.assert_not_called()
+
+    def test_missed_meeting_checks_elapsed_day(self):
+        with patch.object(secretary.time, "time", return_value=43200), patch.object(
+                secretary, "meetings", return_value=[]) as meetings:
+            response = self.process("Jane, did I miss any meetings today?")["reply"]
+            self.assertIn("attendance", response)
+            meetings.assert_called_once_with(0, 43200)
+
+    def test_short_mail_name_and_sender(self):
+        self.assertIn("Sam", secretary.preview({"text": "x" * 950 + " Sam sent a note."}, "Any emails about Sam?"))
+        for text in ["Jane, any emails from Sam?", "Any emails from Sam?"]:
+            with patch.object(secretary, "api", return_value={"messages":[]}) as mail:
+                self.assertIn("Sam", self.process(text)["reply"])
+                self.assertIn('from:"Sam"', mail.call_args.args[1]["q"])
+        self.model.assert_not_called()
+
+    def test_model_mail_selection_preserves_filter(self):
+        self.model.side_effect = ['{"agent":"Jane"}', '{"tools":["mail_review"]}']
+        with patch.object(secretary, "review", return_value="results") as review:
+            self.process("Was there an email concerning Sam?")
+            self.assertIn("Sam", review.call_args.args[1])
+
+    def seed(self):
+        with closing(personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
+                           VALUES(?,?,'USD','test','ABC Market',?,'other')""",
+                           [(1,"2020-01-01",-1234),(2,"2020-02-01",-3456)])
+
+    def test_question_cannot_create_merchant_rule(self):
+        self.seed()
+        for text in ["#1 is groceries?", "classify #1 as groceries?", "maybe #1 is groceries",
+                     "don't classify #1 as groceries", "transport is flexible?"]:
+            self.process("Lorry, " + text)
+        with closing(personal.database()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM entries WHERE category='other'").fetchone()[0], 2)
+            self.assertFalse(db.execute("SELECT * FROM merchant_rules").fetchall())
+            self.assertFalse(db.execute("SELECT * FROM needs").fetchall())
+
+    def test_spending_keeps_month_and_merchant(self):
+        self.seed()
+        for text in ["Lorry, how much did I spend in 2020-01 USD?",
+                     "What did I spend in January 2020 USD?", "Lorry, what did I spend in Jan 2020?"]:
+            self.assertIn("12.34", self.process(text)["reply"])
+        self.assertIn("46.90", self.process("Lorry, what did I spend at ABC in USD?")["reply"])
+        self.assertIn("12.34", self.process("Lorry, what did I spend at ABC in January 2020 USD?")["reply"])
+        self.assertIn("No matching", self.process("Lorry, what did I spend at XYZ in USD?")["reply"])
+
+    def test_previous_month_and_job_references(self):
+        self.seed()
+        self.process("/month 2020-01 USD")
+        self.assertIn("34.56", self.process("And February 2020?")["reply"])
+        self.process("/job 456")
+        self.process("Is it done?")
+        worker.cluster_read.assert_called_with("job", "456")
+        self.process("/clear")
+        self.assertEqual(worker.previous_read("Austin"), {})
+
+    def test_independent_read_lease_during_slow_scan(self):
+        self.record_run()
+        self.ingest("Jane, check my inbox")
+        self.ingest(FLO)
+        self.assertEqual(asyncio.run(relay.poll("Bearer probe"))["id"], 1)
+        self.assertEqual(asyncio.run(relay.poll("Bearer probe")), {})
+        read = asyncio.run(relay.poll_read("Bearer probe"))
+        self.assertEqual(read["id"], 2)
+        self.assertEqual(asyncio.run(relay.poll_read("Bearer probe")), {})
+        worker.process({**read, "independent": True})
+        self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
+        self.assertFalse(worker.FILE.exists())
+        self.model.assert_not_called()
+
+    def test_read_cannot_skip_queued_write(self):
+        for text in ["/mail", "/schedule 1", "/jobs"]:
+            self.ingest(text)
+        asyncio.run(relay.poll("Bearer probe"))
+        self.assertEqual(asyncio.run(relay.poll_read("Bearer probe")), {})
+        with self.assertRaises(relay.HTTPException):
+            asyncio.run(relay.poll_read("Bearer wrong"))
+
+    def test_blocked_scan_does_not_delay_flo_in_worker_loop(self):
+        """Exercise the actual worker threads and relay endpoints with no network."""
+        import threading
+
+        self.record_run()
+        self.ingest("/mail")
+        self.ingest(FLO)
+        started = threading.Event()
+        release = threading.Event()
+        complete = {1: threading.Event(), 2: threading.Event()}
+        stop = []
+        auth = "Bearer probe"
+
+        def scan(*args, **kwargs):
+            started.set()
+            release.wait(20)
+            return secretary.MailScan()
+
+        def transport(path, payload):
+            if path == "/result":
+                result = asyncio.run(relay.result(relay.Result(**payload), auth))
+                if result["accepted"]:
+                    complete[payload["id"]].set()
+                return result
+            endpoint = {"/poll": relay.poll, "/poll-read": relay.poll_read, "/heartbeat": relay.heartbeat}[path]
+            return asyncio.run(endpoint(auth))
+
+        with (patch.object(worker, "relay", side_effect=transport),
+              patch.object(worker, "deliver_reports", return_value=None),
+              patch.object(secretary, "loop", return_value=None),
+              patch.object(secretary, "scan", side_effect=scan),
+              patch.object(worker.signal, "signal", side_effect=lambda _, fn: stop.append(fn))):
+            main = threading.Thread(target=worker.main, daemon=True)
+            main.start()
+            try:
+                self.assertTrue(started.wait(8))
+                self.assertTrue(complete[2].wait(8))
+                self.assertFalse(complete[1].is_set())
+                with closing(relay.db()) as db:
+                    self.assertIn("demo/run42", db.execute("SELECT reply FROM jobs WHERE id=2").fetchone()[0])
+            finally:
+                release.set()
+                if stop:
+                    stop[0]()
+                main.join(timeout=5)
+            self.assertFalse(main.is_alive())
+            self.assertTrue(complete[1].wait(5))
+
+    def test_queue_acknowledgement_is_edited_in_place(self):
+        self.ingest("some private text")
+        with closing(relay.db()) as db:
+            db.execute("UPDATE jobs SET queued=0")
+            row = relay.next_delivery(db)
+            self.assertIn("Queued", row[2])
+            self.assertNotIn("private", row[2])
+            call = AsyncMock(return_value={"message_id": 3})
+            asyncio.run(relay.publish(call, 7, *row))
+            self.assertIsNone(relay.next_delivery(db))
+            job = asyncio.run(relay.poll("Bearer probe"))
+            self.assertIn("Working", relay.next_delivery(db)[2])
+            asyncio.run(relay.result(relay.Result(**job, reply="finished"), "Bearer probe"))
+            asyncio.run(relay.publish(call, 7, *relay.next_delivery(db)))
+            self.assertEqual(call.await_args.args[0], "editMessageText")
+            self.assertEqual(call.await_args.kwargs["text"], "finished")
+            self.assertIsNone(relay.next_delivery(db))
+
+    def test_plain_classification_previews_scope_and_preserves_explicit_command(self):
+        self.seed()
+        result = self.process("Lorry, #1 is groceries")["reply"]
+        self.assertIn("2 matching charges", result)
+        self.assertIn("/classify 1 groceries", result)
+        with closing(personal.database()) as db:
+            self.assertFalse(db.execute("SELECT * FROM merchant_rules").fetchall())
+        self.assertIn("Updated 2 charges", self.process("/classify 1 groceries")["reply"])
+
+    def test_failed_agent_routing_is_explicit_for_lookups(self):
+        self.assertIn("No records checked", self.process("Find my appointments this afternoon")["reply"])
+        self.chat.assert_not_called()
+
+    def test_reads_without_an_agent_name(self):
+        self.process("Show my jobs and check my quota")
+        self.assertEqual([c.args[0] for c in worker.cluster_read.call_args_list], ["jobs", "quota"])
+        self.model.assert_not_called()
+
+    def test_sender_search_requests_only_metadata(self):
+        results = [{"messages":[{"id":"abc"}]}, {"payload":{"headers":[
+            {"name":"Subject","value":"Project review"},{"name":"From","value":"Sam"}]}}]
+        with patch.object(secretary, "api", side_effect=results) as api:
+            reply = self.process("Could you check my emails from Sam please?")["reply"]
+            self.assertIn("Project review", reply)
+            self.assertEqual(api.call_args.args[1]["format"], "metadata")
+            self.assertEqual(api.call_args.args[1]["metadataHeaders"], ["From","Subject"])
+        self.model.assert_not_called()
+
+    def test_explicit_status_keeps_target_for_followup(self):
+        self.record_run()
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('demo','older','{}','complete','finished')")
+        self.process("/flo demo older status")
+        self.assertIn("demo/older", self.process("Is it done?")["reply"])
+        self.assertIn("No recorded", self.process("Austin, is run99 done?")["reply"])

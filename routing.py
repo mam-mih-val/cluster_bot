@@ -1,0 +1,146 @@
+"""Shared, side-effect-free parsing for the Telegram relay and worker."""
+
+import re
+
+
+ROLES = {
+    "Austin": "cluster jobs, projects and FLO runs",
+    "Jane": "Gmail, calendar and tasks",
+    "Lorry": "statements, spending and budgets",
+}
+TEAM = "Ornith assistants · " + " · ".join(f"{k} handles {v}" for k, v in ROLES.items())
+
+
+# Resolve only owner text. The model never selects executable commands.
+ADDRESS = re.compile(
+    r"^(?:(?:so|hey|hi|hello|aye|oi|yo|ok(?:ay)?|good (?:morning|afternoon|evening))[,!:.\s]+)?"
+    r"(?:(?:(?:could|can|would) you )?(?:please )?(?:ask|tell|get) )?"
+    r"(?P<name>austin|lorry|jane)(?=$|[\s,:!?.—])[,!:?.—\s]*(?:to\s+)?", re.I)
+TRAILING_ADDRESS = re.compile(r",\s*(austin|lorry|jane)[.!?]*$", re.I)
+
+# Only complete, unambiguous requests can select an agent without a name.
+READ_REQUESTS = (
+    ("Austin", "/quota", r"(?:check|show|show me) (?:my |the )?(?:cluster |disk )?quota"),
+    ("Austin", "/nodes", r"(?:list|check|show) (?:the )?(?:cluster )?nodes"),
+    ("Lorry", "/forecast", r"(?:show|check|show me) (?:my |the )?forecast"),
+    ("Lorry", "/recurring", r"(?:show|check|review) (?:my )?recurring (?:charges|payments)"),
+    ("Austin", "/jobs", r"(?:(?:show|list|check)(?: me)? (?:my |the )?(?:slurm |cluster )?jobs|"
+                         r"what jobs (?:are running|do i have)|how are my jobs(?: doing)?)"),
+    ("Austin", "/n_jobs", r"how many (?:slurm )?jobs (?:are running|am i running|do i have running)"),
+    ("Austin", "/failed", r"(?:show (?:my )?failed jobs|(?:which|what) jobs failed|did any jobs fail)"),
+    ("Austin", "/projects", r"(?:show|list)(?: me)? my (?:cluster )?projects"),
+    ("Jane", "/tasks", r"(?:(?:show|list|check)(?: me)? my (?:tasks|to-do list)|what (?:are my tasks|tasks do i have))"),
+    ("Jane", "/agenda", r"(?:(?:show|check)(?: me)? my (?:agenda|calendar|schedule|meetings)|"
+                        r"what(?:'s| is) on my (?:calendar|agenda|schedule)|what meetings do i have)(?: today| tomorrow| this week)?"),
+    ("Jane", "/mail", r"check (?:my |the )?(?:e-?mails?|mail|inbox|gmail)"),
+    ("Lorry", "/accounts", r"(?:show|list)(?: me)? my (?:bank )?accounts"),
+    ("Lorry", "/classify", r"(?:show (?:spending|transaction) ids|what do i need to classify)"),
+)
+
+
+SLASH = re.compile(r"^/(austin|lorry|jane)\b[,!:?\s]*", re.I)
+NEGATIVE = re.compile(r"\b(?:don't|do not|never|avoid|stop|without|cancel|reset|delete|approve|reject)\b")
+
+
+def address(text):
+    text = text.strip()
+    if text.startswith("/"):
+        match = SLASH.match(text)
+    else:
+        match = ADDRESS.match(text)
+        if not match and (end := TRAILING_ADDRESS.search(text)):
+            return end[1].title(), text[:end.start()].strip()
+    if match:
+        return match[1].title(), text[match.end():].strip()
+    return None, text
+
+
+def phrase(text, *, preserve_case=False):
+    text = " ".join(text.replace("’", "'").split()).rstrip("?.!")
+    if not preserve_case:
+        text = text.casefold()
+    text = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", text, flags=re.I)
+    return re.sub(r",? please$", "", text, flags=re.I)
+
+
+def parts(text):
+    return re.split(r"\s+(?:and(?: then)?|then|also)\s+|;\s*", text, flags=re.I)
+
+
+def read(voice, text):
+    for agent, cmd, pattern in READ_REQUESTS:
+        if voice in (None, agent) and re.fullmatch(pattern, text):
+            if cmd == "/agenda" and text.endswith((" today", " tomorrow", " this week")):
+                cmd += " " + text.split()[-1]
+            return agent, cmd
+
+
+def flo_request(text):
+    # An explicit FLO read can bypass both model decisions. Never infer a write.
+    if NEGATIVE.search(text) or re.match(r"(?:update|pull|build|rebuild|launch|start|run|register|add) ", text):
+        return False
+    return bool(re.search(r"(?<![\w-])flo(?:_env)?(?![\w-])", text)
+                and re.search(r"\b(?:status|state|progress|updates?|finish(?:ed)?|running|failed|happened|going|"
+                              r"done|completed?|how far|what stage|ready|how(?:'s| is)|report)\b", text))
+
+
+def fast_read(text):
+    """Exact, independent reads allowed while the foreground request is busy."""
+    if text in {"/jobs", "/n_jobs", "/history", "/nodes", "/quota", "/failed",
+                "/cluster", "/time", "/resources", "/battery", "/disk", "/flo status"}:
+        return text
+    if re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", text):
+        return text
+    voice, request = address(text)
+    if voice not in (None, "Austin") or request.startswith("/"):
+        return None
+    cleaned = phrase(request)
+    match = read(voice, cleaned)
+    if match and match[1] in {"/jobs", "/n_jobs", "/nodes", "/quota", "/failed"}:
+        return match[1]
+    if flo_request(cleaned) and len(parts(cleaned)) == 1:
+        return "/flo status"
+
+
+def team_answer(text):
+    """Public identity questions do not require any access to personal data."""
+    _, request = address(text)
+    q = phrase(request)
+    if re.fullmatch(r"(?:who (?:are|is) (?:your |the )?(?:team|agents|assistants|everyone|on (?:your|the) team)|"
+                    r"(?:list|show|name)(?: me)? (?:all )?(?:your |the )?(?:agents|assistants|team)|"
+                    r"who (?:can i (?:ask|talk to)|do you work with)|what (?:agents|assistants) do you have)", q):
+        return TEAM
+    match = re.fullmatch(r"(?:who(?:'s| is)|tell me about|do you know|is there (?:an? )?|"
+                         r"what (?:does|can)|where(?:'s| is)|can i (?:talk|speak) to|is|does) ?(austin|jane|lorry)"
+                         r"(?: do| help with| exist| (?:here|available|there|real)| (?:an? |your )?assistant)?", q)
+    if match:
+        name = match[1].title()
+        return f"{name} is an Ornith assistant for {ROLES[name]}. Try /help {name.lower()}."
+
+
+# Only discard common framing words. Unrecognized words are constraints,
+# never a reason to silently substitute the worker's current run.
+FLO_WORDS = set("""
+what what's is the status state progress of for on my current active latest recent last
+flo flo_env task run pipeline production job automation show check get me give tell
+any an a updates update how how's far along going finished running failed done
+complete completed happened ready stage are we at it yet has did finish doing
+project called named please now right this that about in with can you where where's
+report pdf new up to today currently hows whats
+""".split())
+
+
+def flo_targets(text):
+    text = phrase(text)
+    pair = re.search(r"\b([\w.-]+)/([\w.-]+)\b", text)
+    if pair:
+        return list(pair.groups())
+    # Keep a literal target even when its name is a common word. Never
+    # discard a separate project constraint when a run label is present.
+    targets = []
+    words = re.findall(r"[\w'-][\w'.-]*", text)
+    for i, word in enumerate(words):
+        labelled = i and words[i - 1] in {"called", "named"}
+        if word not in FLO_WORDS or labelled or (i and words[i-1] == "run" and word == "new"):
+            targets.append(word)
+    return targets

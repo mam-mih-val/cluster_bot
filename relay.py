@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import personal
+import routing
 import os
 import re
 import secrets
@@ -50,6 +51,8 @@ def initialize():
             ("approval", "TEXT"),
             ("charge_id", "INTEGER"),
             ("follow", "TEXT"),
+            ("chat_hint", "TEXT"),
+            ("queued", "INTEGER"),
         ):
             if name not in columns:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -141,6 +144,9 @@ def statement_message(con, owner, prompt, document, count):
             con.execute("UPDATE statement_wait SET file=?,expires=? WHERE owner=?", (file_id, now+600, owner))
             return None, "/statement", file_id
     elif waiting and waiting[1] and not prompt.startswith("/"):
+        # A pending upload should only take an actual ledger selection.
+        if routing.fast_read(prompt) or routing.address(prompt)[0] or not re.match(r"^(?:[Nn]ew )?[A-Z]{3}\s+", prompt):
+            return None
         # Normalize multi-word replies only while waiting for a ledger.
         choice = "new" if prompt.lower().startswith("new ") else "existing"
         words = prompt.split()[1:] if choice == "new" else prompt.split()
@@ -295,20 +301,17 @@ def continue_question(agent, kind, text):
         if re.fullmatch(rf"/flo {name} {name}", kind) and text.lower() in (
                 "status", "auto", "fill", "calibrate", "correlations", "merge", "report"):
             return kind + " " + text.lower()
-    if kind == "chat" and agent in ("Austin", "Jane"):
-        return "/" + agent.lower() + " " + text
 
 
-def follow_up(con, owner, msg, prompt):
+def follow_up(con, owner, msg, prompt, hints):
     now = int(time.time())
     con.execute("DELETE FROM questions WHERE expires<=?", (now,))
     if prompt in ("/cancel", "/clear"):
+        con.execute("UPDATE jobs SET charge_id=NULL,follow=NULL,chat_hint=NULL")
         con.execute("DELETE FROM questions WHERE owner=?", (owner,))
         con.execute("DELETE FROM charge_wait WHERE owner=?", (owner,))
         return prompt
-    address = re.match(r"(?i)^(?:hey[, ]+)?/?(austin|jane|lorry)\b[,!: ]*", prompt)
-    agent = address[1].title() if address else None
-    text = prompt[address.end():].strip() if address else prompt
+    agent, text = routing.address(prompt)
     original = msg.get("reply_to_message")
     pending = None
     if original:
@@ -325,7 +328,7 @@ def follow_up(con, owner, msg, prompt):
                               (owner, agent)).fetchone()
     else:
         pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND active=1", (owner,)).fetchone()
-    if prompt == "/memory":
+    if prompt in ("/memory", "/status"):
         return prompt
     con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
     if personal.is_book_reset(prompt) or prompt.split(" ", 1)[0] in {
@@ -338,8 +341,12 @@ def follow_up(con, owner, msg, prompt):
             or not text or text.startswith("/") or (not agent and re.search(
                 r"(?i)\b(?:austin|jane|lorry)\b", text))):
         return prompt
-    if pending[1] == "chat" and agent:
-        con.execute("DELETE FROM questions WHERE owner=? AND agent=?", (owner, agent))
+    if pending[1] != "chat" and (routing.fast_read(prompt) or routing.team_answer(prompt)):
+        return prompt
+    if pending[1] == "chat":
+        # Keep the actual text intact. A clear new request wins at the worker.
+        hints["chat"] = pending[0]
+        con.execute("DELETE FROM questions WHERE owner=? AND agent=?", (owner, pending[0]))
         return prompt
     result = continue_question(*pending, text)
     if result and result != text:
@@ -369,8 +376,12 @@ def ingest(update, owner):
     elif re.match(r"^\\lorry\b", prompt, re.I):
         prompt = "/lorry" + prompt[6:]
     if not document and not callback:
+        if (match := routing.SLASH.match(prompt)) and prompt.lower() != "/lorry reset":
+            # Preserve the separator so a nested slash command stays nested.
+            prompt = "/" + match[1].lower() + prompt[match.end(1):]
         prompt = direct_command(prompt)
     attachment = None
+    hints = {}
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
         if uid < con.execute("SELECT cursor FROM state").fetchone()[0]:
@@ -386,7 +397,7 @@ def ingest(update, owner):
             ).fetchone()[0]
             answer = approval = None
             if not callback:
-                prompt = follow_up(con, owner, msg, prompt)
+                prompt = follow_up(con, owner, msg, prompt, hints)
             upload = None if callback else statement_message(con, owner, prompt, document, count)
             if upload:
                 answer, prompt, attachment = upload
@@ -412,8 +423,7 @@ def ingest(update, owner):
                     answer = "Use /job 12345 or /job 12345_7."
                 elif count >= 25:
                     answer = "Queue full. Try later."
-            elif callback or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
-                "/austin", "/lorry", "/jane",
+            elif routing.SLASH.match(prompt) or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
                 "/projects",
                 "/addproject",
                 "/removeproject",
@@ -458,11 +468,21 @@ def ingest(update, owner):
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
             con.execute(
-                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment) VALUES(?,?,?,?,?)",
-                (uid, prompt if answer is None else "", answer, approval, attachment),
+                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment,chat_hint,queued) VALUES(?,?,?,?,?,?,?)",
+                (uid, prompt if answer is None else "", answer, approval, attachment, hints.get("chat"), int(time.time())),
             )
         con.execute("UPDATE state SET cursor=?", (uid + 1,))
         con.commit()
+
+
+def next_delivery(con):
+    # Give slow requests one editable acknowledgement. Never overwrite real
+    # output or include the user's private prompt in a progress message.
+    return con.execute("""SELECT id,reply,COALESCE(preview, CASE WHEN lease IS NULL
+        THEN 'Queued · waiting for the worker' ELSE 'Working on your request' END),mid
+        FROM jobs WHERE reply IS NOT NULL OR preview IS NOT NULL
+        OR (mid IS NULL AND queued<=?)
+        ORDER BY reply IS NULL,preview IS NULL,id LIMIT 1""", (time.time() - 5,)).fetchone()
 
 
 async def telegram():
@@ -507,9 +527,7 @@ async def telegram():
             while True:
                 try:
                     with closing(db()) as con:
-                        row = con.execute("""SELECT id,reply,preview,mid FROM jobs
-                            WHERE reply IS NOT NULL OR preview IS NOT NULL
-                            ORDER BY reply IS NULL,id LIMIT 1""").fetchone()
+                        row = next_delivery(con)
                         active = con.execute(
                             """SELECT 1 FROM jobs WHERE lease IS NOT NULL
                             AND until_ts>? AND mid IS NULL""",
@@ -567,15 +585,17 @@ async def publish(call, owner, uid, reply, preview, mid):
         mid = sent["message_id"]
     with closing(db()) as con:
         if reply:
-            # Bind only the latest delivered question. A newer owner request supersedes it.
+            # An intervening request disables implicit continuation, but the
+            # owner can still use Telegram Reply or address the agent.
             con.execute("BEGIN IMMEDIATE")
-            row = con.execute("""SELECT charge_id,follow FROM jobs WHERE id=?
-                AND id+1=(SELECT cursor FROM state)""", (uid,)).fetchone()
-            if row and any(row):
+            row = con.execute("""SELECT charge_id,follow,id+1=(SELECT cursor FROM state)
+                                FROM jobs WHERE id=?""", (uid,)).fetchone()
+            if row and (row[0] or row[1]):
                 agent, kind = ("Lorry", str(row[0])) if row[0] else row[1].split(" ", 1)
-                con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
-                con.execute("INSERT OR REPLACE INTO questions VALUES(?,?,?,?,?,1)",
-                            (owner, agent, kind, mid, int(time.time()) + 1800))
+                if row[2]:
+                    con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
+                con.execute("INSERT OR REPLACE INTO questions VALUES(?,?,?,?,?,?)",
+                            (owner, agent, kind, mid, int(time.time()) + 1800, row[2]))
             con.execute("DELETE FROM jobs WHERE id=?", (uid,))
             con.commit()
         else:
@@ -616,22 +636,47 @@ def authorize(value):
 
 @app.post("/poll")
 async def poll(authorization: str = Header("")):
+    return claim(authorization, False)
+
+
+@app.post("/poll-read")
+async def poll_read(authorization: str = Header("")):
+    return claim(authorization, True)
+
+
+def claim(authorization, concurrent):
     authorize(authorization)
     now = int(time.time())
-    with closing(db()) as con:
+    with closing(db()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
         con.execute("UPDATE state SET seen=?", (now,))
         con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
         con.execute("DELETE FROM questions WHERE expires<=?", (now,))
-        row = con.execute(
-            "SELECT id,prompt,until_ts FROM jobs WHERE reply IS NULL ORDER BY id LIMIT 1"
-        ).fetchone()
-        if not row or row[2] > now:
+        rows = con.execute(
+            """SELECT id,prompt,until_ts,chat_hint,queued FROM jobs
+               WHERE reply IS NULL ORDER BY id LIMIT 2"""
+        ).fetchall()
+        if concurrent:
+            # Never skip a queued write or a continuation. Only overlap the
+            # immediately following independent read with a leased request.
+            if (len(rows) < 2 or rows[0][2] <= now or not routing.fast_read(rows[1][1])
+                    or rows[0][1].startswith(("/approve ", "/reject ", "/clear"))):
+                return {}
+        if not rows:
+            return {}
+        uid, prompt, until, hint, queued = rows[int(concurrent)]
+        if until > now:
             return {}
         lease = secrets.token_hex(16)
-        con.execute(
-            "UPDATE jobs SET lease=?,until_ts=? WHERE id=?", (lease, now + 600, row[0])
-        )
-        return {"id": row[0], "prompt": row[1], "lease": lease}
+        con.execute("""UPDATE jobs SET lease=?,until_ts=?,
+            preview=CASE WHEN mid IS NOT NULL AND lease IS NULL THEN 'Working on your request'
+                         ELSE preview END WHERE id=?""", (lease, now + 600, uid))
+        job = {"id": uid, "prompt": prompt, "lease": lease}
+        if queued is not None:
+            job["queue_seconds"] = max(0, now - queued)
+        if hint and not concurrent:
+            job["chat_hint"] = hint
+        return job
 
 
 class Result(BaseModel):
@@ -657,7 +702,7 @@ async def result(item: Result, authorization: str = Header("")):
                 lines.append(f"{agent} · {topic} · {minutes} min" + (" · next reply" if active else ""))
             item.reply = (item.reply + "\nPending questions · " + ("\n".join(lines) or "none"))[:4000]
         changed = con.execute(
-            """UPDATE jobs SET reply=?,approval=?,charge_id=?,follow=?,prompt='',attachment=NULL,lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,charge_id=?,follow=?,prompt='',attachment=NULL,chat_hint=NULL,lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
             (item.reply, item.approval, item.charge_id, item.follow, item.id, item.lease),
         ).rowcount

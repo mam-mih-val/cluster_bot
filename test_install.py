@@ -29,6 +29,6 @@ class InstallTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(config.read_text(), original)
             self.assertTrue((root / ".config/systemd/user/ornith.service").exists())
-            for name in ("worker.py", "production.py", "monitor.py", "personal.py", "secretary.py", "lorry.py"):
+            for name in ("worker.py", "routing.py", "production.py", "monitor.py", "personal.py", "secretary.py", "lorry.py"):
                 self.assertTrue((root / ".local/share/ornith" / name).exists())
             self.assertIn("--user restart ornith.service", (root / "calls").read_text())

@@ -47,7 +47,7 @@ class UpdateTest(unittest.TestCase):
 
             remote.mkdir()
             run("git", "init", "-qb", "work")
-            for module in ["worker.py", "monitor.py", "production.py", "personal.py", "secretary.py", "lorry.py", "providers.py", "update.sh"]:
+            for module in ["worker.py", "routing.py", "monitor.py", "production.py", "personal.py", "secretary.py", "lorry.py", "providers.py", "update.sh"]:
                 (remote / module).write_bytes(Path(module).read_bytes())
             (remote / ".gitignore").write_text(".env\n__pycache__/\n")
             commit()

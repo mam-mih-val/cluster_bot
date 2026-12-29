@@ -14,8 +14,10 @@ import tempfile
 import threading
 import time
 from zoneinfo import ZoneInfo
+from urllib.parse import quote
 
 import personal
+import routing
 
 CONFIG = Path.home() / ".config/ornith"
 TOKEN = CONFIG / "google-token.json"
@@ -164,10 +166,10 @@ def latest_text(body):
     return " ".join(" ".join(lines).split())
 
 
-def recent():
+def recent(query=INCOMING):
     """Bound interactive scans and reviews to the same window, including archived mail."""
     seen = set()
-    for msg in pages(MAIL, {"q": INCOMING, "maxResults": 100, "includeSpamTrash": "false"}, "messages"):
+    for msg in pages(MAIL, {"q": query, "maxResults": 100, "includeSpamTrash": "false"}, "messages"):
         if msg["id"] not in seen:
             seen.add(msg["id"])
             yield msg["id"]
@@ -175,12 +177,14 @@ def recent():
             return
 
 
-def read_message(mid):
-    message = api(MAIL + "/" + mid, {"format": "full"})
+def read_message(mid, *, headers_only=False):
+    params = ({"format": "metadata", "metadataHeaders": ["From", "Subject"]}
+              if headers_only else {"format": "full"})
+    message = api(MAIL + "/" + mid, params)
     payload = message["payload"]
     headers = {h["name"].lower(): h["value"] for h in payload.get("headers", [])}
     subject = " ".join(headers.get("subject", "").split())[:140] or "Untitled email"
-    body = plain(payload) or html.unescape(message.get("snippet", ""))
+    body = "" if headers_only else plain(payload) or html.unescape(message.get("snippet", ""))
     sender = " ".join(headers.get("from", "").split())[:90]
     received = local(int(message["internalDate"]) // 1000) if message.get("internalDate") else ""
     return dict(subject=subject, sender=sender, received=received,
@@ -278,7 +282,8 @@ def preview(msg, question):
     text = msg["text"]
     if len(text) <= 800:
         return text
-    words = [re.escape(w) for w in question.split() if len(w) > 4]
+    words = [re.escape(w) for w in re.findall(r"\w{2,}", question.casefold())
+             if w not in {"do", "did", "have", "any", "about", "the", "my", "from", "mail", "email", "emails"}]
     match = re.search(r"deadline|due by|please submit|дедлайн|до \d|\d{4}-\d\d-\d\d"
                       + "".join("|" + w for w in words), text[400:], re.I)
     if not match:
@@ -373,6 +378,23 @@ def scan(con, ask=None, *, recheck=False):
 
 
 def review(ask, question):
+    sender = re.fullmatch(
+        r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
+        r"(?:(?:my|unread) )*(?:e-?mails?|mail|messages? in gmail) from ([\w@.+-]+(?: [\w.-]+){0,2})",
+        routing.phrase(question, preserve_case=True), re.I)
+    if sender and not re.search(r"\b(?:today|yesterday|last|this|about|on|since|regarding|and|or|please)\b", sender[1], re.I):
+        # Gmail can search sender headers beyond the unfiltered preview window.
+        query = INCOMING + ' from:"' + sender[1] + '"'
+        if re.search(r"\bunread\b", question, re.I):
+            query += " is:unread"
+        ids = list(recent(query))
+        if not ids:
+            return f"No incoming Gmail matches for sender “{sender[1]}”."
+        lines = [f"Gmail sender search · {sender[1]} · showing {min(len(ids), 15)} of up to 100 matches"]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for msg in pool.map(lambda mid: read_message(mid, headers_only=True), ids[:15]):
+                lines.append(f"{msg['received']} · {msg['sender']} · {msg['subject']}")
+        return "\n".join(lines)[:3800]
     ids = list(recent())
     hits = []
     fallback = 0
@@ -426,7 +448,23 @@ def meetings(now, horizon):
         yield event["id"], ts, start.get("date"), title
 
 
-def handle(con, args, job_id, ask=None):
+def organizer(event_ids, question):
+    if not event_ids:
+        return "Which event? Ask for your agenda first, for example /agenda tomorrow."
+    position = next((i for i, word in enumerate(("first", "second", "third")) if word in question), None)
+    if position is None and len(event_ids) > 1:
+        return "Which event on the last agenda? Try “Who organized the first one?”"
+    if (position or 0) >= len(event_ids):
+        return "That event isn't on the last agenda. Try /agenda."
+    event = api(EVENTS + "/" + quote(event_ids[position or 0], safe=""),
+                {"fields": "summary,organizer(displayName,email),status"})
+    info = event.get("organizer", {})
+    name = info.get("displayName") or info.get("email")
+    return (f"{event.get('summary', 'Event')[:140]} · Organized by {name[:160]}" if name
+            else "Google Calendar did not return an organizer for that event.")
+
+
+def handle(con, args, job_id, ask=None, *, reference=None):
     cmd, *parts = args
     if cmd == "/secretary":
         return HELP
@@ -468,7 +506,13 @@ def handle(con, args, job_id, ask=None):
         lines = []
         start, horizon = time.time(), 7*86400
         period = "in the next seven days"
-        if parts in (["today"], ["tomorrow"], ["week"]):
+        if parts and parts not in (["today"], ["earlier"], ["tomorrow"], ["week"]):
+            return "Choose /agenda today, /agenda earlier, /agenda tomorrow or /agenda week."
+        if parts == ["earlier"]:
+            midnight = datetime.fromtimestamp(start, zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+            start, horizon = midnight.timestamp(), start - midnight.timestamp()
+            period = "earlier today"
+        elif parts in (["today"], ["tomorrow"], ["week"]):
             # Compute local midnights separately, including across DST changes.
             midnight = datetime.fromtimestamp(start, zone()).replace(hour=0, minute=0, second=0, microsecond=0)
             if parts == ["tomorrow"]:
@@ -477,11 +521,18 @@ def handle(con, args, job_id, ask=None):
             days = 7 - midnight.weekday() if parts == ["week"] else 1
             horizon = (midnight + timedelta(days=days)).timestamp() - start
             period = {"today": "left today", "tomorrow": "tomorrow", "week": "left this week"}[parts[0]]
-        for _, ts, day, title in meetings(start, horizon):
+        if reference is not None:
+            reference["agenda"] = []
+        for event_id, ts, day, title in meetings(start, horizon):
+            if reference is not None:
+                reference["agenda"].append(event_id)
             lines.append(f"{local(ts) if ts else day + ' all day'} · {title}")
             if len(lines) >= 20:
                 break
-        return "\n".join(lines) or f"No events {period}. A little breathing room! 🌼"
+        reply = "\n".join(lines) or f"No events {period}. A little breathing room! 🌼"
+        if parts == ["earlier"]:
+            return "Calendar earlier today. I can't verify attendance.\n" + reply
+        return reply
     if cmd not in ("/done", "/dismiss", "/schedule"):
         return personal.accountant(con, args, lambda: {})
     if not parts or not parts[0].isdigit():

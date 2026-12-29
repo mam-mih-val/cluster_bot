@@ -22,6 +22,7 @@ import monitor
 import production
 import personal
 import secretary
+import routing
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -447,48 +448,12 @@ INTRO = {
 }
 
 
-# Resolve only owner text. The model never selects executable commands.
-ADDRESS = re.compile(
-    r"^(?:(?:so|hey|hi|hello|aye|oi|yo|ok(?:ay)?|good (?:morning|afternoon|evening))[,!:.\s]+)?"
-    r"(?:(?:(?:could|can|would) you )?(?:please )?(?:ask|tell|get) )?"
-    r"(?P<name>austin|lorry|jane)(?=$|[\s,:!?.—])[,!:?.—\s]*(?:to\s+)?", re.I)
-TRAILING_ADDRESS = re.compile(r",\s*(austin|lorry|jane)[.!?]*$", re.I)
-
-# Only complete, unambiguous requests can select an agent without a name.
-READ_REQUESTS = (
-    ("Austin", "/quota", r"(?:check|show|show me) (?:my |the )?(?:cluster |disk )?quota"),
-    ("Austin", "/nodes", r"(?:list|check|show) (?:the )?(?:cluster )?nodes"),
-    ("Lorry", "/forecast", r"(?:show|check|show me) (?:my |the )?forecast"),
-    ("Lorry", "/recurring", r"(?:show|check|review) (?:my )?recurring (?:charges|payments)"),
-    ("Austin", "/jobs", r"(?:(?:show|list|check)(?: me)? (?:my |the )?(?:slurm |cluster )?jobs|"
-                         r"what jobs (?:are running|do i have)|how are my jobs(?: doing)?)"),
-    ("Austin", "/n_jobs", r"how many (?:slurm )?jobs (?:are running|am i running|do i have running)"),
-    ("Austin", "/failed", r"(?:show (?:my )?failed jobs|(?:which|what) jobs failed|did any jobs fail)"),
-    ("Austin", "/projects", r"(?:show|list)(?: me)? my (?:cluster )?projects"),
-    ("Jane", "/tasks", r"(?:(?:show|list|check)(?: me)? my (?:tasks|to-do list)|what (?:are my tasks|tasks do i have))"),
-    ("Jane", "/agenda", r"(?:(?:show|check)(?: me)? my (?:agenda|calendar|schedule|meetings)|"
-                        r"what(?:'s| is) on my (?:calendar|agenda|schedule)|what meetings do i have)(?: today| tomorrow| this week)?"),
-    ("Jane", "/mail", r"check (?:my |the )?(?:e-?mails?|mail|inbox|gmail)"),
-    ("Lorry", "/accounts", r"(?:show|list)(?: me)? my (?:bank )?accounts"),
-    ("Lorry", "/classify", r"(?:show (?:spending|transaction) ids|what do i need to classify)"),
-)
-
-
 def route_voice(prompt):
     """Choose a single assistant and route recognized requests to existing handlers."""
     prompt = prompt.strip()
     if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
         return "Lorry", prompt[1:]
-    voice = None
-    if prompt.startswith("/"):
-        match = re.match(r"/(austin|lorry|jane)\b[,!:?\s]*", prompt, re.I)
-        if match:
-            voice, prompt = match[1].title(), prompt[match.end():].strip()
-    elif match := ADDRESS.match(prompt):
-        voice, prompt = match["name"].title(), prompt[match.end():].strip()
-    elif match := TRAILING_ADDRESS.search(prompt):
-        voice, prompt = match[1].title(), prompt[:match.start()].strip()
-
+    voice, prompt = routing.address(prompt)
     if voice and (not prompt or prompt.startswith("/")):
         # Nested slash commands must not bypass the relay allowlist.
         return voice, ""
@@ -502,21 +467,18 @@ def route_voice(prompt):
             return "Austin", prompt
         return None, prompt
 
-    phrase = " ".join(prompt.casefold().replace("’", "'").split()).rstrip("?.!")
-    phrase = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", phrase)
-    phrase = re.sub(r",? please$", "", phrase)
-    for agent, command_name, pattern in READ_REQUESTS:
-        if voice in (None, agent) and re.fullmatch(pattern, phrase):
-            if command_name == "/agenda" and phrase.endswith((" today", " tomorrow", " this week")):
-                return agent, "/agenda " + phrase.split()[-1]
-            return agent, command_name
+    phrase = routing.phrase(prompt)
+    direct = routing.read(voice, phrase)
+    if direct:
+        return direct
 
     if voice in (None, "Austin"):
-        if re.fullmatch(r"(?:(?:what's|what is|show|check|get) )?(?:the |my )?"
-                        r"(?:(?:status|progress)(?: of| for| on)? (?:the |my |current )?flo(?:_env)?"
-                        r"(?: task| run| pipeline| production| job)?|flo(?:_env)?(?: task| run| job)? (?:status|progress))",
-                        phrase):
-            return "Austin", "/flo status"
+        if routing.flo_request(phrase) or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
+                                           and re.search(r"\b(status|done|progress|finished)\b", phrase)
+                                           and not routing.NEGATIVE.search(phrase)):
+            if len(routing.parts(phrase)) == 1:
+                return "Austin", "/flo status"
+            return "Austin", prompt
         auto = re.fullmatch(rf"(?:(?:can|could|would) you )?(?:please )?(?:run|start|launch) "
                             rf"(?:the )?flo(?:_env)? auto(?: for| on)?(?: ({production.NAME}))?"
                             rf"(?: (?:as|with run name) ({production.NAME}))?", prompt.rstrip(".!?"), re.I)
@@ -532,7 +494,7 @@ def route_voice(prompt):
         if phrase in ("is it done", "is it finished", "how far along is it", "where's the report",
                       "where is the report", "where's my report", "what's the progress",
                       "what's the status", "what happened to it", "what stage are we at") and (
-                voice == "Austin" or austin_context()):
+                voice == "Austin" or austin_context().get("state") in {"waiting", "ready", "running"}):
             return "Austin", "/flo status"
         if voice == "Austin" and phrase in ("what's the progress", "what is the progress", "progress",
                                            "how's it going", "how is it going", "any updates", "any progress"):
@@ -540,31 +502,59 @@ def route_voice(prompt):
         if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
             return voice, "/jobs"
 
+    if voice in (None, "Jane") and not routing.NEGATIVE.search(phrase):
+        if re.fullmatch(r"(?:did i miss (?:any |my )?(?:meetings?|appointments?)|"
+                        r"what (?:meetings?|appointments?) did i miss) today", phrase):
+            return "Jane", "/agenda earlier"
+        if re.fullmatch(r"(?:what(?:'s| is) (?:on |in )?my (?:schedule|day)|"
+                        r"(?:do i have|any) (?:any )?(?:meetings|appointments|plans))"
+                        r" (?:for )?(today|tomorrow|this week)", phrase):
+            return "Jane", "/agenda " + phrase.split()[-1]
+        if re.fullmatch(r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
+                        r"(?:(?:my|new|unread|recent) )*(?:e-?mails?|mail|messages? in gmail) "
+                        r"(?:from|about|regarding|by|with) .+", phrase):
+            return "Jane", "/mail " + prompt
+
     if voice == "Jane" or (not voice and re.fullmatch(
             r"(?:did i miss anything in (?:my )?(?:gmail|inbox|emails?)|any (?:new |unread )?emails?(?: about .+)?)", phrase)):
         if re.search(r"\b(?:don't|do not|never|avoid|stop|without)\b", phrase):
             return voice, prompt
-        if re.search(r"\b(?:miss(?:ed|ing)?|e-?mails?|mail(?:box)?|inbox|gmail|unread|correspondence|"
+        if re.search(r"\b(?:miss(?:ed|ing)? anything|e-?mails?|mail(?:box)?|inbox|gmail|unread|correspondence|"
                      r"replied|replies|пропустил[аи]?|почт\w*|писем|письм\w*)\b", phrase):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
-        month = re.fullmatch(r"(?:show my spending|how much did i spend|how did i do) (?:in|for) (\d{4}-\d{2}) ([a-z]{3})", phrase)
-        if month:
-            return "Lorry", f"/month {month[1]} {month[2].upper()}"
+        spending = lorry.spending_request(phrase)
+        if spending:
+            month, currency, merchant = spending
+            if month and currency and not merchant:
+                return "Lorry", f"/month {month} {currency}"
+            return "Lorry", prompt
         if re.fullmatch(r"(?:(?:what(?:'s| is)|show me) my budget|how much (?:free money do i have|can i spend)|"
                         r"(?:graph|plot|show) my spending(?: for the last \d+ months)?)(?: [a-z]{3})?", phrase):
             return "Lorry", prompt
     if voice == "Lorry":
         if re.fullmatch(r"(?:review|check|find|group|scan) (?:my |the )?(?:similar |repeated )?(?:vendors|merchants)(?: on (?:all|each) accounts?)?", phrase):
-            return voice, "/vendors"
+            return voice, "/recurring" if re.search("[?？]", prompt) else "/vendors"
         if phrase == "classify":
             return voice, "/classify"
         charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?((?:public transport|[a-z]+)(?: (?:bill|essential|flexible))?)", phrase)
+        if charge and re.search("[?？]", prompt):
+            return voice, f"/classify {charge[1]}"
         if charge:
             return voice, f"/classify {charge[1]} {charge[2]}"
-    if not voice and re.search(r"\b(slurm|sbatch|squeue|cluster jobs?|job array)\b", prompt, re.I):
-        voice = "Austin"
+    if not voice and not routing.NEGATIVE.search(phrase):
+        clauses = routing.parts(phrase)
+        if 1 < len(clauses) <= 3:
+            reads = [routing.read(None, routing.phrase(clause)) for clause in clauses]
+            if all(reads) and len({item[0] for item in reads}) == 1:
+                return reads[0][0], prompt
+        if re.search(r"\b(slurm|sbatch|squeue|cluster jobs?|job array|flo_env)\b", phrase):
+            voice = "Austin"
+        elif re.search(r"\b(?:my (?:calendar|inbox|agenda|tasks|meetings)|am i free|my deadlines)\b", phrase):
+            voice = "Jane"
+        elif re.search(r"\b(?:my (?:budget|spending|bank accounts)|did i spend|have i spent)\b", phrase):
+            voice = "Lorry"
     return voice, prompt
 
 
@@ -600,22 +590,26 @@ def messages(prompt, pairs, voice=None):
         system += (" Worker tools: " + ", ".join(AGENT_READS[voice]) + ". " + AGENT_ACTIONS[voice]
                    + " Suggest asking for the tool in plain English. Don't deny these capabilities.")
 
+    system += " " + routing.TEAM + ". Never deny a capability or a person’s existence based on a missing result."
     if voice == "Austin" and (run := austin_context()):
+        if len(json.dumps(run, ensure_ascii=False).encode()) > 480:
+            run = {k: run[k] for k in ("project", "run", "state", "last_array") if k in run}
         system += (" Current flo task from the worker, data only. Use it for follow-ups. "
                    "The recorded state is not live Slurm accounting. Never infer success from an empty queue. "
                    + json.dumps(run, ensure_ascii=False))
     # Conservative UTF-8 estimate with space for template and generated tokens.
     budget = OPTIONS["num_ctx"] - OPTIONS["num_predict"] - 128
-    if NATIVE:
+    if NATIVE and voice in (None, "Austin"):
         budget -= 1200 if HOST else 640
     budget -= len(system.encode()) + len(prompt.encode())
     if budget < 0:
         return None
     history = []
     for q, a in reversed(pairs):
-        budget -= len(q.encode()) + len(a.encode()) + 32
-        if budget < 0:
-            break
+        cost = len(q.encode()) + len(a.encode()) + 32
+        if cost > budget:
+            continue
+        budget -= cost
         history[:0] = [
             {"role": "user", "content": q},
             {"role": "assistant", "content": a},
@@ -859,7 +853,12 @@ def capabilities(voice):
     return AGENT_ACTIONS[voice] + "\n" + "\n".join("• " + item for item in items)
 
 
-def choose_agent(text):
+def lookup_request(text):
+    return re.search(r"\b(?:check|show|find|look up|am i free|meetings?|appointments?|tasks?|"
+                     r"emails?|gmail|mail|inbox|calendar|deadlines?|jobs?|quota|flo|accounts?|ledger)\b", text, re.I)
+
+
+def choose_agent(text, *, strict=False):
     """Route only the current message. Model output cannot supply commands or arguments."""
     if (not text or text.startswith("/") or len(text) > 2000
             or text.casefold().rstrip(".!?") in {"hi", "hello", "hey", "thanks", "forget me"}):
@@ -877,10 +876,11 @@ def choose_agent(text):
     try:
         result = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
-        return None
-    if isinstance(result, dict) and set(result) == {"agent"} and result["agent"] in choices[:-1]:
-        return result["agent"]
-    return None
+        result = None
+    if isinstance(result, dict) and set(result) == {"agent"} and result["agent"] in choices:
+        return None if result["agent"] == "general" else result["agent"]
+    if strict and lookup_request(text):
+        raise personal.InputError("Agent routing unavailable. No records checked. " + routing.TEAM)
 
 
 def array_progress(body):
@@ -938,18 +938,27 @@ def austin_context():
         return {}
 
 
-def flo_status(text):
-    """Use the active or last approved production unless the owner names another run."""
+def flo_status(text, reference=None):
+    """Resolve an explicit target uniquely. Only an unqualified read may use focus."""
     row = production.focused_run()
     if not row:
-        return "No automation recorded on this worker."
-    words = set(re.findall(r"[\w.-]+", text.casefold().rstrip(".!?")))
-    with personal.closing(production.chain_db()) as con:
-        for candidate in con.execute("""SELECT project,run,state,detail,body,status FROM chains
-                LEFT JOIN flo_delivery USING(project,run) ORDER BY chains.rowid DESC"""):
-            if candidate[1].casefold() in words:
-                row = candidate
-                break
+        return "No automation recorded on this worker. For a standalone job use /jobs ID."
+    targets = routing.flo_targets(text)
+    if targets:
+        if len(targets) > 2:
+            return "Which project and run? Use /flo PROJECT RUN status."
+        with personal.closing(production.chain_db()) as con:
+            matches = con.execute("""SELECT project,run,state,detail,body,status FROM chains
+                LEFT JOIN flo_delivery USING(project,run)
+                WHERE lower(run)=? AND (? IS NULL OR lower(project)=?) LIMIT 2""",
+                (targets[-1], targets[0] if len(targets) == 2 else None, targets[0])).fetchall()
+        if not matches:
+            return f"No recorded FLO run matching {'/'.join(targets)}. Check /flo PROJECT RUN status."
+        if len(matches) > 1:
+            return "More than one FLO run matches. Specify /flo PROJECT RUN status."
+        row = matches[0]
+    if reference is not None:
+        reference["flo"] = row[:2]
     project, run, state, detail, body, delivery = row
     lines = [f"{project}/{run} · {state} · {production.delivery_detail(detail, delivery)}"]
     if state == "waiting":
@@ -962,10 +971,10 @@ def flo_status(text):
     return "\n".join(filter(None, lines))[:3400]
 
 
-def select_reads(voice, text):
+def select_reads(voice, text, *, strict=False):
     """Select a bounded set of reads using only the owner's current request."""
     available = AGENT_READS[voice]
-    if voice == "Jane" and not re.search(r"\b(?:mail|emails?|gmail|inbox|missed)\b", text, re.I):
+    if voice == "Jane" and not re.search(r"\b(?:mail|emails?|gmail|inbox)\b", text, re.I):
         available = {k: v for k, v in available.items() if k != "mail_review"}
     schema = {"type": "object", "additionalProperties": False, "required": ["tools"],
               "properties": {"tools": {"type": "array", "maxItems": 3,
@@ -981,42 +990,37 @@ def select_reads(voice, text):
     try:
         result = json.loads(raw)
     except (ValueError, TypeError, RecursionError):
-        return []
+        return None if strict else []
     if not isinstance(result, dict) or set(result) != {"tools"}:
-        return []
+        return None if strict else []
     keys = result["tools"]
     if (not isinstance(keys, list) or len(keys) > 3 or
             any(not isinstance(k, str) or k not in available for k in keys) or len(set(keys)) != len(keys)):
-        return []
+        return None if strict else []
     return [available[k][0] for k in keys]
 
 
-def agent_request(original, voice, routed, job_id):
+def agent_request(original, voice, routed, job_id, reference=None):
     """Return a direct answer or defer to the existing command/chat dispatch."""
     if not voice or not routed:
         return None
-    address = ADDRESS.match(original) or re.match(r"^/(?:austin|lorry|jane)\b[,!:?\s]*", original, re.I)
-    trailing = None if original.startswith("/") else TRAILING_ADDRESS.search(original)
-    if not address and not trailing and (original.startswith("/") or routed.startswith("/")):
+    addressed, text = routing.address(original)
+    if not addressed and (original.startswith("/") or routed.startswith("/")):
         return None
-    text = (original[address.end():] if address else original[:trailing.start()] if trailing else original).strip()
-    phrase = text.lower().rstrip("?.!").replace("’", "'")
+    phrase = routing.phrase(text)
     if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
                     r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):
         return capabilities(voice)
-    if phrase in ("hi", "hey", "hello") or "/" in text or re.search(
-            r"\b(?:never|don't|do not|without|stop|avoid|cancel|reset|delete|approve|reject)\b", phrase):
+    if phrase in ("hi", "hey", "hello") or routing.NEGATIVE.search(phrase) or (
+            "/" in text and not routing.flo_request(phrase)):
         return None
 
     if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
-        status = flo_status(text)
+        status = flo_status(text, reference)
         jobs = cluster_read("n_jobs")
         return jobs if status.startswith("No automation recorded") else (status + "\n" + jobs)[:3900]
-    if (voice == "Austin" and re.search(r"\b(?:flo(?:_env)?|pipeline|production|automation)\b", phrase)
-            and re.search(r"\b(?:status|progress|finished|running|failed|happened|going|done|complete)\b", phrase)):
-        return flo_status(text)
-
-    parts = re.split(r"\s+(?:and(?: then)?|then|also)\s+|;\s*", text, flags=re.I)
+    parts = routing.parts(text)
+    flo_part = text
     allowed = {cmd for cmd, _ in AGENT_READS[voice].values()}
     commands = []
     if 1 < len(parts) <= 3:
@@ -1024,6 +1028,8 @@ def agent_request(original, voice, routed, job_id):
             who, cmd = route_voice(f"{voice}, {part}")
             if voice == "Lorry" and re.fullmatch(r"(?:please )?(?:show(?: me)? my |what's my )?budget[?.!]?", cmd, re.I):
                 cmd = "budget"
+            if cmd == "/flo status":
+                flo_part = part
             if voice == "Jane" and cmd == "/mail":
                 cmd = "/mail review"
             if who != voice or cmd not in allowed:
@@ -1031,6 +1037,10 @@ def agent_request(original, voice, routed, job_id):
             commands.append(cmd)
         if len(commands) != len(parts):
             commands = []
+    if len(commands) != len(set(commands)) and "/flo status" in commands:
+        return "Ask for each FLO run separately with /flo PROJECT RUN status."
+    if not commands and len(parts) > 1 and routing.flo_request(phrase):
+        return "Please ask for FLO status and the other lookup separately so I can check both."
     if not commands:
         if routed.startswith("/") or production.normalize(routed).split()[0] in production.ACTIONS:
             return None
@@ -1040,15 +1050,21 @@ def agent_request(original, voice, routed, job_id):
             return None
         if voice == "Lorry" and re.search(r"\b(?:[A-Z]{3}|\d+)\b", text):
             return None
-        commands = select_reads(voice, text)
+        if voice == "Lorry" and lorry.spending_request(phrase):
+            return None
+        commands = select_reads(voice, text, strict=True)
     if not commands:
+        if lookup_request(phrase):
+            reason = ("The tool selector was unavailable or returned invalid data."
+                      if commands is None else "I couldn't match the full request to a supported lookup.")
+            return reason + f" Nothing was checked. Try /help {voice.lower()}."
         return None
 
     answers = []
     for cmd in dict.fromkeys(commands):
         if voice == "Austin":
             if cmd == "/flo status":
-                result = flo_status(text)
+                result = flo_status(flo_part, reference)
             elif cmd == "/projects":
                 result, _ = production.handle(cmd, HOST, [*ssh_args(), HOST])
             elif cmd in SHORTCUTS:
@@ -1063,7 +1079,8 @@ def agent_request(original, voice, routed, job_id):
                     elif cmd in ("budget", "graph spending"):
                         result = lorry.answer(con, cmd, job_id, personal_model)
                     else:
-                        result = secretary.handle(con, cmd.split(), job_id, personal_model)
+                        args = ["/mail", text] if cmd == "/mail review" and len(parts) == 1 else cmd.split()
+                        result = secretary.handle(con, args, job_id, personal_model, reference=reference)
             except personal.InputError as exc:
                 result = str(exc)
             except (OSError, ValueError, RuntimeError, sqlite3.Error, HTTPException) as exc:
@@ -1085,11 +1102,6 @@ def clarification(voice, prompt):
             return f"Which project for {cmd}? Send its registered name.", cmd
         if cmd == "/job":
             return "Which Slurm job? Send the job ID or array task ID.", cmd
-        if cmd == "/flo status":
-            status = flo_status(prompt)
-            if status.startswith("No automation recorded"):
-                status += "\n" + cluster_read("n_jobs")
-            return status[:3900], ""
         if cmd == "/flo auto":
             return "Which project and run? Send PROJECT RUN for the automation preview.", cmd
         auto = re.fullmatch(rf"/flo ({production.NAME})(?: ({production.NAME}))? auto(?: (?:from|from-fill|only) {production.NAME})?", cmd)
@@ -1151,19 +1163,100 @@ def scan_vendors(job, con, scope):
     return providers.scan(con, personal_model, progress, scope)
 
 
+# Keep only read references in memory. A late slow reply must not displace
+# a newer lookup. No mail bodies, credentials or tool output go to general chat.
+_recent = {}
+_recent_lock = threading.Lock()
+
+
+def remember_read(job, reference):
+    with _recent_lock:
+        if job["prompt"] == "/clear" or not LIMIT:
+            _recent.clear()
+            return
+        voice = job.get("voice")
+        if voice and _recent.get(voice, (-1,))[0] <= job["id"]:
+            _recent[voice] = (job["id"], time.monotonic(), FILE, reference)
+
+
+def previous_read(voice):
+    if not LIMIT:
+        return {}
+    with _recent_lock:
+        records = [entry for name, entry in _recent.items() if (not voice or voice == name)
+                   and entry[2] == FILE and time.monotonic() - entry[1] < 1800]
+        return max(records, key=lambda entry: entry[:2])[3] if records else {}
+
+
+def resolve_followup(job, original):
+    voice, request = routing.address(original)
+    text = routing.phrase(request)
+    previous = previous_read(voice)
+    if text in ("is it done", "is it finished", "what's the status", "what happened to it",
+                "how far along is it", "any updates", "what's the progress"):
+        if "job" in previous:
+            job.update(voice="Austin", prompt="/job " + previous["job"])
+        elif "flo" in previous:
+            job.update(voice="Austin", prompt="/flo status", target="/".join(previous["flo"]))
+    if voice in (None, "Jane") and re.fullmatch(
+            r"who (?:organi[sz]ed|scheduled|created|is hosting) (?:that|it|this|the first|the second|the third)"
+            r"(?: one| event| meeting)?", text):
+        job.update(voice="Jane", prompt="/agenda", organizer=text, agenda=previous.get("agenda", []))
+    if "agenda" in previous and text in ("tomorrow", "and tomorrow", "what about tomorrow",
+                                         "what about today", "and today", "what about this week"):
+        job.update(voice="Jane", prompt="/agenda " + text.split()[-1])
+    if "month" in previous:
+        match = re.fullmatch(r"(?:what about|and|how about) (.+)", text)
+        if match:
+            spending = lorry.spending_request("what did i spend in " + match[1])
+            if spending and spending[0] and not spending[2]:
+                job.update(voice="Lorry", prompt=f"/month {spending[0]} {spending[1] or previous['month']}")
+
+
+def independent_read(job, reference):
+    cmd = routing.fast_read(job["prompt"])
+    if not cmd:
+        return "Couldn't verify this lookup. Please retry."
+    if cmd in SHORTCUTS:
+        return read_tool(SHORTCUTS[cmd].__name__)
+    job["voice"] = "Austin"
+    if cmd == "/flo status":
+        return flo_status(routing.address(job["prompt"])[1], reference)
+    if cmd.startswith("/job "):
+        reference["job"] = cmd.split()[1]
+        return cluster_read("job", reference["job"])
+    return cluster_read(cmd[1:])
+
+
 def process(job):
     token = None
     question = {}
+    reference = {}
     job = dict(job)
+    data = None
+    started = routed_at = time.monotonic()
     try:
         # Check the literal command before voice shortcuts or chat normalization.
         original = job["prompt"].strip()
         reset_books = personal.is_book_reset(original)
-        job["voice"], job["prompt"] = route_voice(job["prompt"])
-        if not reset_books and not job["voice"]:
-            job["voice"] = choose_agent(original)
+        team = routing.team_answer(original)
+        if not job.get("independent"):
+            job["voice"], job["prompt"] = route_voice(original)
+            resolve_followup(job, original)
+            if not team and not reset_books and not job["voice"] and not original.startswith("/"):
+                job["voice"] = choose_agent(original, strict=not job.get("chat_hint"))
+                if not job["voice"] and job.get("chat_hint") in ("Jane", "Austin"):
+                    job["voice"] = job["chat_hint"]
+        routed_at = time.monotonic()
         words = job["prompt"].split()
-        if reset_books:
+        if job.get("independent"):
+            reply = independent_read(job, reference)
+        elif team:
+            reply = team
+        elif job["prompt"] == "/flo status":
+            target = job.get("target", routing.address(original)[1])
+            reply = flo_status(target, reference)
+        elif reset_books:
             job["voice"] = "Lorry"
             data = None
             with personal.closing(personal.database()) as con:
@@ -1176,7 +1269,7 @@ def process(job):
         elif not words:
             data = None
             reply = INTRO[job["voice"]]
-        elif (direct := agent_request(original, job["voice"], job["prompt"], job["id"])) is not None:
+        elif (direct := agent_request(original, job["voice"], job["prompt"], job["id"], reference)) is not None:
             data = None
             reply = direct
         elif words[0] in personal.COMMANDS or (
@@ -1184,7 +1277,12 @@ def process(job):
             data = None
             try:
                 with personal.closing(personal.database()) as con:
-                    if (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
+                    if words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
+                        reply = lorry.charge_preview(con, words)
+                    elif "organizer" in job:
+                        reference["agenda"] = job["agenda"]
+                        reply = secretary.organizer(job["agenda"], job["organizer"])
+                    elif (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
                             and re.fullmatch(r"[0-9]{1,19}", words[1])):
                         reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
                     elif words == ["/classify"] and original.lower() != "/classify":
@@ -1198,7 +1296,9 @@ def process(job):
                     elif words[0] not in personal.COMMANDS:
                         reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:
-                        reply = secretary.handle(con, words, job["id"], personal_model)
+                        reply = secretary.handle(con, words, job["id"], personal_model, reference=reference)
+                        if words[0] == "/month" and len(words) == 3 and reply != personal.HELP:
+                            reference["month"] = words[2].upper()
                     if words[0] == "/schedule" and len(words) >= 2 and reply.startswith("Choose a future time"):
                         reply = f"What future local time for #{words[1]}? Send YYYY-MM-DD HH:MM or tomorrow at 14:00."
                         question["follow"] = "Jane /schedule " + words[1]
@@ -1222,7 +1322,12 @@ def process(job):
                 reply, token = production.handle(
                     job["prompt"], HOST, [*ssh_args(), HOST]
                 )
+                if (len(words) == 4 and words[0] == "/flo" and words[-1] == "status"
+                        and reply.startswith(f"{words[1]}/{words[2]} ·")):
+                    reference["flo"] = words[1:3]
         else:
+            if words[0] == "/job" and len(words) == 2 and re.fullmatch(JOB_ID, words[1]):
+                reference["job"] = words[1]
             data = load()
             reply = answer(job, data)
             voice = job["voice"]
@@ -1231,7 +1336,7 @@ def process(job):
                 question["follow"] = voice + " chat"
         if reply is None:
             return
-    except production.PreflightError as exc:
+    except (production.PreflightError, personal.InputError) as exc:
         data = None
         reply = str(exc)
     except (
@@ -1249,6 +1354,12 @@ def process(job):
         data = None
         print("Worker error", error(exc), flush=True)
         reply = f"Worker error ({error(exc)}). Check local storage, Ollama and model settings."
+    finished = time.monotonic()
+    if len(reply) > 4000:
+        if token:
+            reply, token = "Preview too long to deliver safely. No approval offered.", None
+        else:
+            reply = reply[:3950] + "\n[truncated]"
     for _ in range(10):
         try:
             result = relay(
@@ -1273,6 +1384,12 @@ def process(job):
             print("Delivery retry", error(exc), flush=True)
             time.sleep(5)
             continue
+        if result["accepted"]:
+            if finished - started >= 5 or job.get("queue_seconds", 0) >= 5:
+                print(f"Worker timing · queue {job.get('queue_seconds', 0)}s · "
+                      f"route {routed_at-started:.1f}s · response {finished-routed_at:.1f}s · "
+                      f"relay {time.monotonic()-finished:.1f}s", flush=True)
+            remember_read(job, reference)
         if result["accepted"] and data is not None:
             try:
                 save(data)
@@ -1302,16 +1419,24 @@ def main():
             target=monitor.loop, args=([*ssh_args(), HOST], cluster_notice), daemon=True
         ).start()
     active = None
+    quick = None
     heartbeat = 0
     stopping = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stopping.set())
     while not stopping.is_set():
         try:
-            if active is None or not active.is_alive():
+            busy = active is not None and active.is_alive()
+            reading = quick is not None and quick.is_alive()
+            if not busy and not reading:
                 job = relay("/poll", {})
                 if job:
                     active = threading.Thread(target=process, args=(job,))
                     active.start()
+            elif busy and not reading:
+                job = relay("/poll-read", {})
+                if job:
+                    quick = threading.Thread(target=process, args=({**job, "independent": True},))
+                    quick.start()
             elif time.monotonic() >= heartbeat:
                 relay("/heartbeat", {})
                 heartbeat = time.monotonic() + 15

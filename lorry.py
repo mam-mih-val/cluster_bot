@@ -2,11 +2,11 @@
 import io
 import json
 import re
-from calendar import monthrange
+from calendar import monthrange, month_name, month_abbr
 from collections import Counter, defaultdict
 from contextlib import closing
 from decimal import Decimal
-from datetime import date
+from datetime import date, timedelta
 from hashlib import sha256
 from statistics import median_low
 
@@ -395,7 +395,7 @@ def classification_help(con, entry=None):
     return "\n".join(lines)
 
 
-def remember_charge(con, entry, category, kind):
+def charge_scope(con, entry):
     row = con.execute("SELECT * FROM entries WHERE id=? AND cents<0", (entry,)).fetchone()
     if not row:
         return None
@@ -406,6 +406,34 @@ def remember_charge(con, entry, category, kind):
         if any(r["id"] == row["id"] for r in rows):
             keys.update(merchant(r["description"]) for r in rows)
             break
+    matches = [r[0] for r in con.execute("""SELECT id,description FROM entries
+        WHERE currency=? AND account=? AND cents<0 AND id NOT IN
+        (SELECT entry_id FROM entry_sources WHERE source='manual')""", (cur, account))
+               if merchant(r[1]) in keys]
+    return row, keys, matches
+
+
+def charge_preview(con, args):
+    scope = charge_scope(con, args[1])
+    if not scope:
+        return f"No debit #{args[1]}. Nothing changed."
+    row, _, matches = scope
+    text = (f"#{args[1]} · {label(merchant(row['description']))} on {row['account']} ({row['currency']})"
+            f" · currently {row['category']}. Nothing changed.\n"
+            f"A rule covers {len(matches)} matching charges and future matches. ")
+    category = re.sub(r" (bill|essential|flexible)$", "", " ".join(args[2:]))
+    if category in CHARGE_CATEGORIES | {"rent", "subscription"}:
+        return text + "To apply it, send " + " ".join(args)
+    return text + f"Use /classify {args[1]} CATEGORY to set one."
+
+
+def remember_charge(con, entry, category, kind):
+    scope = charge_scope(con, entry)
+    if not scope:
+        return None
+    row, keys, matches = scope
+    cur, account = row["currency"], row["account"]
+    key = merchant(row["description"])
     with con:
         aliases = [m for m, in con.execute("SELECT merchant FROM merchant_rules WHERE currency=? AND account=?",
                                             (cur, account)) if merchant_key(m) in keys]
@@ -413,10 +441,6 @@ def remember_charge(con, entry, category, kind):
                         ((cur, account, m) for m in aliases))
         con.executemany("INSERT OR REPLACE INTO merchant_rules VALUES(?,?,?,?,?)",
                         ((cur, account, k, category, kind) for k in keys))
-        matches = [r[0] for r in con.execute("""SELECT id,description FROM entries
-            WHERE currency=? AND account=? AND cents<0 AND id NOT IN
-            (SELECT entry_id FROM entry_sources WHERE source='manual')""", (cur, account))
-                   if merchant(r[1]) in keys]
         con.executemany("UPDATE entries SET category=? WHERE id=?", ((category, i) for i in matches))
         con.executemany("DELETE FROM transfer_pairs WHERE entry_id=?", ((i,) for i in matches))
         con.executemany("DELETE FROM entry_sources WHERE entry_id=?", ((i,) for i in matches))
@@ -595,11 +619,60 @@ def chart(job, currency, months, spending, groups):
     return "Spending charts queued for Telegram."
 
 
+def spending_request(text):
+    """Return a requested month, currency and merchant without guessing missing filters."""
+    q = " ".join(text.casefold().split()).rstrip(".!?")
+    q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
+    match = re.fullmatch(
+        r"(?:show(?: me)? my spending|(?:how much|what) (?:did i spend|have i spent)|how did i do)"
+        r"(?: at (.+?))?(?: (?:in|for) (\d{4}-\d\d|[a-z]+ \d{4}|(?:this|last) month))?"
+        r"(?: (?:in )?([a-z]{3}))?", q)
+    if not match or not any(match.groups()):
+        return None
+    merchant_name, period, currency = match.groups()
+    if period in ("this month", "last month"):
+        today = date.today()
+        period = (today.replace(day=1) - timedelta(days=int(period == "last month"))).isoformat()[:7]
+    elif period and " " in period:
+        name, year = period.split()
+        months = {label.lower(): n for n in range(1, 13) for label in (month_name[n], month_abbr[n])}
+        if name not in months:
+            return None
+        period = f"{year}-{months[name]:02}"
+    return period, currency.upper() if currency else None, merchant_name
+
+
+def spending_total(con, request):
+    period, currency, merchant_name = request
+    available = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
+    if not available:
+        return "No statements loaded. Send /lorry to import one."
+    if not currency and len(available) == 1:
+        currency = available[0]
+    if currency not in available:
+        return "Include one currency in your question. Available currencies include " + ", ".join(available)
+    if period and not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period):
+        return "Choose a valid month, for example 2026-01."
+    rows = con.execute("""SELECT description,cents FROM entries WHERE currency=? AND cents<0
+                          AND category!='transfer' AND (? IS NULL OR substr(day,1,7)=?)""",
+                       (currency, period, period))
+    amounts = [-n for description, n in rows if not merchant_name or merchant_name in description.casefold()]
+    scope = f"{period or 'All recorded months'} · {currency}"
+    if merchant_name:
+        scope += f" · descriptions containing “{merchant_name}”"
+    if not amounts:
+        return scope + " · No matching purchases in the imported entries."
+    return f"{scope} · Spending {fmt(sum(amounts))} · {len(amounts)} purchases"
+
+
 def answer(con, question, job, ask):
     q = question.lower().strip().rstrip(".!?")
     con.executescript("""
         CREATE TABLE IF NOT EXISTS finance_chat(id INTEGER PRIMARY KEY, question TEXT, reply TEXT);
     """)
+    question_mark = "?" in question or "？" in question
+    if q == "forget me" and question_mark:
+        return "Nothing changed. Use Lorry, forget me to clear preferences, merchant rules and finance chat."
     if q == "forget me":
         with con:
             con.execute("DELETE FROM needs")
@@ -611,6 +684,8 @@ def answer(con, question, job, ask):
     match = re.fullmatch(r"(?:remember (?:that )?)?(public transport|\w+) (?:is|are) (essential|flexible|optional)", q)
     if match and match[1] in CATEGORIES:
         category, need = match[1], match[2] == "essential"
+        if question_mark:
+            return f"Nothing changed. To set this preference, say “Lorry, remember {category} is {match[2]}”."
         with con:
             con.execute("INSERT OR REPLACE INTO needs VALUES(?,?)", (category, need))
         return f"I’ll remember {category} as {'essential' if need else 'flexible'}."
@@ -627,7 +702,11 @@ def analyse(con, question, q, job, ask, history, prefs):
     if not currencies:
         return "Send Lorry, then upload a statement so I can calculate your budget."
     selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
-    selected.update(set(re.findall(r"\b[A-Z]{3}\b", question)))
+    if request := spending_request(question):
+        return spending_total(con, request)
+    explicit = re.search(r"\b(?:budget|forecast|spending|in) ([A-Z]{3})$", question.rstrip(".!?"))
+    if explicit:
+        selected.add(explicit[1])
     if len(selected) > 1 or (not selected and len(currencies) > 1) or selected - set(currencies):
         return "Include one currency in your question. Available currencies include " + ", ".join(currencies)
     cur = next(iter(selected), currencies[0])

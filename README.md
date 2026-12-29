@@ -291,6 +291,8 @@ It retries at the next check. Service may stop briefly during an update.
 
 ## Meet the team
 
+Ask “Who are your assistants?” or “Who is Austin?” for the built-in directory.
+Each agent knows the team’s public roles. Their private records stay separate.
 Use the agent's name with or without a comma. You can also say
 “Ask Austin to show my jobs”, “Hey Jane, what’s on my calendar tomorrow?”
 or “Show my spending for 2026-12 RUB, Lorry”. “Hey Austin, what’s new?”
@@ -309,7 +311,9 @@ lookups for one assistant in a message.
 Commands, explicit agent names and common shortcuts take priority.
 For other messages, local Ollama can choose Austin, Jane, Lorry or general
 chat. The router receives only the current request. It cannot generate
-commands or arguments. If it fails, the worker uses general chat.
+commands or arguments. If routing or tool selection fails for a recognized
+lookup, the worker explains what it could not check. Ordinary conversation
+can still use general chat.
 For more complex lookups, Ollama selects tools from the chosen agent's list. The selector
 receives the current request and tool descriptions. Austin also gets the
 active or last approved flo run in his chat and tool context. This includes
@@ -334,7 +338,10 @@ production run or recent results. During array jobs, Austin checks Slurm
 accounting and marks tasks without records as unreported. “Austin, what’s
 new?” also shows the total number of running tasks. Use `/jobs` for individual
 rows. You can ask “What’s the status of flo task?” or “Where’s the report?”
-without repeating the run name. These shortcuts work without Ollama.
+without repeating the run name for an active automation. “How’s the FLO
+task going?” and “Is FLO run42 done?” also work without Ollama. A specific
+run must match a recorded run. If several projects use the same name,
+send `/flo PROJECT RUN status`. For a separately submitted job, use `/jobs ID`.
 
 Say “Austin, please run flo auto for ncx-flo”. Austin asks for the new
 run name before preparing a preview. If you reverse the parts of a registered
@@ -353,6 +360,14 @@ Ask “Jane, did I miss anything?” for a Gmail review. Do not paste account de
 into chat. Unaddressed messages go to Ornith unless a shortcut or follow-up applies.
 
 ### Answer a follow-up
+
+A pending chat is a hint. For example, if Jane asks a question, you can
+still ask “What’s the status of flo task?” and get Austin’s answer.
+The worker also remembers recent job IDs, FLO targets, calendar event IDs
+and monthly summary currencies in memory for up to 30 minutes. Try asking
+“Who organized that?” after viewing a calendar event or “And February
+2026?” after `/month 2026-01 USD`. These references expire on worker
+restart or `/clear`. Set `HISTORY_MESSAGES=0` to disable them.
 
 The relay remembers one delivered question per agent for 30 minutes, even
 after a restart. Answer the latest question directly. If you switch topics,
@@ -727,6 +742,15 @@ the proposals against related names. Two confident, matching category
 decisions update eligible purchases. These estimates can be wrong.
 Use `/category ID CATEGORY` to correct one purchase.
 
+For monthly totals you can ask “What did I spend in January 2026 USD?”
+or “What did I spend at ABC in January 2026 USD?” Merchant searches match
+text in imported descriptions. Without a month they cover all recorded
+months. Transfers are excluded.
+
+A standalone “Lorry, #1 is groceries?” leaves the ledger unchanged.
+“Lorry, #1 is groceries” previews the rule and the number of matching
+charges. Send the displayed `/classify` command to apply it.
+
 For unclear repeated purchases Lorry asks about one group at a time. A reply
 covers matching aliases in that account and currency. Check the examples
 before replying. Saved rules, individual corrections, income and transfers
@@ -801,6 +825,12 @@ to review the current 100 messages again. Reviews are read-only and show
 up to 15 matches. Jane cannot tell whether you already replied from this
 view. Narrow the topic with `/mail TOPIC`.
 
+For “Any emails from Sam?” Jane searches Gmail by sender and reads only
+sender and subject headers plus message metadata for up to 15 results.
+This search can find messages older than the latest 100 in the inbox.
+“Did I miss any meetings today?” checks your calendar from local midnight
+to now. Calendar entries cannot confirm whether you attended.
+
 The worker reads plain text or a Gmail snippet. It sends the sender, subject,
 receipt time, unread status and up to 800 characters of text per message to
 local Ollama in batches. Use a trusted local model. Jane skips attachments.
@@ -857,14 +887,21 @@ jobs. Use `/monitor list` to inspect watches. Sending `/monitor` starts a watch.
 | `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
 | `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
 
-The relay handles help, status, queue and cancel requests. Other commands wait
-for the worker in queue order. The relay stores reply previews during delivery.
-Telegram keeps its own messages.
+The relay handles help, status, queue and cancel requests. The worker can
+run one additional short read, such as `/jobs` or `/flo status`, while a
+long request runs. It checks the next queued request only. Writes and
+approvals stay serialized. Slow requests get an editable acknowledgement
+after about five seconds. The relay stores previews during delivery.
+Telegram keeps its own messages. Slow-request logs show queue, routing,
+response and relay times without message text.
+
+Update both machines to enable this behavior, starting with the VPS relay.
+Both installations include `routing.py`. Keep a single worker running.
 
 By default, the worker keeps up to five exchanges each for general chat,
 Austin and Jane. The histories are separate and stored in plain text in
 `~/.local/share/ornith/history.json`. It estimates message size in UTF-8
-bytes and drops the oldest exchanges first. Direct command results do not
+bytes and fits the most recent exchanges that have room. Direct command results do not
 automatically enter these histories. To stop saving them, send `/clear` and
 then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
 separately. Clearing general chat leaves finance history, saved rules,
