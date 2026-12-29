@@ -706,7 +706,9 @@ def personal_model(system, data, structured):
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False)}]}
     if structured:
-        payload["format"] = "json"
+        payload["format"] = structured if isinstance(structured, dict) else "json"
+        if isinstance(structured, dict):
+            payload["options"]["num_predict"] = 1024
     try:
         request = urllib.request.Request(URL + "/api/chat", json.dumps(payload).encode(),
                                          {"Content-Type": "application/json"})
@@ -722,9 +724,16 @@ def process(job):
     token = None
     job = dict(job)
     try:
+        # Check the literal command before voice shortcuts or chat normalization.
+        reset_books = personal.is_book_reset(job["prompt"])
         job["voice"], job["prompt"] = route_voice(job["prompt"])
         words = job["prompt"].split()
-        if not words:
+        if reset_books:
+            job["voice"] = "Lorry"
+            data = None
+            with personal.closing(personal.database()) as con:
+                reply = personal.reset_books(con, job["id"])
+        elif not words:
             data = None
             reply = INTRO[job["voice"]]
         elif words[0] in personal.COMMANDS or (

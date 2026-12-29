@@ -179,6 +179,34 @@ class ProductionTest(unittest.TestCase):
             self.request("/approve " + token)
         self.assertEqual((self.repo / "data").read_text(), "local")
 
+    def test_pull_preflight_causes(self):
+        with self.assertRaisesRegex(prod.PreflightError, "No Git remote"):
+            self.request("/pull bmn")
+        upstream = self.repo.parent / "upstream"
+        self.git("clone", "-q", str(self.repo), str(upstream))
+        self.git("remote", "add", "origin", str(upstream))
+        self.git("checkout", "-qb", "unpublished")
+        with self.assertRaisesRegex(prod.PreflightError, "no branch matching unpublished"):
+            self.request("/pull bmn")
+        self.git("checkout", "-q", "--detach")
+        with self.assertRaisesRegex(prod.PreflightError, "HEAD is detached"):
+            self.request("/pull bmn")
+
+    def test_git_remote_error_does_not_relay_credentials(self):
+        for error, expected in (
+            ("could not read Username", "authentication failed"),
+            ("Permission denied (publickey)", "authentication failed"),
+            ("Could not resolve host", "hostname"),
+            ("Host key verification failed", "host key"),
+            ("connection timed out", "could not connect"),
+            ("other", "non-interactive Git"),
+        ):
+            response = subprocess.CompletedProcess([], 27, "", error + " https://user:private@example.com")
+            with patch.object(prod.subprocess, "run", return_value=response):
+                with self.assertRaisesRegex(prod.PreflightError, expected) as raised:
+                    self.request("/pull bmn")
+            self.assertNotIn("private", str(raised.exception))
+
     def test_pull(self):
         (self.repo / "notes").write_text("keep")
         upstream = self.repo.parent / "upstream"

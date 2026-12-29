@@ -25,7 +25,7 @@ FINANCE = {"/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/l
            "/undostatement", "/clearaccount", "/confirmcleanup",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
-            "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/dismiss"}
+            "/secretary", "/task", "/tasks", "/done", "/agenda", "/schedule", "/mail", "/recheckmail", "/dismiss"}
 HELP = """Books open. Let’s see where every last penny went.
 Send /lorry, attach a PDF or .xlsx and choose an existing or new account.
 Use your currency and an account nickname. Telegram receives the entire file.
@@ -36,6 +36,7 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /accounts · list accounts and statement coverage
 /undostatement RUB checking · send the original file to undo one import
 /clearaccount RUB checking · preview removing all transactions in one account
+/lorry reset · immediately delete transactions from ALL accounts and currencies
 /transfer 17 29 · exclude both sides of a transfer
 /ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
@@ -88,6 +89,7 @@ def database():
             PRIMARY KEY(currency,digest));
         CREATE TABLE IF NOT EXISTS ledger_cleanup(token TEXT PRIMARY KEY, expires INTEGER,
             currency TEXT, account TEXT, digest TEXT, entry_ids TEXT, snapshot TEXT);
+        CREATE TABLE IF NOT EXISTS ledger_resets(job_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
             PRIMARY KEY(month,currency));
         CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
@@ -807,6 +809,37 @@ def preview_cleanup(con, currency, account, digest=None, matched=None):
             f"{warning}Budgets and saved rules stay. To confirm within 10 minutes, send\n/confirmcleanup {token}")
 
 
+def preserve_entry_ids(con):
+    # Old /classify replies must never apply to new entries after a deletion.
+    schema = con.execute("SELECT sql FROM sqlite_master WHERE name='entries'").fetchone()[0]
+    if "AUTOINCREMENT" not in schema.upper():
+        con.execute("ALTER TABLE entries RENAME TO old_entries")
+        con.execute(ENTRIES)
+        con.execute("INSERT INTO entries SELECT * FROM old_entries")
+        con.execute("DROP TABLE old_entries")
+
+
+def is_book_reset(prompt):
+    return prompt in ("/lorry reset", r"\lorry reset")
+
+
+def reset_books(con, job_id):
+    """Handle an exact owner command once, even if the relay retries delivery."""
+    with con:
+        con.execute("BEGIN IMMEDIATE")
+        if not con.execute("INSERT OR IGNORE INTO ledger_resets VALUES(?)", (job_id,)).rowcount:
+            return "That reset was already processed. No further transactions removed."
+        preserve_entry_ids(con)
+        con.execute("DELETE FROM ledger_cleanup")
+        con.execute("DELETE FROM entry_sources")
+        con.execute("DELETE FROM import_entries")
+        con.execute("DELETE FROM account_numbers")
+        con.execute("DELETE FROM imports")
+        removed = con.execute("DELETE FROM entries").rowcount
+    return (f"Books reset. Removed {removed} transactions across all accounts and currencies. "
+            f"Budget limits and saved rules kept. {refresh_ledger(con)}")
+
+
 def confirm_cleanup(con, token):
     with con:
         con.execute("BEGIN IMMEDIATE")
@@ -816,14 +849,7 @@ def confirm_cleanup(con, token):
         currency, account, digest = plan["currency"], plan["account"], plan["digest"]
         if cleanup_state(con, currency, account)[2] != plan["snapshot"]:
             return "Account changed since the preview. Nothing removed. Request a new preview."
-        # Older databases used reusable row IDs. A reply to an old /classify
-        # question must never apply to a new transaction after a deletion.
-        schema = con.execute("SELECT sql FROM sqlite_master WHERE name='entries'").fetchone()[0]
-        if "AUTOINCREMENT" not in schema.upper():
-            con.execute("ALTER TABLE entries RENAME TO old_entries")
-            con.execute(ENTRIES)
-            con.execute("INSERT INTO entries SELECT * FROM old_entries")
-            con.execute("DROP TABLE old_entries")
+        preserve_entry_ids(con)
         ids = plan["entry_ids"]
         con.execute("DELETE FROM entry_sources WHERE entry_id IN (SELECT value FROM json_each(?))", (ids,))
         removed = con.execute("""DELETE FROM entries WHERE currency=? AND account=?

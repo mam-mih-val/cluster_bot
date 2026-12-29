@@ -466,6 +466,17 @@ requires confirmation. Both commands remove the selected import records,
 refresh the workbook and keep budgets, saved rules and other accounts.
 Only the latest preview works. Changes to the account invalidate it.
 
+### Reset all transactions
+
+Send `\lorry reset` or `/lorry reset` as a standalone message in your private
+bot chat. **This immediately clears every account and currency without a
+confirmation step.** It removes transactions, account number matches and
+import records. It cancels pending account selection and cleanup previews.
+Lorry rebuilds `lorry.xlsx`. You can import the same files again.
+
+Budget limits, saved classification rules, finance chat history and Jane's
+tasks stay in place. To remove just one statement, use `/undostatement`.
+
 ### Use one budget for several accounts
 
 1. Send `/lorry RUB main-alfa` and attach the first account statement.
@@ -598,6 +609,7 @@ alarm. A sleeping PC can miss meetings.
 | `/done 3` | Complete a task and stop its local reminders. |
 | `/dismiss 4` | Hide an unwanted suggestion. |
 | `/mail` | Check the latest 100 received Gmail messages for new tasks. |
+| `/recheckmail` | Reassess pending Gmail suggestions from those 100 messages. This can retire or replace suggestions. |
 | `/mail review` | Review recent requests, meetings and deadlines without changing tasks. |
 | `/mail travel` | Look for travel messages. Replace travel with a topic or question. |
 | `/schedule 3` | Confirm the displayed task time and create a private 30-minute event on your primary Google Calendar. |
@@ -645,16 +657,28 @@ receipt time, unread status and up to 800 characters of text per message to
 local Ollama in batches. Use a trusted local model. Jane skips attachments.
 Long messages, HTML-only mail and ambiguous requests can be missed.
 Telegram and the VPS can see subjects and task titles in replies.
-Jane stores message IDs and suggested tasks on the worker. She does not
+Jane stores message IDs, thread IDs and suggested tasks on the worker. She does not
 save message bodies or change Gmail read status.
 
-Jane checks that each AI suggestion quotes text from its message and can
-extract several tasks per email. She looks for a single explicit date in
-that passage. Dates without times default to 09:00. For ambiguous times
-or time zones, specify the correct time in `/schedule`. If AI parsing fails,
-the `/mail` scan uses keyword and date checks. On-demand reviews flag
-incomplete results. To disconnect, revoke access in your Google account
-and remove the local token file.
+Jane asks local Ollama to distinguish requests, deadlines and confirmed
+meetings from information such as receipts. She removes common quoted
+reply blocks and checks each suggestion against the message text. A meeting
+needs a clear future date and time. Other dates without times default to
+09:00. Jane can miss ambiguous times, time zones and calendar attachments.
+Check the original message before scheduling.
+
+`/mail` shows only new suggestions and reports how many messages Ollama
+classified. If a response is missing or invalid, Jane leaves the message
+unchanged. Check `/ollama` and retry the same command. No keyword fallback
+creates tasks. Use `/tasks` for the complete list.
+
+Use `/recheckmail` to clean up earlier suggestions. Jane skips messages
+with any scheduled, dismissed or completed task. A new assessment can
+remove an old suggestion from the list or replace it with a new ID.
+This leaves manual tasks and Google Calendar unchanged.
+
+To disconnect, revoke access in your Google account and remove the local
+token file.
 
 ## Settings and privacy
 
@@ -857,6 +881,12 @@ Configure `build/` with CMake before the first build. The worker runs the
 project's `setup` script if configured. Otherwise it uses `REPORT_SETUP` if set.
 It waits up to nine minutes. The log stays in `build/ornith-build.*`.
 You can build even if Git is up to date. A pull does not start a build or a job.
+
+If `/flo ... auto` fails before approval, try `/gitstatus PROJECT`, then
+`/pull PROJECT` and `/build PROJECT` separately. Leave the previews
+unapproved. The pull preview checks the same branch on `origin` from the
+cluster with prompts disabled and no forwarded SSH agent. The build preview
+reads the CMake cache and the setup file. It does not run the setup script.
 
 #### Set up the cluster environment
 

@@ -185,6 +185,16 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         self.assertIn(b"cmake_check_build_system", sent[0][1])
         prod.report_tick(lambda *_: self.fail("Duplicate build log"))
 
+    def test_auto_missing_setup_is_not_an_origin_error(self):
+        self.automation_setup()
+        config = prod.profiles()
+        config["flo"]["setup"] = str(self.root / "missing.sh")
+        prod.CONFIG.write_text(json.dumps(config))
+        with self.assertRaisesRegex(prod.PreflightError, "unreadable setup file.*missing.sh"):
+            self.request("/flo flo first auto")
+        self.assertFalse((self.root / "rebuilt").exists())
+        self.assertIn("No automation recorded", self.request("/flo flo first status")[0])
+
     def test_build_setup_failure_and_recovery(self):
         self.automation_setup()
         setup = self.root / "setup.sh"

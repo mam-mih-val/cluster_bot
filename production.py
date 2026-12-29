@@ -209,14 +209,16 @@ def settings(projects, name, host, script):
 CHECK = r"""
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
-cd -- "$1"
-[[ $(git rev-parse --show-toplevel) == "$PWD" ]] || exit 10
-branch=$(git symbolic-ref --short HEAD)
-head=$(git rev-parse HEAD)
+cd -- "$1" || exit 19
+command -v git >/dev/null || exit 20
+top=$(git rev-parse --show-toplevel) || exit 21
+[[ "$top" -ef . ]] || exit 10
+branch=$(git symbolic-ref --quiet --short HEAD) || exit 22
+head=$(git rev-parse --verify HEAD) || exit 23
 if [[ $3 != gitstatus ]]; then
-    dirty=$(git status --porcelain --untracked-files=no)
+    dirty=$(git status --porcelain --untracked-files=no) || exit 24
 else
-    dirty=$(git status --porcelain)
+    dirty=$(git status --porcelain) || exit 24
 fi
 if [[ $3 == gitstatus ]]; then
     printf '%s %s %s\n' "$branch" "$head" "${dirty:+modified}"
@@ -224,16 +226,26 @@ if [[ $3 == gitstatus ]]; then
 fi
 [[ -z $dirty ]] || exit 11
 if [[ $3 == pull ]]; then
-    target=$(git ls-remote --exit-code origin "refs/heads/$branch" | cut -f1)
+    git config --get remote.origin.url >/dev/null || exit 25
+    target=$(git ls-remote --exit-code origin "refs/heads/$branch") || {
+        rc=$?
+        if [[ $rc == 2 ]]; then
+            printf '%s\n' "$branch"
+            exit 26
+        fi
+        exit 27
+    }
+    target=${target%%$'\t'*}
     snapshot="$branch $head $target"
 elif [[ $3 == build ]]; then
-    [[ ! -L build && -f build/CMakeCache.txt && ! -L build/CMakeCache.txt ]] || exit 16
-    grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" build/CMakeCache.txt || exit 16
+    [[ ! -L build && -f build/CMakeCache.txt && -r build/CMakeCache.txt && ! -L build/CMakeCache.txt ]] || exit 16
+    grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" build/CMakeCache.txt || exit 28
+    [[ -z $7 || ( -f $7 && -r $7 ) ]] || exit 29
     digest=$(
         { sha256sum build/CMakeCache.txt
           if [[ -n $7 ]]; then sha256sum "$7"; fi
         } | sha256sum | cut -d' ' -f1
-    )
+    ) || exit 30
     snapshot="$branch $head $digest"
 else
     [[ -f $2 && ! -L $2 && $(realpath "$2") == "$PWD/$2" ]] || exit 12
@@ -269,7 +281,7 @@ if [[ -z $5 ]]; then
 fi
 [[ $snapshot == "$5" ]] || exit 15
 if [[ $3 == pull ]]; then
-    git fetch --quiet origin "refs/heads/$branch"
+    git fetch --quiet origin "refs/heads/$branch" || exit 31
     [[ $(git rev-parse FETCH_HEAD) == "$target" ]] || exit 15
     git merge --ff-only --no-overwrite-ignore --quiet "$target" >&2 || exit 17
     git rev-parse HEAD
@@ -384,6 +396,26 @@ def build_log(ssh, root, filename):
     return f"{diagnosis}\n{label} queued for Telegram."
 
 
+def git_remote_error(command, stderr):
+    # Git stderr can contain credentials or a private remote URL. Only send known causes.
+    reasons = (
+        (r"host key verification failed|remote host identification has changed",
+         "The Git server host key could not be verified on the cluster."),
+        (r"authentication failed|could not read (username|password)|permission denied .*publickey|terminal prompts disabled|403",
+         "Git authentication failed. Check non-interactive credentials on the cluster. Austin does not forward your SSH agent."),
+        (r"could not resolve|name or service not known|temporary failure in name resolution",
+         "The cluster could not resolve the Git server hostname."),
+        (r"timed out|connection refused|network is unreachable|failed to connect",
+         "The cluster could not connect to the Git server."),
+        (r"certificate|SSL|TLS", "Check the cluster's TLS trust store and Git server certificate."),
+        (r"repository .*not found|does not appear to be a git repository|could not read from remote repository",
+         "Check the origin URL and repository permissions on the cluster."),
+    )
+    reason = next((hint for pattern, hint in reasons if re.search(pattern, stderr, re.I)),
+                  "Check origin from the cluster using non-interactive Git.")
+    return f"git {command} failed on the cluster. {reason}"
+
+
 def query(ssh, p, action, out, snapshot="", exclude=""):
     args = [
         "bash",
@@ -407,14 +439,27 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
+        if not snapshot:
+            raise PreflightError(f"{action} preview timed out after 45 seconds. Check SSH and cluster access.") from exc
         if action == "build" and snapshot:
             log = (exc.stdout or b"").decode(errors="replace").strip()
             if re.fullmatch("build/" + BUILD_LOG, log):
                 return (f"Build timed out. Status unknown. Log: {p['directory']}/{log}\n"
                         + build_log(ssh, p["directory"], log.split("/")[1]))
         return None
-    except OSError:
+    except OSError as exc:
+        if not snapshot:
+            raise PreflightError(f"Cannot start SSH for the {action} preview on the worker.") from exc
         return None
+    if run.returncode in (27, 31):
+        command = "ls-remote" if run.returncode == 27 else "fetch"
+        raise PreflightError(git_remote_error(command, run.stderr))
+    if run.returncode == 26:
+        branch = run.stdout.strip()
+        ref = branch if re.fullmatch(r"[A-Za-z0-9_./-]{1,120}", branch) else "the current branch"
+        raise PreflightError(f"Git origin has no branch matching {ref}. Check the cluster checkout.")
+    if run.returncode == 29:
+        raise PreflightError(f"Build preview failed. Missing or unreadable setup file on the cluster: {p['setup']}")
     if action == "build" and snapshot:
         log = run.stdout.strip()
         if run.returncode in (0, 18) and re.fullmatch("build/" + BUILD_LOG, log):
@@ -428,15 +473,25 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
             raise PreflightError("Fast-forward refused. Check for conflicting local files or divergent history.")
         if snapshot:
             return None
-        raise PreflightError(
-            {
-                11: "Tracked files have local changes. Review them locally first.",
-                16: "Check build/CMakeCache.txt. Configure build/ for this project first.",
-                12: "Check the script path, symlinks and tracked file contents.",
-                13: "Check the output directory and symlinks.",
-                14: "Existing task or submission marker. Choose another output name.",
-            }.get(run.returncode, "Check SSH, repository, branch and origin access.")
-        )
+        reason = {
+            10: "The project directory is not the Git checkout root.",
+            11: "Tracked files have local changes. Review them locally first.",
+            12: "Check the script path, symlinks and tracked file contents.",
+            13: "Check the output directory and symlinks.",
+            14: "Existing task or submission marker. Choose another output name.",
+            16: "Missing, unreadable or symlinked build/CMakeCache.txt. Configure build/ for this project first.",
+            19: "Cannot enter the project directory on the cluster.",
+            20: "Git is missing from the non-interactive PATH.",
+            21: "Git cannot read the checkout. Check ownership and permissions.",
+            22: "HEAD is detached or the branch cannot be read. Check git branch on the cluster.",
+            23: "Git cannot resolve HEAD. Check the local commit.",
+            24: "git status failed on the cluster. Check checkout permissions.",
+            25: "No Git remote named origin is configured on the cluster.",
+            28: "The CMake cache points to another project path. Check CMAKE_HOME_DIRECTORY in build/CMakeCache.txt.",
+            30: "Could not hash the CMake cache or setup file. Check sha256sum and file permissions.",
+            255: "SSH connection failed. Check the worker's cluster login.",
+        }.get(run.returncode, f"Remote check exited with code {run.returncode}.")
+        raise PreflightError(f"{action} preview failed. {reason}")
     return run.stdout.strip()
 
 

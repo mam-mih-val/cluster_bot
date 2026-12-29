@@ -90,7 +90,7 @@ def statement_message(con, owner, prompt, document, count):
     now = int(time.time())
     con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
     waiting = con.execute("SELECT ledger,file FROM statement_wait WHERE owner=?", (owner,)).fetchone()
-    if prompt == "/cancel" and not document:
+    if not document and (prompt == "/cancel" or personal.is_book_reset(prompt)):
         con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
         return None
 
