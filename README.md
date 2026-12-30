@@ -228,7 +228,9 @@ to the agents/ subdirectory. Jane and Lorry each keep up to seven daily snapshot
 database under agents/backups/.
 Existing report and approval queues remain on the worker.
 
-If migration fails, leave the worker stopped while checking the error.
+If migration fails before the first cutover and no agents directory or split
+configuration exists, the installer restarts the original worker. Check the
+reported table names before retrying. Never delete unrecognized tables.
 Without an agents/ready marker the original database is still authoritative.
 After a successful split, personal.db is a historical copy. Never switch
 back to that copy after new changes. Stop the group before restoring data,

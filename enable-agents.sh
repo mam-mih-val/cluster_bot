@@ -14,7 +14,13 @@ mkdir -p "$units/ornith.service.d"
 systemctl --user stop ornith.service
 install -m 600 worker.py routing.py production.py monitor.py personal.py secretary.py lorry.py providers.py agents.py "$dest/"
 install -m 644 ornith-agent@.service "$units/"
-"$python" "$dest/agents.py" migrate
+if ! "$python" "$dest/agents.py" migrate; then
+    if [[ ! -e $dest/agents && ! -e $units/ornith.service.d/zz-agents.conf ]]; then
+        echo "Migration failed before cutover. Starting the original worker." >&2
+        systemctl --user start ornith.service
+    fi
+    exit 1
+fi
 cat > "$units/ornith.service.d/zz-agents.conf" <<'UNIT'
 [Unit]
 Wants=ornith-agent@Jane.service ornith-agent@Lorry.service ornith-agent@Austin.service

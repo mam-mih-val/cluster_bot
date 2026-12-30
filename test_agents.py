@@ -51,10 +51,21 @@ class Split(unittest.TestCase):
         with closing(personal.database()) as db:
             self.assertEqual(db.execute("SELECT id FROM tasks").fetchone()[0], 7)
 
+    def test_legacy_mail_retry(self):
+        with closing(personal.database()) as db, db:
+            db.execute("CREATE TABLE mail_retry(source TEXT PRIMARY KEY, after_ts INTEGER)")
+            db.execute("INSERT INTO mail_retry VALUES('old-message', 123)")
+        agents.migrate(self.root)
+        for name in ("personal.db", "agents/jane.db"):
+            with closing(sqlite3.connect(self.root / name)) as db:
+                self.assertEqual(db.execute("SELECT * FROM mail_retry").fetchall(), [("old-message", 123)])
+        with closing(sqlite3.connect(self.root / "agents/lorry.db")) as db:
+            self.assertFalse(db.execute("SELECT name FROM sqlite_master WHERE name='mail_retry'").fetchall())
+
     def test_unknown_schema_stops_migration(self):
         with closing(personal.database()) as db:
             db.execute("CREATE TABLE unexpected(x)")
-        with self.assertRaises(RuntimeError):
+        with self.assertRaisesRegex(RuntimeError, "unexpected"):
             agents.migrate(self.root)
         self.assertFalse((self.root / "agents").exists())
 

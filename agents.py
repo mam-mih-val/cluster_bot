@@ -24,7 +24,7 @@ import worker
 
 ROOT = Path.home() / ".local/share/ornith"
 RUN = Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "ornith"
-JANE = {"tasks", "reminders", "mail_seen", "mail_threads"}
+JANE = {"tasks", "reminders", "mail_seen", "mail_threads", "mail_retry"}
 LORRY = {"entries", "imports", "import_entries", "account_key", "account_numbers", "ledger_cleanup",
          "ledger_resets", "budgets", "needs", "merchant_rules", "provider_cache", "entry_sources",
          "transfer_pairs", "finance_chat", "statement_layouts"}
@@ -47,8 +47,10 @@ def migrate(root):
             src.execute("BEGIN")
             tables = {t for t, in src.execute("SELECT name FROM sqlite_master WHERE type='table'")
                       if not t.startswith("sqlite_")}
-            if tables - JANE - LORRY:
-                raise RuntimeError("Unrecognized personal database tables. Original preserved.")
+            unknown = tables - JANE - LORRY
+            if unknown:
+                names = ", ".join(ascii(name) for name in sorted(unknown))
+                raise RuntimeError(f"Unrecognized personal database tables: {names}. Original preserved.")
             for role, keep in (("jane", JANE), ("lorry", LORRY)):
                 path = staged / (role + ".db")
                 with closing(sqlite3.connect(path)) as db:
