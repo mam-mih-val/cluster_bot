@@ -32,6 +32,10 @@ def post(url, data, token=None):
     mime = "application/json"
     if document:
         mime = "text/plain; charset=utf-8" if url.endswith(".log") else "application/pdf"
+        if url.split("?")[0].endswith(".xlsx"):
+            mime = personal.XLSX_MIME
+        elif url.split("?")[0].endswith(".csv"):
+            mime = "text/csv"
     headers = {"Content-Type": mime}
     if token:
         headers["Authorization"] = "Bearer " + token
@@ -1168,6 +1172,26 @@ def clarification(voice, prompt):
     return None
 
 
+def send_export(con, job, filename):
+    attachments = []
+    if filename == "lorry.xlsx":
+        reply = personal.refresh_ledger(con, attachments)
+    else:
+        reply = personal.export_month(con, filename[6:-4], attachments)
+    if not attachments:
+        return reply
+    if attachments[0] is None:
+        return reply + " File exceeds the 20 MiB Telegram relay limit."
+    token = personal.export_token(job["lease"])
+    try:
+        result = relay(f"/document/{token}/{filename}?job_id={job['id']}", attachments[0])
+        if result.get("accepted"):
+            return reply + " Sent to this chat."
+    except (OSError, HTTPException, ValueError):
+        pass
+    return reply + " Telegram delivery unconfirmed. Repeat the command if the file is missing."
+
+
 def scan_vendors(job, con, scope):
     def progress(status):
         try:
@@ -1295,7 +1319,9 @@ def process(job):
             data = None
             try:
                 with personal.closing(personal.database()) as con:
-                    if words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
+                    if filename := personal.export_name(original):
+                        reply = send_export(con, job, filename)
+                    elif words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
                         reply = lorry.charge_preview(con, words)
                     elif "organizer" in job:
                         reference["agenda"] = job["agenda"]

@@ -687,6 +687,56 @@ class TestBot(unittest.TestCase):
             worker.deliver_reports()
         notify.assert_called_once_with(worker.cluster_notice)
 
+    def test_lorry_export_delivery(self):
+        import personal
+        from test_personal import workbook
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(personal, "DB", root / "personal.db"))
+        self.enterContext(patch.dict(os.environ, OWNER_ID="7", BOT_TOKEN="dummy"))
+        send = self.enterContext(patch("relay.httpx.AsyncClient.post", new_callable=AsyncMock))
+        send.return_value = relay.httpx.Response(200, json={"ok": True})
+        with relay.closing(personal.database()) as con:
+            personal.import_statement(con, workbook([["Date", "Description", "Amount"],
+                                      ["2026-12-02", "Coffee", -3.25]]), "RUB", "bank")
+        personal.backup_database()
+        replies = []
+
+        def forward(path, body):
+            if isinstance(body, bytes):
+                wrong = path.replace("lorry.xlsx", "lorry-2026-12.csv") if "xlsx" in path else path.replace("12.csv", "11.csv")
+                self.assertIn(self.client.post(wrong, content=body).status_code, (400, 403))
+                for _ in range(2):
+                    result = self.client.post(path, content=body)
+                    result.raise_for_status()
+                return result.json()
+            replies.append(body["reply"])
+            return self.client.post(path, json=body).json()
+
+        self.enterContext(patch.object(worker, "relay", forward))
+        for uid, command, name in [(1, "/ledger", "lorry.xlsx"), (2, "/export 2026-12", "lorry-2026-12.csv")]:
+            self.send(uid, command)
+            worker.process(self.client.post("/poll").json())
+            self.assertIn("Sent to this chat", replies[-1])
+            self.assertEqual(send.await_count, uid)
+            self.assertEqual(send.call_args.kwargs["data"]["chat_id"], "7")
+            filename, content, mime = send.call_args.kwargs["files"]["document"]
+            self.assertEqual((filename, content), (name, (root / name).read_bytes()))
+            self.assertEqual(mime, personal.XLSX_MIME if uid == 1 else "text/csv")
+        self.send(3, "/ledger")
+        with patch.object(personal, "write_ledger", side_effect=OSError):
+            worker.process(self.client.post("/poll").json())
+        self.assertIn("failed", replies[-1])
+        self.send(4, "/export 2026-12")
+        with patch.object(personal, "EXPORT_LIMIT", 1):
+            worker.process(self.client.post("/poll").json())
+        self.assertIn("exceeds", replies[-1])
+        self.assertEqual(send.await_count, 2)
+        self.send(5, "/ledger")
+        with patch.object(worker, "relay", side_effect=lambda path, body:
+                          {"accepted": False} if isinstance(body, bytes) else forward(path, body)):
+            worker.process(self.client.post("/poll").json())
+        self.assertIn("delivery unconfirmed", replies[-1])
+
     def test_report_document(self):
         route = "/document/" + "a"*32 + "/report.pdf"
         data = b"%PDF-1.4 fake %%EOF"

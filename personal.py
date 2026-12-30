@@ -59,8 +59,8 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /transfer 17 · find the other side across accounts
 /transfer 17 29 · exclude both sides of a transfer
 /transfer review · recheck transfers across existing accounts
-/export YYYY-MM · save monthly CSV on the worker
-/ledger · rebuild the private spreadsheet on the worker
+/export YYYY-MM · send monthly CSV to this chat
+/ledger · send the full Excel ledger to this chat
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
 /category 17 groceries · correct one entry and recheck uncertain matches
@@ -716,7 +716,24 @@ def backup_database():
             old.unlink(missing_ok=True)
 
 
-def export_month(con, month):
+EXPORT_LIMIT = 20 * 1024 * 1024
+CSV_HEADER = ["id", "date", "account", "currency", "amount", "category", "description"]
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def export_name(prompt):
+    if prompt == "/ledger":
+        return "lorry.xlsx"
+    match = re.fullmatch(r"/export\s+([0-9]{4}-(?:0[1-9]|1[0-2]))", prompt)
+    if match:
+        return f"lorry-{match[1]}.csv"
+
+
+def export_token(lease):
+    return sha256(("lorry-export:" + lease).encode()).hexdigest()[:32]
+
+
+def export_month(con, month, attachments=None):
     def safe(text):
         return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
 
@@ -729,19 +746,23 @@ def export_month(con, month):
             staged = Path(tmp) / target.name
             with staged.open("w", encoding="utf-8-sig", newline="") as out:
                 writer = csv.writer(out)
-                writer.writerow(["id", "date", "account", "currency", "amount", "category", "description"])
+                writer.writerow(CSV_HEADER)
                 for entry, day, account, cur, cents, category, description in rows:
                     writer.writerow([entry, day, safe(account), cur, f"{Decimal(cents)/100:.2f}",
                                      category, safe(description)])
                     count += 1
             staged.chmod(0o600)
+            if attachments is not None:
+                payload = staged.read_bytes() if staged.stat().st_size <= EXPORT_LIMIT else None
             os.replace(staged, target)
     except OSError:
         return "CSV export failed. Check disk space and permissions on the worker."
+    if attachments is not None:
+        attachments.append(payload)
     return f"Saved {target.name} on the worker · {count} transactions."
 
 
-def refresh_ledger(con):
+def refresh_ledger(con, attachments=None):
     """Keep the database authoritative even if the workbook cannot be replaced."""
     import fcntl
 
@@ -757,11 +778,15 @@ def refresh_ledger(con):
                     index = Path(tmp) / "providers.json"
                     providers.export(con, index)
                 staged.chmod(0o600)
+                if attachments is not None:
+                    payload = staged.read_bytes() if staged.stat().st_size <= EXPORT_LIMIT else None
                 os.replace(staged, target)
                 os.replace(index, target.with_name("providers.json"))
     except Exception as exc:
         print("Ledger export failed", type(exc).__name__, flush=True)
         return "Ledger saved in SQLite. Spreadsheet update failed. Check disk space and openpyxl, then retry /ledger."
+    if attachments is not None:
+        attachments.append(payload)
     return "Updated lorry.xlsx on the worker."
 
 

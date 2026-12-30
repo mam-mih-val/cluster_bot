@@ -517,8 +517,8 @@ within the file. Check identical purchases when importing partial statements.
 | `/accounts` | List account names, dates and transaction counts. |
 | `/undostatement RUB checking` | Ask for the original file and preview removing one import. |
 | `/clearaccount RUB checking` | Preview clearing every transaction for this currency and nickname. |
-| `/export 2026-12` | Save December transactions across accounts and currencies as a CSV on the worker. |
-| `/ledger` | Rebuild the private Excel workbook on the worker PC. |
+| `/export 2026-12` | Send December transactions across accounts and currencies as a CSV attachment. |
+| `/ledger` | Rebuild and send the full Excel workbook as a Telegram attachment. |
 
 Categories use keywords. Check the results, especially transfers and refunds.
 Refunds count as credits. Net income is credits minus spending. The budget
@@ -586,13 +586,16 @@ SQLite holds the live ledger. Only `/ledger` rebuilds
 `~/.local/share/ornith/lorry.xlsx` on the worker. The workbook has three
 sheets for monthly budgets, account totals and individual transactions.
 It includes all existing records from the local database. Use `/ledger`
-to refresh it without uploading another statement. The file stays on the PC
-and is unencrypted. Edits to the workbook are overwritten on the next refresh.
+to refresh it without uploading another statement. The worker keeps an unencrypted local copy. Edits to the workbook are overwritten on the next refresh.
 Make corrections through the bot. If the export fails, the database keeps
 the changes. Run `/export YYYY-MM` to replace `lorry-YYYY-MM.csv` in the
 same directory. The UTF-8 file includes transfers, signed amounts and a
-currency column. Empty months produce a header only. Neither export is sent
-to Telegram. Earlier copies may include records you have since removed.
+currency column. Empty months produce a header only. Both commands also send the
+requested file through the relay to the owner’s Telegram chat. The relay
+accepts files up to 20 MiB. Larger exports stay on the worker. If delivery
+is unconfirmed, check the chat before repeating the command. Earlier copies
+may include records you have since removed. Backups and `providers.json`
+stay on the worker.
 
 The worker checks hourly and saves one SQLite snapshot per local day to
 `~/.local/share/ornith/backups/personal-YYYY-MM-DD.db` when the database exists.

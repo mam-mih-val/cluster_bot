@@ -765,12 +765,13 @@ document_lock = asyncio.Lock()
 
 
 @app.post("/document/{token}/{filename}")
-async def document(token: str, filename: str, request: Request,
+async def document(token: str, filename: str, request: Request, job_id: int | None = None,
                    authorization: str = Header("")):
     authorize(authorization)
     log = re.fullmatch(r"ornith-(?:build|submit)\.[A-Za-z0-9]{8}\.log", filename)
+    export = filename == "lorry.xlsx" or re.fullmatch(r"lorry-[0-9]{4}-(?:0[1-9]|1[0-2])\.csv", filename)
     if not (re.fullmatch("[a-f0-9]{32}", token)
-            and (log or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename))):
+            and (log or (export and job_id is not None) or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,86}\.pdf", filename))):
         raise HTTPException(400, "Invalid document metadata")
     limit = (4 if log else 20) * 1024 * 1024
     data = bytearray()
@@ -778,7 +779,17 @@ async def document(token: str, filename: str, request: Request,
         if len(data) + len(chunk) > limit:
             raise HTTPException(413, "Document too large")
         data.extend(chunk)
-    if log:
+    if export:
+        if filename.endswith(".csv"):
+            if not data.startswith((",".join(personal.CSV_HEADER) + "\r\n").encode("utf-8-sig")):
+                raise HTTPException(400, "Invalid ledger CSV")
+            mime = "text/csv"
+        else:
+            if not data.startswith(b"PK\x03\x04") or b"xl/workbook.xml" not in data:
+                raise HTTPException(400, "Invalid ledger workbook")
+            mime = personal.XLSX_MIME
+        caption = "Lorry · " + filename
+    elif log:
         try:
             if not data.decode("utf-8").strip() or b"\0" in data:
                 raise ValueError
@@ -795,6 +806,13 @@ async def document(token: str, filename: str, request: Request,
                    else "Austin · Report ready. That’s the paperwork sorted.")
     async with document_lock:
         with closing(db()) as con:
+            if export:
+                row = con.execute("""SELECT prompt,lease FROM jobs WHERE id=? AND lease IS NOT NULL
+                                  AND until_ts>? AND reply IS NULL""", (job_id, time.time())).fetchone()
+                if (not row or personal.export_name(row[0]) != filename
+                        or not secrets.compare_digest(personal.export_token(row[1]), token)):
+                    raise HTTPException(403, "No matching active export request")
+                token = f"lorry-export-{job_id}"
             if con.execute("SELECT 1 FROM documents WHERE token=?", (token,)).fetchone():
                 return {"accepted": True}
             url = "https://api.telegram.org/bot" + os.environ["BOT_TOKEN"] + "/sendDocument"
