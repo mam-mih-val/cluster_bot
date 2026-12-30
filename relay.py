@@ -594,7 +594,11 @@ async def publish(call, owner, uid, reply, preview, mid):
                 agent, kind = ("Lorry", str(row[0])) if row[0] else row[1].split(" ", 1)
                 if row[2]:
                     con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
-                con.execute("INSERT OR REPLACE INTO questions VALUES(?,?,?,?,?,?)",
+                # A late response must not displace a newer active charge prompt.
+                con.execute("""INSERT INTO questions VALUES(?,?,?,?,?,?)
+                            ON CONFLICT(owner,agent) DO UPDATE SET kind=excluded.kind,
+                            mid=excluded.mid, expires=excluded.expires, active=excluded.active
+                            WHERE excluded.active OR NOT questions.active""",
                             (owner, agent, kind, mid, int(time.time()) + 1800, row[2]))
             con.execute("DELETE FROM jobs WHERE id=?", (uid,))
             con.commit()

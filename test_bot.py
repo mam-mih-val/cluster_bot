@@ -219,6 +219,17 @@ class TestBot(unittest.TestCase):
         self.send(4, "groceries")
         self.assertEqual(self.client.post("/poll").json()["prompt"], "groceries")
 
+    def test_late_charge_prompt(self):
+        self.send(1, "/vendors")
+        self.send(2, "/classify")
+        for uid, entry in [(2, 4655), (1, 4481)]:
+            with relay.closing(relay.db()) as con, con:
+                con.execute("UPDATE jobs SET charge_id=? WHERE id=?", (entry, uid))
+            asyncio.run(relay.publish(AsyncMock(return_value={"message_id": uid}), 7,
+                                      uid, "Question", None, None))
+        self.send(3, "That’s housing")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "/classify 4655 housing")
+
     def test_interleaved_questions(self):
         import personal
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))

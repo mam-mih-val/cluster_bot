@@ -26,6 +26,21 @@ class Lorry(unittest.TestCase):
     def chat(self, q):
         return lorry.answer(self.con, q, 42, self.ask)
 
+    def test_housing_question(self):
+        question = "Lorry, what are my housing costs?"
+        voice, prompt = worker.route_voice(question)
+        self.assertEqual(voice, "Lorry")
+        with patch.object(worker, "personal_model", side_effect=AssertionError):
+            self.assertIsNone(worker.agent_request(question, voice, prompt, 1))
+        answer = self.chat(prompt)
+        self.ask.assert_not_called()
+        self.assertIn("Budget average · 200.00", answer)
+        self.assertIn("Months with charges · 1 · Average 400.00", answer)
+        self.assertIn("2021-02 · 0.00", answer)
+        self.assertIn("#2 · 2020-12-03", answer)
+        self.assertNotIn("Metro", answer)
+        self.assertIn("2020-12 · 400.00", self.chat("How much did I spend on housing in December 2020?"))
+
     def test_budget(self):
         result = self.chat("What's my budget?")
         self.assertIn("Estimated monthly budget 210.00", result)

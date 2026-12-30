@@ -447,7 +447,7 @@ def remember_charge(con, entry, category, kind):
         reconcile_transfers(con)
         relearn(con, cur, account)
     choice = category if category == "transfer" else f"{category} · {kind}"
-    reply = f"Remembered {label(key)} on {account} ({cur}) as {choice}. Updated {len(matches)} charges."
+    reply = f"Remembered {label(key)} on {account} ({cur}) as {choice}. Updated {len(matches)} charges. Rule for #{entry}."
     if category == "transfer":
         reply += " These outgoing transfers are excluded from spending."
         paired = sum(con.execute("SELECT 1 FROM transfer_pairs WHERE entry_id=?", (i,)).fetchone() is not None
@@ -619,6 +619,63 @@ def chart(job, currency, months, spending, groups):
     return "Spending charts queued for Telegram."
 
 
+def category_request(text):
+    q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!?")
+    q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
+    match = re.fullmatch(
+        r"(?:(?:what are|what is|what's|show(?: me)?) (?:my )?(?:average )?(?:monthly )?"
+        r"(public transport|[a-z]+) (?:costs?|expenses?|spending|payments?|charges?)|"
+        r"how much (?:did i spend|have i spent|do i spend) on (public transport|[a-z]+))"
+        r"(.*)", q)
+    if not match:
+        return None
+    category = match[1] or match[2]
+    if category not in CATEGORIES:
+        return None
+    suffix = match[3]
+    if not suffix:
+        return category, None, None
+    suffix = re.sub(r"^ ((?:this|last) month)", r" in \1", suffix)
+    filters = spending_request("what did i spend" + suffix)
+    if filters and not filters[2]:
+        return category, filters[0], filters[1]
+
+
+def category_report(con, category, period, currency, now):
+    available = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
+    if not available:
+        return "No statements loaded. Send /lorry to import one."
+    if not currency and len(available) == 1:
+        currency = available[0]
+    if currency not in available:
+        return "Include one currency in your question. Available currencies include " + ", ".join(available)
+    if period and not re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", period):
+        return "Choose a valid month, for example 2026-01."
+    months = [] if period else [m for m, in con.execute("""
+        SELECT DISTINCT substr(day,1,7) AS m FROM entries WHERE currency=?
+        AND category!='transfer' AND substr(day,1,7)<? ORDER BY m DESC LIMIT 6""", (currency, now))]
+    target = period or now
+    totals = Counter()
+    recent = []
+    for entry, day, description, cents in con.execute("""
+            SELECT id,day,description,cents FROM entries WHERE currency=? AND category=?
+            AND cents<0 ORDER BY day DESC,id DESC""", (currency, category)):
+        if day[:7] in months or day[:7] == target:
+            totals[day[:7]] -= cents
+            if len(recent) < 8:
+                recent.append(f"#{entry} · {day} · {label(description)} · {fmt(-cents)}")
+    lines = [f"{category.title()} · {currency} · {target} · {fmt(totals[target])}"]
+    if months:
+        total = sum(totals[m] for m in months)
+        active = sum(bool(totals[m]) for m in months)
+        n = len(months)
+        lines.append(f"Budget average · {fmt((total+n//2)//n)} over {n} prior recorded months including zeros")
+        if active and active < n:
+            lines.append(f"Months with charges · {active} · Average {fmt((total+active//2)//active)}")
+        lines.extend(f"{m} · {fmt(totals[m])}" for m in months)
+    return "\n".join(lines + (["Recent matching charges"] + recent if recent else ["No matching charges."]))
+
+
 def spending_request(text):
     """Return a requested month, currency and merchant without guessing missing filters."""
     q = " ".join(text.casefold().split()).rstrip(".!?")
@@ -702,6 +759,8 @@ def analyse(con, question, q, job, ask, history, prefs):
     if not currencies:
         return "Send Lorry, then upload a statement so I can calculate your budget."
     selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
+    if request := category_request(question):
+        return category_report(con, *request, now)
     if request := spending_request(question):
         return spending_total(con, request)
     explicit = re.search(r"\b(?:budget|forecast|spending|in) ([A-Z]{3})$", question.rstrip(".!?"))
@@ -767,6 +826,7 @@ def analyse(con, question, q, job, ask, history, prefs):
         target = min(spent, earned) if earned else spent
         lines.append(f"Estimated monthly budget {fmt(mean(target))} based on recorded spending"
                      + (" capped at income." if earned else ". No income recorded."))
+    lines.append("Category averages include recorded months with zero charges.")
     needs = {k for k in totals if essential_preference(prefs, k, k in DEFAULT_NEEDS)}
     for label, keys in [("Likely essentials", needs), ("Review for savings", totals.keys() - needs)]:
         if keys:

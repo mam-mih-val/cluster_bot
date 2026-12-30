@@ -524,6 +524,8 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
+        if lorry.category_request(phrase):
+            return "Lorry", prompt
         spending = lorry.spending_request(phrase)
         if spending:
             month, currency, merchant = spending
@@ -1063,7 +1065,7 @@ def agent_request(original, voice, routed, job_id, reference=None):
             return None
         if voice == "Lorry" and re.search(r"\b(?:[A-Z]{3}|\d+)\b", text):
             return None
-        if voice == "Lorry" and lorry.spending_request(phrase):
+        if voice == "Lorry" and (lorry.spending_request(phrase) or lorry.category_request(phrase)):
             return None
         commands = select_reads(voice, text, strict=True)
     if not commands:
