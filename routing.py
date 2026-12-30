@@ -144,3 +144,14 @@ def flo_targets(text):
         if word not in FLO_WORDS or labelled or (i and words[i-1] == "run" and word == "new"):
             targets.append(word)
     return targets
+
+
+def diagnostics_request(text):
+    parts = text.split()
+    if not parts or parts[0] not in ("/health", "/errors"):
+        return None
+    if len(parts) == 1:
+        return parts[0], None
+    if len(parts) == 2 and parts[1].title() in (*ROLES, "Ornith"):
+        return parts[0], parts[1].title()
+    return None

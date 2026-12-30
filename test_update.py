@@ -47,7 +47,7 @@ class UpdateTest(unittest.TestCase):
 
             remote.mkdir()
             run("git", "init", "-qb", "work")
-            for module in ["worker.py", "routing.py", "monitor.py", "production.py", "personal.py", "secretary.py", "lorry.py", "providers.py", "agents.py", "update.sh"]:
+            for module in ["worker.py", "routing.py", "monitor.py", "production.py", "personal.py", "secretary.py", "lorry.py", "providers.py", "worker-modules.txt", "agents.py", "update.sh"]:
                 (remote / module).write_bytes(Path(module).read_bytes())
             (remote / ".gitignore").write_text(".env\n__pycache__/\n")
             commit()
@@ -67,6 +67,9 @@ class UpdateTest(unittest.TestCase):
             self.assertEqual(deploy("worker").returncode, 0)
             dest = base / ".local/share/ornith/worker.py"
             old = dest.read_bytes()
+            (remote / "extra.py").write_text("# new worker module")
+            with (remote / "worker-modules.txt").open("a") as manifest:
+                manifest.write("extra.py\n")
             (remote / "worker.py").write_bytes(old + b"\n# updated\n")
             commit()
             (base / "fail").touch()
@@ -75,6 +78,7 @@ class UpdateTest(unittest.TestCase):
             (base / "fail").unlink()
             self.assertEqual(deploy("worker").returncode, 0)
             self.assertEqual(dest.read_bytes(), (remote / "worker.py").read_bytes())
+            self.assertTrue(dest.with_name("extra.py").exists())
             self.assertEqual(deploy("vps").returncode, 0)
             log = (base / "services").read_text()
             self.assertIn("compose build relay", log)

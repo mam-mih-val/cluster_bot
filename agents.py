@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 
+from monitor import diagnostics
 import personal
 import production
 import routing
@@ -78,12 +79,12 @@ class LocalConnection(http.client.HTTPConnection):
         self.sock.connect(str(RUN / (self.host + ".sock")))
 
 
-def request(role, payload=None):
+def request(role, payload=None, *, detailed=False):
     if role not in routing.ROLES:
         raise ValueError("Unknown specialist")
     with closing(LocalConnection(role.lower(), timeout=1 if payload is None else 30 if "briefing" in payload else 900)) as conn:
         if payload is None:
-            conn.request("GET", "/health")
+            conn.request("GET", "/diagnostics" if detailed else "/health")
         else:
             conn.request("POST", "/v1/job", json.dumps(payload).encode(), {"Content-Type": "application/json"})
         response = conn.getresponse()
@@ -113,6 +114,53 @@ def briefing():
         return "\n\n".join(pool.map(section, routing.ROLES))
 
 
+def storage_status(role):
+    """Check the live file without initializing a missing DB or acquiring a write lock."""
+    path = production.DB if role == "Austin" else personal.DB
+    if not path.is_file():
+        return "missing"
+    try:
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.15)) as db:
+            table = {"Jane": "tasks", "Lorry": "entries", "Austin": "report_outbox"}[role]
+            db.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
+    except sqlite3.Error:
+        return "unreadable or busy"
+    return "readable"
+
+
+def detail(role, errors_only):
+    try:
+        if role == "Ornith":
+            state = diagnostics.snapshot()
+        else:
+            state = request(role, detailed=True)
+        if errors_only:
+            lines = [role]
+            for item in state["errors"]:
+                stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(item["time"]))
+                lines.append(f"{stamp} UTC · #{item['id']} · {item['issue']}")
+            return "\n".join(lines) if len(lines) > 1 else role + " · No recorded request issues since startup."
+        status_text = "busy" if state.get("busy") else "ready"
+        lines = [f"{role} · {status_text} · uptime {state['uptime']}s · {state['count']} requests"]
+        if role != "Ornith":
+            lines.append("Database · " + state["storage"])
+        last = state["last"]
+        if last:
+            lines.append(f"Last #{last['id']} · queue {last['queue_s']}s · elapsed {last['ms']}ms"
+                         f" · model {last['model_ms']}ms")
+        if state["errors"]:
+            lines.append("Latest issue · " + state["errors"][0]["issue"])
+        return "\n".join(lines)
+    except (OSError, KeyError, ValueError, RuntimeError, http.client.HTTPException):
+        return f"{role} · unavailable"
+
+
+def report(command, role):
+    roles = [role] if role else ["Ornith", *routing.ROLES]
+    with ThreadPoolExecutor(max_workers=len(roles)) as pool:
+        return "\n\n".join(pool.map(lambda name: detail(name, command == "/errors"), roles))
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -126,6 +174,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
+        if self.path == "/diagnostics":
+            return self.respond(dict(diagnostics.snapshot(), busy=self.server.lock.locked(),
+                                     storage=storage_status(self.server.role)))
         if self.path != "/health":
             return self.send_error(404)
         self.respond({"agent": self.server.role, "busy": self.server.lock.locked()})
@@ -149,7 +200,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_error(400)
         except (TypeError, ValueError, KeyError):
             return self.send_error(400)
-        with self.server.lock:
+        with self.server.lock, diagnostics.trace(self.server.role, job["id"], job.get("queue_seconds", 0)):
             ref = worker.process(job, original_prompt=original)
         self.respond({"reference": ref})
 
@@ -206,14 +257,18 @@ def run(job, busy):
         try:
             return request(role, {"job": prepared, "original": original})["reference"]
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+            diagnostics.issue("specialist_unavailable")
             raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc
 
     prompt = routing.phrase(job["prompt"])
-    if prompt in ("/agents", "/briefing", "give me a morning briefing", "morning briefing"):
+    if query := routing.diagnostics_request(job["prompt"]):
+        worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=report(*query)))
+    elif prompt in ("/agents", "/briefing", "give me a morning briefing", "morning briefing"):
         reply = status() if prompt == "/agents" else briefing()
         worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
     else:
-        worker.process(job, dispatch=dispatch)
+        with diagnostics.trace("Ornith", job["id"], job.get("queue_seconds", 0)):
+            worker.process(job, dispatch=dispatch)
 
 
 def coordinate():
@@ -231,7 +286,7 @@ def coordinate():
         try:
             if not workers:
                 job = worker.relay("/poll", {})
-            elif len(workers) < 3 and all(busy.values()):
+            elif len(workers) <= 3 and all(busy.values()):
                 job = worker.relay("/poll-next", {"busy": list(busy.values()),
                                    "leases": {k: v[1] for k, v in workers.items()}})
             else:

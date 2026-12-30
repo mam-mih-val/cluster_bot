@@ -170,6 +170,8 @@ HELP_TOPICS = {
 /help jane · mail, tasks and calendar
 /help bot · updates, laptop and chat settings
 /agents · specialist availability in split mode
+/health [agent] · storage and request timing
+/errors [agent] · recent issues since startup
 /briefing · cluster, open tasks and forecast in split mode
 
 /status · worker and pending requests
@@ -409,6 +411,11 @@ def ingest(update, owner):
             elif prompt.split()[0] == "/help":
                 topic = prompt.replace("\t", " ").partition(" ")[2].strip().lower()
                 answer = HELP_TOPICS.get(topic, "Unknown help topic.\n" + HELP_TOPICS[""])
+            elif prompt.split()[0] in ("/health", "/errors"):
+                if not routing.diagnostics_request(prompt):
+                    answer = "Use /health or /errors with an optional name (Ornith, Austin, Jane or Lorry)."
+                elif count >= 25:
+                    answer = "Queue full. Try later."
             elif prompt == "/status":
                 online = time.time() - state()[1] < 75
                 answer = f"Worker {'online' if online else 'offline'} · {count} pending"
@@ -665,7 +672,7 @@ async def poll_next(item: Running, authorization: str = Header("")):
 def parallel_target(prompt):
     """Only bypass leased work for an independent, explicitly targeted request."""
     cmd = prompt.split()[0] if prompt else ""
-    if cmd == "/agents":
+    if cmd == "/agents" or routing.diagnostics_request(prompt):
         return "Ornith"
     if cmd in personal.COMMANDS:
         return "Lorry" if cmd in personal.FINANCE else "Jane"
@@ -751,6 +758,7 @@ async def result(item: Result, authorization: str = Header("")):
             WHERE id=? AND lease=? AND reply IS NULL""",
             (item.reply, item.approval, item.charge_id, item.follow, item.id, item.lease),
         ).rowcount
+        print(f"Result id={item.id} accepted={bool(changed)}", flush=True)
         return {"accepted": bool(changed)}
 
 

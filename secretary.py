@@ -464,6 +464,18 @@ def organizer(event_ids, question):
             else "Google Calendar did not return an organizer for that event.")
 
 
+def task_request(con, job, reference, question, ask):
+    if "organizer" in job:
+        reference["agenda"] = job["agenda"]
+        return organizer(job["agenda"], job["organizer"])
+    words = job["prompt"].split()
+    reply = handle(con, words, job["id"], ask, reference=reference)
+    if words[0] == "/schedule" and len(words) >= 2 and reply.startswith("Choose a future time"):
+        reply = f"What future local time for #{words[1]}? Send YYYY-MM-DD HH:MM or tomorrow at 14:00."
+        question["follow"] = "Jane /schedule " + words[1]
+    return reply
+
+
 def handle(con, args, job_id, ask=None, *, reference=None):
     cmd, *parts = args
     if cmd == "/secretary":

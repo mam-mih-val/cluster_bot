@@ -93,6 +93,12 @@ class ProviderTests(unittest.TestCase):
         self.assertIn("Retry /classify", report)
         self.assertIn("1 purchases classified by Ollama", self.cmd("/classify", self.model))
 
+    def test_invalid_reply_diagnostic(self):
+        self.upload(["Sunflower North"])
+        issue = Mock()
+        providers.scan(self.con, Mock(return_value="{}"), None, on_issue=issue)
+        issue.assert_called_once_with("invalid_vendor_reply")
+
     def test_timeout_diagnostic(self):
         import worker
         self.upload(["Sunflower North"])

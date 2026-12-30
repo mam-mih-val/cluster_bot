@@ -5,6 +5,7 @@ from contextlib import closing
 from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
+from http.client import HTTPException
 from itertools import chain, islice
 import csv
 import tempfile
@@ -1416,6 +1417,84 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
         return "\n".join(f"#{r['id']} {r['day']} {r['account']} {fmt(r['cents'])} {r['category']} · {r['description'][:80]}"
                          for r in rows) or "No entries on this page."
     return summary(con, month, currency)
+
+
+def send_export(con, job, filename, relay):
+    attachments = []
+    if filename == "lorry.xlsx":
+        reply = refresh_ledger(con, attachments)
+    else:
+        reply = export_month(con, filename[6:-4], attachments)
+    if not attachments:
+        return reply
+    if attachments[0] is None:
+        return reply + " File exceeds the 20 MiB Telegram relay limit."
+    token = export_token(job["lease"])
+    try:
+        result = relay(f"/document/{token}/{filename}?job_id={job['id']}", attachments[0])
+        if result.get("accepted"):
+            return reply + " Sent to this chat."
+    except (OSError, HTTPException, ValueError):
+        pass
+    return reply + " Telegram delivery unconfirmed. Repeat the command if the file is missing."
+
+
+def scan_vendors(job, con, scope, relay, ask, on_issue=None):
+    def progress(status):
+        try:
+            return relay("/progress", {"id": job["id"], "lease": job["lease"],
+                                      "reply": "Lorry · " + status})["accepted"]
+        except (OSError, ValueError, KeyError, HTTPException):
+            return False
+    def classify(prompt, items, schema):
+        return ask(prompt, items, schema, think=False, strict=True)
+
+    return providers.scan(con, classify, progress, scope, on_issue=on_issue)
+
+
+def read_finance(con, cmd, job_id, ask):
+    if cmd == "/classify":
+        return lorry.classification_help(con)
+    if cmd in ("budget", "graph spending"):
+        return lorry.answer(con, cmd, job_id, ask)
+    return accountant(con, cmd.split(), lambda: {})
+
+
+def finance_request(con, job, original, reference, question, personal_model, relay, on_issue):
+    words = job["prompt"].split()
+
+    def scan(db, scope):
+        return scan_vendors(job, db, scope, relay, personal_model, on_issue)
+
+    if filename := export_name(original):
+        reply = send_export(con, job, filename, relay)
+    elif words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
+        reply = lorry.charge_preview(con, words)
+    elif (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
+            and re.fullmatch(r"[0-9]{1,19}", words[1])):
+        reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
+    elif words == ["/classify"] and original.lower() != "/classify":
+        reply = lorry.classification_help(con)
+    elif words == ["/classify"] or words[0] == "/vendors":
+        reply = accountant(con, words, None, scan=scan)
+    elif words[0] in ("/statement", "/undostatement"):
+        reply = accountant(con, words, lambda: relay("/statement", {
+            "id": job["id"], "lease": job["lease"]}),
+            ask=personal_model, scan=scan)
+    elif words[0] in FINANCE:
+        reply = accountant(con, words, lambda: {})
+    else:
+        reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
+    if words[0] == "/month" and len(words) == 3 and reply != HELP:
+        reference["month"] = words[2].upper()
+    if words[0] == "/forecast" and reply.startswith("Choose a currency"):
+        question["follow"] = "Lorry /forecast"
+    # Only deterministic ledger handlers may open a follow-up, never chat or mail.
+    if words[0] in {"/statement", "/vendors", "/recurring", "/classify"}:
+        match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY (?:TYPE )?", reply)
+        if match:
+            question["charge_id"] = int(match[1])
+    return reply
 
 
 if __name__ == "__main__":

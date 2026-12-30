@@ -24,7 +24,7 @@ if [[ -f $stamp && $(cat "$stamp") == "$target" ]]; then exit 0; fi
 if [[ $role == worker ]]; then
     dest="$HOME/.local/share/ornith"
     mkdir -p "$dest"
-    modules=(worker.py routing.py production.py monitor.py personal.py secretary.py lorry.py providers.py agents.py)
+    mapfile -t modules < worker-modules.txt
     python3 -B -c 'import worker, routing, production, monitor, personal, secretary, lorry, providers, agents'
     backup=$(mktemp -d "$state/previous.XXXXXX")
     for file in "${modules[@]}"; do

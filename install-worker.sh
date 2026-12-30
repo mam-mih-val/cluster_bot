@@ -6,7 +6,7 @@ if (( EUID == 0 )); then
     exit 1
 fi
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
-modules=(worker.py routing.py production.py monitor.py personal.py secretary.py lorry.py providers.py agents.py)
+mapfile -t modules < worker-modules.txt
 for file in "${modules[@]}" ornith.service worker.env.example; do
     [[ -f $file ]] || { echo "Missing $file. Check your work branch checkout." >&2; exit 1; }
 done

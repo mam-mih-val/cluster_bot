@@ -1,4 +1,4 @@
-"""Durable watches for jobs observed in the owner's Slurm queue."""
+"""Local request diagnostics and durable Slurm watches."""
 
 import json
 import os
@@ -8,7 +8,10 @@ import shlex
 import sqlite3
 import subprocess
 import time
-from contextlib import closing
+from collections import deque
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+import threading
 from http.client import HTTPException
 from pathlib import Path
 
@@ -190,3 +193,58 @@ def loop(ssh, relay):
         except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
             print("Monitor retry", type(exc).__name__, flush=True)
         time.sleep(INTERVAL)
+
+
+class RequestMetrics:
+    """Bounded process-local diagnostics. Never retain prompts, replies or exceptions."""
+
+    def __init__(self):
+        self.active = ContextVar("request_metrics", default=None)
+        self.lock = threading.Lock()
+        self.started = time.monotonic()
+        self.count = 0
+        self.last = None
+        self.errors = deque(maxlen=5)
+
+    def issue(self, code):
+        record = self.active.get()
+        if record is not None and not record["issue"]:
+            record["issue"] = code
+
+    @contextmanager
+    def trace(self, role, job_id, queue_seconds=0):
+        start = time.monotonic()
+        record = dict(agent=role, id=job_id, queue_s=int(queue_seconds), model_ms=0, issue="")
+        token = self.active.set(record)
+        try:
+            yield
+        except Exception:
+            self.issue("handler_exception")
+            raise
+        finally:
+            self.active.reset(token)
+            record.update(ms=round((time.monotonic()-start)*1000), time=int(time.time()))
+            with self.lock:
+                self.count += 1
+                self.last = record
+                if record["issue"]:
+                    self.errors.append(record)
+            print("Request", " ".join(f"{k}={v}" for k, v in record.items() if v != ""), flush=True)
+
+    @contextmanager
+    def inference(self):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            record = self.active.get()
+            if record is not None:
+                record["model_ms"] += round((time.monotonic()-start)*1000)
+
+    def snapshot(self):
+        with self.lock:
+            return dict(uptime=int(time.monotonic()-self.started), count=self.count, last=self.last,
+                        errors=list(reversed(self.errors)))
+
+
+diagnostics = RequestMetrics()

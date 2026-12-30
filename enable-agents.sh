@@ -11,8 +11,9 @@ python="$dest/personal-venv/bin/python"
 }
 "$python" -B -c 'import agents, openpyxl, defusedxml'
 mkdir -p "$units/ornith.service.d"
+mapfile -t modules < worker-modules.txt
 systemctl --user stop ornith.service
-install -m 600 worker.py routing.py production.py monitor.py personal.py secretary.py lorry.py providers.py agents.py "$dest/"
+install -m 600 "${modules[@]}" "$dest/"
 install -m 644 ornith-agent@.service "$units/"
 if ! "$python" "$dest/agents.py" migrate; then
     if [[ ! -e $dest/agents && ! -e $units/ornith.service.d/zz-agents.conf ]]; then

@@ -85,7 +85,7 @@ def infer(ask, items, verify):
         return None
 
 
-def scan(con, ask, progress, scope=None):
+def scan(con, ask, progress, scope=None, *, on_issue=None):
     groups = inventory(con)
     rules = {cur: lorry.merchant_rules(con, cur) for cur, in con.execute("SELECT DISTINCT currency FROM entries")}
     candidates = {}
@@ -135,6 +135,8 @@ def scan(con, ask, progress, scope=None):
                 failure = str(exc)
                 break
             if not results:
+                if on_issue:
+                    on_issue("invalid_vendor_reply")
                 if len(batch) > 1:
                     size = len(batch) // 2
                     continue

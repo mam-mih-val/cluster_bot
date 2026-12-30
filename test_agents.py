@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 import agents
+from monitor import RequestMetrics
 import personal
 import relay
 
@@ -82,6 +83,17 @@ class Split(unittest.TestCase):
         args["busy"].append("Jane")
         self.assertEqual(self.client.post("/poll-next", json=args).json(), {})
 
+    def test_diagnostic_privacy_and_bound(self):
+        diagnostics = RequestMetrics()
+        for i in range(7):
+            with self.assertRaises(ValueError), diagnostics.trace("Jane", i):
+                raise ValueError("sensitive email content")
+        state = diagnostics.snapshot()
+        self.assertEqual([e["id"] for e in state["errors"]], [6, 5, 4, 3, 2])
+        self.assertNotIn("sensitive", json.dumps(state))
+        self.assertEqual(state["count"], 7)
+        self.assertEqual(agents.detail("Jane", False), "Jane · unavailable")
+
     def test_real_processes(self):
         agents.migrate(self.root)
         started, resume = threading.Event(), threading.Event()
@@ -130,14 +142,29 @@ class Split(unittest.TestCase):
         self.assertEqual(reply(1).count("ready"), 3)
         self.send(2, "/classify")
         self.assertTrue(started.wait(8))
-        self.send(3, "/tasks")
-        self.assertIn("Dentist", reply(3))
+        self.send(3, "/health lorry")
+        self.assertIn("Lorry · busy", reply(3))
+        self.assertIn("Database · readable", reply(3))
+        self.send(4, "/tasks")
+        self.assertIn("Dentist", reply(4))
         self.assertTrue(agents.request("Lorry")["busy"])
         resume.set()
         self.assertIn("1 purchases classified", reply(2))
-        self.send(4, "Lorry, what are my housing costs?")
-        self.assertIn("100.00", reply(4))
-        self.send(5, "/briefing")
-        summary = reply(5)
+        self.send(5, "Lorry, what are my housing costs?")
+        self.assertIn("100.00", reply(5))
+        self.send(6, "/briefing")
+        summary = reply(6)
         for text in ("Jane ·", "Dentist", "Lorry ·", "Austin ·"):
             self.assertIn(text, summary)
+
+        self.send(7, "/health")
+        health = reply(7)
+        self.assertIn("Last #5", health)
+        self.assertIn("Ornith · ready", health)
+        self.assertIn("Jane · ready", health)
+        self.assertNotIn("Sunflower", health)
+        self.assertNotIn("Dentist", health)
+        self.send(8, "/errors Jane")
+        self.assertIn("No recorded request issues", reply(8))
+        self.send(9, "/health bogus")
+        self.assertIn("Use /health", reply(9))

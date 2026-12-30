@@ -217,6 +217,32 @@ are required. The original single worker remains the default until migration.
    Restarting ornith.service restarts the whole group. Normal worker updates
    refresh Python modules together. Rerun enable-agents.sh for unit changes.
 
+### Specialist diagnostics
+
+Send `/health` for a summary or `/health lorry` for one service. It shows
+uptime, number of traced requests, last request ID, queue wait, elapsed time
+and time in model calls. The coordinator's elapsed time includes waiting
+for the specialist. Model timing belongs to the process running the call.
+The database check opens one table read-only with a short timeout. It does
+not validate every record or contact Google or the cluster.
+
+Use `/errors` or `/errors jane` to see up to five recent request issues
+per process since restart. These include unavailable specialists, invalid
+vendor responses, model failures and relay retries. A retry may subsequently
+succeed. Background timers and normal validation replies are outside this
+request history. Health checks and team briefings do not count as traced jobs.
+
+To follow a request, substitute the numeric ID from the reply below.
+
+```bash
+journalctl --user -u ornith.service -u ornith-agent@Lorry.service --since today | grep -F 'id=123 '
+```
+
+Ornith, the specialist and the relay use the same Telegram update ID.
+These diagnostics record timings and issue codes without prompts, file
+contents, credentials or replies. The in-memory list resets on restart.
+The system journal and Docker logs follow your host's retention settings.
+
 ### Data and recovery
 
 The offline migration copies a single SQLite snapshot into two private files,

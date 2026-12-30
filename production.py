@@ -1,5 +1,7 @@
 """Explicit owner commands only. Never register these as model tools."""
 
+from collections import Counter
+import routing
 import json
 import os
 import re
@@ -1919,3 +1921,102 @@ def chain_notify(relay):
         row = con.execute("SELECT token,text FROM chain_notices ORDER BY rowid LIMIT 1").fetchone()
         if row and relay("/notify", {"token": row[0], "text": row[1]}).get("accepted"):
             con.execute("DELETE FROM chain_notices WHERE token=?", (row[0],))
+
+
+def array_progress(body, host, auth, ssh_args):
+    """Count distinct task records. Missing accounting rows are never assumed successful."""
+    try:
+        data = json.loads(body)
+        job, total = str(data["job"]), int(data["count"])
+        if (not host or auth not in ("key", "password") or data["config"][0] != host
+                or not re.fullmatch(r"[0-9]{1,18}", job) or total < 1):
+            return ""
+        result = array_records([*ssh_args(), host], job)
+        if result.returncode:
+            return "Slurm accounting unavailable."
+        states = {}
+        for line in result.stdout.splitlines():
+            fields = line.split("|")
+            match = re.fullmatch(job + r"_([0-9]+)", fields[0].strip())
+            if not match or len(fields) < 3 or not 1 <= int(match[1]) <= total:
+                continue
+            state = fields[1].strip().partition(" ")[0].rstrip("+")
+            if state == "COMPLETED" and fields[2].strip() != "0:0":
+                state = "FAILED"
+            states[int(match[1])] = state
+        totals = Counter(states.values())
+        done = totals.pop("COMPLETED", 0)
+        counts = [f"{done}/{total} succeeded"]
+        for state in sorted(totals):
+            counts.append(f"{totals[state]} {state.lower()}")
+        if total > len(states):
+            counts.append(f"{total-len(states)} not yet reported")
+        return "Slurm · " + " · ".join(counts)
+    except (ValueError, KeyError, IndexError, TypeError, OSError, subprocess.TimeoutExpired):
+        return "Slurm accounting unavailable."
+
+
+def austin_context():
+    """Only include bounded run metadata, never SSH config, scripts or log contents."""
+    try:
+        row = focused_run()
+        if not row:
+            return {}
+        project, run, state, detail, body, delivery = row
+        data = json.loads(body)
+        steps = data.get("steps", [])
+        context = dict(project=project, run=run, state=state, remaining_stages=steps,
+                       report=delivery or ("not requested" if data.get("mode") == "only" else "unconfirmed"))
+        if data.get("job"):
+            context.update(last_array=data["job"], tasks=data.get("count"))
+        if state == "waiting":
+            context["waiting_for"] = data.get("wait_reason", "Slurm accounting")
+        if data.get("skipped"):
+            context["skipped"] = data["skipped"]
+        return context
+    except (OSError, sqlite3.Error, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def flo_status(text, reference, host, auth, ssh_args):
+    """Resolve an explicit target uniquely. Only an unqualified read may use focus."""
+    row = focused_run()
+    if not row:
+        return "No automation recorded on this worker. For a standalone job use /jobs ID."
+    targets = routing.flo_targets(text)
+    if targets:
+        if len(targets) > 2:
+            return "Which project and run? Use /flo PROJECT RUN status."
+        with closing(chain_db()) as con:
+            matches = con.execute("""SELECT project,run,state,detail,body,status FROM chains
+                LEFT JOIN flo_delivery USING(project,run)
+                WHERE lower(run)=? AND (? IS NULL OR lower(project)=?) LIMIT 2""",
+                (targets[-1], targets[0] if len(targets) == 2 else None, targets[0])).fetchall()
+        if not matches:
+            return f"No recorded FLO run matching {'/'.join(targets)}. Check /flo PROJECT RUN status."
+        if len(matches) > 1:
+            return "More than one FLO run matches. Specify /flo PROJECT RUN status."
+        row = matches[0]
+    if reference is not None:
+        reference["flo"] = row[:2]
+    project, run, state, detail, body, delivery = row
+    lines = [f"{project}/{run} · {state} · {delivery_detail(detail, delivery)}"]
+    if state == "waiting":
+        lines.append(array_progress(body, host, auth, ssh_args))
+    steps = json.loads(body).get("steps", [])
+    if steps and state in ("ready", "waiting", "running"):
+        lines.append("Remaining · " + " → ".join(steps))
+    if delivery:
+        lines.append(f"Request another copy with /flo {project} {run} resend")
+    return "\n".join(filter(None, lines))[:3400]
+
+
+def execute_action(prompt, reference, host, auth, ssh_args):
+    if auth not in {"key", "password"}:
+        return "Check CLUSTER_AUTH.", None
+    reply, token = handle(prompt, host, [*ssh_args(), host])
+    words = prompt.split()
+    if (len(words) == 4 and words[0] == "/flo" and words[-1] == "status"
+            and reply.startswith(f"{words[1]}/{words[2]} ·")):
+        reference["flo"] = words[1:3]
+    return reply, token
