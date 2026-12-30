@@ -1461,10 +1461,15 @@ def scan_vendors(job, con, scope, relay, ask, on_issue=None):
 
 
 def read_finance(con, cmd, job_id, ask):
+    if cmd == "rent_history":
+        return planning.rent_history(con)
+    if cmd == "plan":
+        return planning.handle(con, planning.Request("show"))
     if cmd == "/classify":
         return lorry.classification_help(con)
-    if cmd in ("budget", "graph spending"):
-        return lorry.answer(con, cmd, job_id, ask)
+    if cmd == "budget":
+        prefs = dict(con.execute("SELECT category,essential FROM needs"))
+        return lorry.analyse(con, cmd, cmd, job_id, ask, [], prefs)
     return accountant(con, cmd.split(), lambda: {})
 
 

@@ -928,11 +928,21 @@ def spending_total(con, request):
     return f"{scope} · Spending {fmt(sum(amounts))} · {len(amounts)} purchases"
 
 
+def chat_history(con):
+    if not con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='finance_chat'").fetchone():
+        return []
+    return [tuple(r) for r in con.execute("SELECT question,reply FROM finance_chat ORDER BY id")]
+
+
+def remember(con, question, reply):
+    with con:
+        con.execute("CREATE TABLE IF NOT EXISTS finance_chat(id INTEGER PRIMARY KEY, question TEXT, reply TEXT)")
+        con.execute("INSERT INTO finance_chat(question,reply) VALUES(?,?)", (question[:800], reply[:1200]))
+        con.execute("DELETE FROM finance_chat WHERE id NOT IN (SELECT id FROM finance_chat ORDER BY id DESC LIMIT 8)")
+
+
 def answer(con, question, job, ask):
     q = question.lower().strip().rstrip(".!?")
-    con.executescript("""
-        CREATE TABLE IF NOT EXISTS finance_chat(id INTEGER PRIMARY KEY, question TEXT, reply TEXT);
-    """)
     question_mark = "?" in question or "？" in question
     if q == "forget me" and question_mark:
         return "Nothing changed. Use Lorry, forget me to clear preferences, merchant rules and finance chat."
@@ -940,9 +950,10 @@ def answer(con, question, job, ask):
         with con:
             con.execute("DELETE FROM needs")
             con.execute("DELETE FROM merchant_rules")
-            con.execute("DELETE FROM finance_chat")
+            if chat_history(con):
+                con.execute("DELETE FROM finance_chat")
         return "Cleared my conversation, merchant rules and category preferences. Entries and limits are unchanged."
-    history = [tuple(r) for r in con.execute("SELECT question,reply FROM finance_chat ORDER BY id")]
+    history = chat_history(con)
     prefs = dict(con.execute("SELECT category,essential FROM needs"))
     match = re.fullmatch(r"(?:remember (?:that )?)?(public transport|\w+) (?:is|are) (essential|flexible|optional)", q)
     if match and match[1] in CATEGORIES:
@@ -953,9 +964,7 @@ def answer(con, question, job, ask):
             con.execute("INSERT OR REPLACE INTO needs VALUES(?,?)", (category, need))
         return f"I’ll remember {category} as {'essential' if need else 'flexible'}."
     reply = analyse(con, question, q, job, ask, history, prefs)
-    with con:
-        con.execute("INSERT INTO finance_chat(question,reply) VALUES(?,?)", (question[:800], reply[:1200]))
-        con.execute("DELETE FROM finance_chat WHERE id NOT IN (SELECT id FROM finance_chat ORDER BY id DESC LIMIT 8)")
+    remember(con, question, reply)
     return reply
 
 

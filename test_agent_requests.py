@@ -66,8 +66,8 @@ class AgentRequests(unittest.TestCase):
         job = asyncio.run(relay.poll("Bearer probe"))
         self.assertEqual(job["chat_hint"], "Jane")
         worker.process(job)
-        self.assertIn("Austin · demo/run42", self.send.call_args.args[1]["reply"])
-        self.model.assert_not_called()
+        self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
+        self.assertIn("flo_status", self.model.call_args.args[1]["observations"])
         self.chat.assert_not_called()
 
     def test_paraphrases_and_true_followup(self):
@@ -77,7 +77,7 @@ class AgentRequests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn("demo/run42", self.process(text)["reply"])
         self.chat.assert_not_called()
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_count, 4)  # exact follow-up and slash command stay direct
 
     def test_no_automation_does_not_substitute_total_jobs(self):
         self.assertIn("No automation recorded", self.process(FLO)["reply"])
@@ -108,7 +108,7 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("demo/run42", reply)
         self.assertIn("fake queue", reply)
         worker.cluster_read.assert_called_once_with("quota")
-        self.model.assert_not_called()
+        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"flo_status", "quota"})
 
     def test_team_is_known_to_all_agents(self):
         for name in worker.VOICES:
@@ -121,7 +121,7 @@ class AgentRequests(unittest.TestCase):
         self.chat.assert_not_called()
 
     def test_failed_selection_distinct_from_unsupported(self):
-        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), ('{"tools":[]}', "match")]:
+        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), ('{"tool":"chat","summary":"Hello"}', "match")]:
             self.model.return_value = raw
             reply = self.process("Jane, am I free on Friday?")["reply"]
             self.assertIn(expected, reply)
@@ -139,7 +139,8 @@ class AgentRequests(unittest.TestCase):
         self.ingest("Show my jobs")
         worker.process(asyncio.run(relay.poll("Bearer probe")))
         worker.cluster_read.assert_called_once_with("jobs")
-        self.assertEqual(self.send.call_args.args[1]["reply"], "Austin · fake queue")
+        self.assertIn("fake queue", self.send.call_args.args[1]["reply"])
+        self.assertEqual(self.model.call_args.args[1]["observations"], {"jobs": "fake queue"})
 
     def test_account_prompt_does_not_swallow_other_requests(self):
         with closing(relay.db()) as db:
@@ -166,7 +167,8 @@ class AgentRequests(unittest.TestCase):
             with patch.object(worker.time, "monotonic", return_value=time.monotonic()+1900):
                 self.assertIn("Which event", self.process("Jane, who organized that?")["reply"])
             self.assertEqual(api.call_count, 1)
-        self.model.assert_not_called()
+        self.model.assert_called_once()
+        self.assertIn("tomorrow", self.model.call_args.args[1]["observations"])
         self.chat.assert_not_called()
 
     def test_missed_meeting_checks_elapsed_day(self):
@@ -185,7 +187,8 @@ class AgentRequests(unittest.TestCase):
         self.model.assert_not_called()
 
     def test_model_mail_selection_preserves_filter(self):
-        self.model.side_effect = ['{"agent":"Jane"}', '{"tools":["mail_review"]}']
+        self.model.side_effect = ['{"agent":"Jane"}', '{"tool":"mail_review","summary":""}',
+                                  '{"tool":"finish","summary":"Sam was mentioned."}']
         with patch.object(secretary, "review", return_value="results") as review:
             self.process("Was there an email concerning Sam?")
             self.assertIn("Sam", review.call_args.args[1])
@@ -248,7 +251,8 @@ class AgentRequests(unittest.TestCase):
             self.assertNotIn("Combined budget", answer)
         with closing(personal.database()) as db:
             self.assertEqual(before, list(db.iterdump()))
-        self.model.assert_not_called()
+        self.model.assert_called_once()
+        self.assertIn("payments", self.model.call_args.args[1]["observations"])
 
     def test_payment_amount_and_date_ranking(self):
         from datetime import date
@@ -275,7 +279,8 @@ class AgentRequests(unittest.TestCase):
             explicit = self.process(prompt + " around the 25th")["reply"]
             self.assertIn("Day 25 ±3 days · specified", explicit)
             self.assertIn("#3 ·", explicit)
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_count, 2)
+        self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
 
     def test_due_date_boundaries(self):
         from datetime import date
@@ -419,7 +424,7 @@ class AgentRequests(unittest.TestCase):
     def test_reads_without_an_agent_name(self):
         self.process("Show my jobs and check my quota")
         self.assertEqual([c.args[0] for c in worker.cluster_read.call_args_list], ["jobs", "quota"])
-        self.model.assert_not_called()
+        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"jobs", "quota"})
 
     def test_sender_search_requests_only_metadata(self):
         results = [{"messages":[{"id":"abc"}]}, {"payload":{"headers":[

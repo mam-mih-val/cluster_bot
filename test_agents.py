@@ -111,6 +111,7 @@ class Split(unittest.TestCase):
         agents.migrate(self.root)
         started, resume = threading.Event(), threading.Event()
         client = self.client
+        turns = []
         class Bridge(BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -121,6 +122,16 @@ class Split(unittest.TestCase):
                     started.set()
                     resume.wait(20)
                     answer = {"results": [dict(id=0, provider="sunflower", category="housing", confident=True)]}
+                    payload = json.loads(body)
+                    if "tool" in payload.get("format", {}).get("properties", {}):
+                        data = json.loads(payload["messages"][1]["content"])
+                        turns.append(data)
+                        if "category" in data["observations"]:
+                            answer = dict(tool="finish", summary=data["observations"]["category"])
+                        elif data["observations"]:
+                            answer = dict(tool="finish", summary="No matching debit in the imported months.")
+                        else:
+                            answer = dict(tool="record_rent" if "record_rent" in data["tools"] else "rent_history", summary="")
                     raw = json.dumps({"message": {"content": json.dumps(answer)}}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))
@@ -181,3 +192,13 @@ class Split(unittest.TestCase):
         self.assertIn("No recorded request issues", reply(8))
         self.send(9, "/health bogus")
         self.assertIn("Use /health", reply(9))
+        self.send(10, "Lorry, I pay 34000 each month for rent")
+        self.assertIn("Saved 34,000.00 RUB monthly for housing", reply(10))
+        self.send(11, "Lorry, did I pay it last month?")
+        self.assertIn("No matching debit", reply(11))
+        self.assertIn("34000", str(turns[-1]["context"]["recent_exchanges"]))
+        self.assertIn("rent_history", turns[-1]["observations"])
+        self.assertNotIn("Dentist", str(turns))
+        with closing(sqlite3.connect(self.root / "agents/lorry.db")) as db:
+            self.assertEqual(db.execute("SELECT category,cents,recurring FROM spending_plans").fetchall(),
+                             [("housing", 3400000, 1)])

@@ -4,7 +4,6 @@ import re
 
 import lorry
 import planning
-import reasoning
 
 
 def categories(text):
@@ -62,53 +61,30 @@ def trace(con, currency, category, now):
     return "\n".join(lines)
 
 
-def run(con, question, ask):
+def add_tools(turn, con):
+    """Expose the same evidence for ordinary queries and deeper investigations."""
+    question = turn.question
     currencies = planning.currencies(con)
-    if not currencies:
-        return "No statements loaded. Send /lorry to import one."
     selected = [c for c in currencies if re.search(r"\b" + re.escape(c) + r"\b", question, re.I)] or currencies
     if len(selected) != 1:
-        return "Specify one currency for the investigation. " + ", ".join(currencies)
+        return
     cur = selected[0]
     now = date.today().isoformat()[:7]
     named = categories(question)
-    tools = {
+    turn.tools.update({
         "forecast": ("Income, expenses and estimated reserves", lambda: lorry.monthly(con, cur, now)),
         "plan": ("Saved limits and actual spending", lambda: planning.overview(con, cur, now)),
         "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
-    }
+    })
     for key in named or sorted(lorry.CATEGORIES):
-        tools["monthly_" + key] = ("Monthly totals and recent charges including zero months",
-                                   lambda k=key: lorry.category_report(con, k, None, cur, now))
-        tools["trace_" + key] = ("Compare merchant labels and amounts across categories and transfers",
-                                 lambda k=key: trace(con, cur, k, now))
-    # A focused discrepancy always needs both views. Avoid asking the model
-    # to rediscover these steps or spending the reply budget on unrelated tools.
-    focused = len(named) == 1
-    first = ["monthly_" + named[0], "trace_" + named[0]] if focused else []
-    fallback = ["trace_" + named[0]] if named else ["forecast", "recurring"]
-    summary, evidence = reasoning.investigate(
-        question, tools, ask, initial=first, fallback=fallback, limit=2 if focused else 4,
-        instructions="Check trace for missing or low costs. Cite charge IDs. Similar amounts are only candidates. "
-                     "Missing imports are possible. Never claim a change or recommend commands.")
-    if focused:
-        report = evidence[first[1]]
-        candidates = [line for line in report.splitlines() if line.startswith("#")]
-        gaps = [line for line in report.splitlines() if line.startswith(("No category", "No imported"))]
-        headline = [evidence[first[0]].splitlines()[0], *gaps]
-        if candidates:
-            headline += ["Check these first. They are outside " + named[0] + " and excluded from its total.",
-                         *candidates[:4], "Similar amounts alone cannot confirm a match."]
+        turn.tools["monthly_" + key] = ("Monthly totals and recent charges",
+                                        lambda k=key: lorry.category_report(con, k, None, cur, now))
+        turn.tools["trace_" + key] = ("Compare labels and amounts across categories and transfers",
+                                      lambda k=key: trace(con, cur, k, now))
+    if requested(question):
+        turn.instructions += (" Check trace for missing or low costs. Cite IDs. Similar amounts are "
+                              "only candidates. Missing imports are possible.")
+        if len(named) == 1:
+            turn.initial.extend(["monthly_" + named[0], "trace_" + named[0]])
         else:
-            headline.append("No matching debits found in other categories.")
-        if summary:
-            headline.append("Local interpretation · " + summary)
-        else:
-            headline.append("Model analysis incomplete. Ledger checks completed.")
-        return "\n".join(headline) + "\n\n" + evidence[first[0]].partition("\n")[2]
-    lines = [("Lorry’s interpretation · " + summary) if summary else "Local analysis incomplete. Showing ledger checks.",
-             "Read-only · imported data only. Similar amounts do not prove a match."]
-    for key, report in evidence.items():
-        size = 3000 // len(evidence)
-        lines.append(key.replace("_", " ") + "\n" + (report if len(report) < size else report[:size-1] + "…"))
-    return "\n\n".join(lines)
+            turn.fallback.extend(["forecast", "recurring"])

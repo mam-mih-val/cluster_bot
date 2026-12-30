@@ -1,11 +1,27 @@
 import unittest
+import json
+import tempfile
+from pathlib import Path
 from unittest.mock import patch
 
 import worker
 import production
 
 
-class Voices(unittest.TestCase):
+def decision(tool, summary=""):
+    return json.dumps(dict(tool=tool, summary=summary))
+
+
+class IsolatedWorker(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(worker, "FILE", root / "history.json"))
+        self.enterContext(patch.object(worker.personal, "DB", root / "personal.db"))
+        self.enterContext(patch.object(production, "DB", root / "cluster.db"))
+        self.enterContext(patch.object(worker, "_recent", {}))
+
+
+class Voices(IsolatedWorker):
     def test_direct_requests(self):
         cases = {
             "So, lorry, tell me what are my spendings?": ("Lorry", "tell me what are my spendings?"),
@@ -77,15 +93,16 @@ class Voices(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(worker.route_voice(text), target)
 
-    def test_austin_greeting_reads_jobs_without_inference(self):
-        with (patch.object(worker, "load", return_value={}),
+    def test_austin_greeting_interprets_jobs(self):
+        with (patch.object(worker, "personal_model", return_value=decision("finish", "Two running.")) as model,
               patch.object(worker, "save"),
               patch.object(worker, "cluster_read", return_value="2 running") as read,
               patch.object(worker, "generate", side_effect=AssertionError),
               patch.object(worker, "relay", return_value={"accepted": True}) as send):
             worker.process({"id":1, "lease":"x", "prompt":"Hey Austin, what’s new?"})
             read.assert_called_once_with("n_jobs")
-            self.assertEqual(send.call_args.args[1]["reply"], "Austin · 2 running")
+            self.assertEqual(model.call_args.args[1]["observations"]["n_jobs"], "2 running")
+            self.assertEqual(send.call_args.args[1]["reply"], "Austin · Two running.")
 
     def test_jane_agenda_scope(self):
         with (patch.dict(worker.os.environ, PERSONAL_TZ="UTC"),
@@ -104,31 +121,34 @@ class Voices(unittest.TestCase):
                 self.assertIn(keyword, worker.messages("help", [], voice)[0]["content"])
 
     def test_combined_requests(self):
-        with (patch.object(worker, "personal_model", side_effect=AssertionError),
+        with (patch.object(worker, "personal_model", return_value=decision("finish", "One live, one failed.")) as model,
               patch.object(worker, "cluster_read", side_effect=["live", "failed"]) as read,
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Austin, please show my jobs and please show failed jobs"})
             self.assertEqual([c.args[0] for c in read.call_args_list], ["jobs", "failed"])
+            self.assertEqual(model.call_args.args[1]["observations"], {"jobs": "live", "failed": "failed"})
             self.assertIn("live", send.call_args.args[1]["reply"])
             self.assertIn("failed", send.call_args.args[1]["reply"])
 
     def test_named_selection_is_scoped_and_validated(self):
-        for bad in ('{"tools":["jobs","reset"]}', '{"tools":["/approve x"]}', '{"tools":["mail_review"]}',
-                    '{"tools":["tasks","tasks"]}', '{"tools":[{}]}', 'not json', '{"tools":[],"command":"x"}'):
-            with patch.object(worker, "personal_model", return_value=bad):
-                self.assertEqual(worker.select_reads("Jane", "what is due?"), [])
-        with (patch.object(worker, "personal_model", return_value='{"tools":["tasks","tomorrow"]}') as model,
-              patch.object(worker.personal, "database") as db,
+        for bad in (decision("jobs"), decision("/approve x"), decision("mail_review"),
+                    decision(["tasks"]), "not json", '{"tool":"tasks","summary":"","command":"x"}'):
+            with patch.object(worker, "personal_model", return_value=bad), patch.object(worker.secretary, "handle") as read:
+                self.assertIn("invalid", worker.agent_request("Jane, what is due?", "Jane", "what is due?", 1))
+                read.assert_not_called()
+        with (patch.object(worker, "personal_model", side_effect=[
+                decision("tasks"), decision("tomorrow"), decision("finish", "Finish before standup.")]) as model,
               patch.object(worker.secretary, "handle", side_effect=["deadline", "standup"]) as handle,
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Jane, get my deadlines plus tomorrow’s appointments"})
-            self.assertNotIn("jobs", model.call_args.args[1]["tools"])
+            self.assertNotIn("jobs", model.call_args_list[0].args[1]["tools"])
+            self.assertEqual(model.call_args_list[1].args[1]["observations"], {"tasks": "deadline"})
+            self.assertEqual(model.call_args.args[1]["observations"]["tomorrow"], "standup")
             self.assertEqual([c.args[1] for c in handle.call_args_list], [["/tasks"], ["/agenda","tomorrow"]])
             self.assertIn("standup", send.call_args.args[1]["reply"])
 
     def test_lorry_tool_selection(self):
-        with (patch.object(worker, "personal_model", return_value='{"tools":["accounts"]}'),
-              patch.object(worker.personal, "database"),
+        with (patch.object(worker, "personal_model", side_effect=[decision("accounts"), decision("finish", "ledger accounts")]),
               patch.object(worker.personal, "accountant", return_value="ledger accounts") as handle,
               patch.object(worker.secretary, "handle", side_effect=AssertionError("Jane received finance request")),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
@@ -153,11 +173,11 @@ class Voices(unittest.TestCase):
             for name in ("Jane", "Lorry", "Austin"):
                 worker.answer({"prompt":"hello", "voice":name}, {"think":False, "pairs":[]})
                 self.assertEqual(gen.call_args.args[0]["think"], True)
-                worker.select_reads(name, "show me updates")
+                worker.agent_request(name + ", show me updates", name, "show me updates", 1)
                 self.assertEqual(json.loads(client.open.call_args.args[0].data)["think"], True)
 
 
-class AgentRouting(unittest.TestCase):
+class AgentRouting(IsolatedWorker):
     def test_oi_and_news(self):
         import tempfile
         from pathlib import Path
@@ -172,18 +192,18 @@ class AgentRouting(unittest.TestCase):
         with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),
               patch.object(worker.subprocess, "run", return_value=CompletedProcess([], 0, rows)),
               patch.object(worker, "cluster_read", return_value="live queue"),
-              patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(worker, "personal_model", return_value=""),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             self.assertIn("run42", worker.messages("explain", [], "Austin")[0]["content"])
             self.assertNotIn("run42", worker.messages("explain", [], "Jane")[0]["content"])
             self.assertEqual(worker.route_voice("Is it done?"), ("Austin", "/flo status"))
             with patch.object(worker, "personal_model", return_value='{"tools":[]}') as selector:
-                worker.select_reads("Austin", "why is this waiting?")
-                self.assertEqual(selector.call_args.args[1]["current_flo"]["last_array"], "321")
+                worker.agent_request("Austin, why is this waiting?", "Austin", "why is this waiting?", 1)
+                self.assertEqual(selector.call_args.args[1]["context"]["current_flo"]["last_array"], "321")
             for text in ["Oi Austin, what’s the progress?", "Austin, what’s new?", "What’s the status of flo task?", "/flo status"]:
                 worker.process({"id":1,"lease":"x","prompt":text})
                 reply = send.call_args.args[1]["reply"]
-                self.assertIn("Austin · ncx-flo/run42", reply)
+                self.assertIn("ncx-flo/run42", reply)
                 self.assertIn("1/4 succeeded", reply)
                 self.assertIn("1 not yet reported", reply)
                 self.assertIn("1 failed", reply)
@@ -191,7 +211,7 @@ class AgentRouting(unittest.TestCase):
                     self.assertIn("live queue", reply)
 
     def test_unaddressed_dispatch(self):
-        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', '{"tools":["jobs"]}']),
+        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', decision("jobs"), decision("finish", "live queue")]),
               patch.object(worker,"cluster_read",return_value="live queue") as read,
               patch.object(worker,"relay",return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
@@ -199,8 +219,8 @@ class AgentRouting(unittest.TestCase):
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
             handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
-            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}','{"tools":["'+tool+'"]}']),
-                  patch.object(worker.personal,"database"), patch.object(*handler, return_value="data"),
+            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}',decision(tool), decision("finish", "data")]),
+                  patch.object(*handler, return_value="data"),
                   patch.object(worker,"relay",return_value={"accepted":True}) as send):
                 worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
                 self.assertEqual(send.call_args.args[1]["reply"], name + " · data")

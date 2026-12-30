@@ -144,3 +144,78 @@ def handle(con, req, today=None):
     label = "overall limit" if key == "total" else key
     change = "Removed" if req.action == "remove" else f"Saved {lorry.fmt(req.cents)} {currency} for"
     return f"{change} {label} · {scope}. Month-specific amounts take priority.\n" + overview(con, currency, month)
+
+
+def rent_declaration(text):
+    """Bind the amount to an affirmative first-person statement, never to model text."""
+    q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!")
+    frequency = r"(?:each month|every month|monthly|a month|per month)"
+    purpose = r"(?:for|on) (?:my )?(?:rent|housing)"
+    for pattern in (
+        r"i (?:pay|spend) " + AMOUNT + rf" (?:{frequency} {purpose}|{purpose} {frequency})",
+        r"my (?:rent is|rent costs me) " + AMOUNT + " " + frequency,
+        r"my monthly rent is " + AMOUNT,
+    ):
+        if match := re.fullmatch(pattern, q):
+            # Use the same decimal conversion and range checks as explicit plans.
+            amount = match["amount"] + (" " + match["cur"] if match["cur"] else "")
+            request = parse(f"plan {amount} for housing")
+            if request and request.action == "set":
+                return request
+
+
+def rent_check(con, request, *, save, today=None):
+    """Audit recent payments, then atomically add a missing recurring target."""
+    today = today or date.today()
+    month = today.isoformat()[:7]
+    with con:
+        if save:
+            con.execute("BEGIN IMMEDIATE")
+        available = currencies(con)
+        cur = request.currency or (available[0] if len(available) == 1 else "")
+        if not cur or (available and cur not in available):
+            choices = ", ".join(available) or "include the currency after the amount"
+            return f"Nothing saved. Which currency is the rent in? Please repeat the amount with its currency ({choices})."
+        start = today.replace(day=1)
+        for _ in range(6):
+            start = (start - timedelta(days=1)).replace(day=1)
+        rows = con.execute("""SELECT id,day,category,description FROM entries
+            WHERE currency=? AND cents=? AND day BETWEEN ? AND ? ORDER BY day DESC,id DESC""",
+            (cur, -request.cents, start.isoformat(), today.isoformat())).fetchall()
+        months = sorted({r["day"][:7] for r in rows})
+        amount = f"{lorry.fmt(request.cents)} {cur}"
+        evidence = [f"Exact {amount} debits across all accounts since {start}: {len(rows)} "
+                    f"in {len(months)} distinct months ({', '.join(months) or 'none'}).",
+                    "Amounts alone do not identify the landlord. Transfers are excluded from spending."]
+        evidence.extend(f"#{r['id']} · {r['day']} · {r['category']} · {lorry.label(r['description'])}"
+                        for r in rows[:10])
+        prior = con.execute("""SELECT cents FROM spending_plans WHERE currency=? AND category='housing'
+            AND recurring=1 AND month<=? ORDER BY month DESC LIMIT 1""", (cur, month)).fetchone()
+        current = prior[0] if prior else 0
+        if not save:
+            receipt = "No plan changes."
+        elif current == request.cents:
+            receipt = f"Already planned · {amount} monthly for housing."
+        elif current:
+            receipt = (f"Kept the existing {lorry.fmt(current)} {cur} monthly housing target. "
+                       f"Replace it with {amount}? To confirm, send “Lorry, plan {amount} for housing”.")
+        else:
+            con.execute("""INSERT OR REPLACE INTO spending_plans(currency,month,category,recurring,cents)
+                VALUES(?,?,'housing',1,?)""", (cur, month, request.cents))
+            receipt = f"Saved {amount} monthly for housing from {month}."
+        override = con.execute("""SELECT cents FROM spending_plans WHERE currency=? AND category='housing'
+            AND recurring=0 AND month=?""", (cur, month)).fetchone()
+        if override:
+            receipt += f" This month's override still applies ({lorry.fmt(override[0])} {cur})."
+    return "\n".join([receipt, *evidence])
+
+
+def rent_history(con):
+    """Recheck the saved target against actual debits for a follow-up."""
+    month = date.today().isoformat()[:7]
+    plans = []
+    for cur in currencies(con):
+        target = saved(con, cur, month).get("housing")
+        if target:
+            plans.append(rent_check(con, Request("show", cur, "housing", target), save=False))
+    return "\n".join(plans) or "No current housing target. Ask for the amount and currency."

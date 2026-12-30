@@ -38,7 +38,7 @@ class Investigation(unittest.TestCase):
             return '{"tool":"finish","summary":"Check transfer #2."}'
         answer = self.query(model)
         self.assertIn("Check transfer #2.", answer)
-        self.assertIn("#2 ·", answer)
+        self.assertEqual(answer, "Lorry · Check transfer #2.")
 
     def test_unavailable_and_unsupported(self):
         for raw in ("", '{"tool":"/lorry reset","summary":""}', '{"tool":"monthly_housing","summary":""}'):
@@ -68,12 +68,17 @@ class Investigation(unittest.TestCase):
             self.assertIn("transfer", report)
             self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
             self.assertFalse(self.db.execute("SELECT * FROM merchant_rules").fetchall())
-            model.assert_not_called()
+            model.assert_called_once()
+            self.assertIn("record_rent", model.call_args.args[1]["tools"])
 
     def test_bound(self):
         def select(system, data, schema, **kwargs):
-            return '{"tool":"' + next(iter(data["tools"]), "finish") + '","summary":"ok"}'
+            if data["tools"]:
+                return '{"tool":"' + next(iter(data["tools"])) + '","summary":""}'
+            return '{"tool":"finish","summary":"ok"}'
         tools = {str(i): ("read", lambda: "result") for i in range(9)}
-        summary, evidence = reasoning.investigate("question", tools, select, instructions="")
-        self.assertEqual(len(evidence), 4)
+        turn = reasoning.Turn("question", "", tools)
+        summary, status = turn.run(select, think=False)
+        self.assertEqual(len(turn.observations), 4)
+        self.assertEqual(status, "finish")
         self.assertEqual(summary, "ok")

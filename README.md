@@ -417,24 +417,37 @@ lookups for one assistant in a message.
 - “Jane, show my tasks and check my calendar tomorrow.”
 - “Lorry, list my accounts and show my forecast.”
 
-Commands, explicit agent names and common shortcuts take priority.
-For other messages, local Ollama can choose Austin, Jane, Lorry or general
-chat. The router receives only the current request. It cannot generate
-commands or arguments. If routing or tool selection fails for a recognized
-lookup, the worker explains what it could not check. Ordinary conversation
-can still use general chat.
-For more complex lookups, Ollama selects tools from the chosen agent's list. The selector
-receives the current request and tool descriptions. Austin also gets the
-active or last approved flo run in his chat and tool context. This includes
-the project, run, state, remaining stages, latest array ID, task count,
-skipped tasks and PDF delivery status. The run survives worker restarts.
-Jane and Lorry do not receive these details. The worker checks the
-entire selection before running it. Model output cannot approve actions,
-change records or run shell commands. Ask separately for actions that need
-approval. For a follow-up, include the name again. Jane checks
-mail on request and still needs confirmation to schedule an event.
-Calendar queries support today, tomorrow and the rest of this week in
-your configured time zone. The default agenda covers the next seven days.
+### How the specialists answer
+
+Ornith passes the original message to one specialist. If the name and
+shortcuts leave the choice open, local Ollama sees the current message
+and the last specialist's name, when available. The router receives no
+prior replies or records. Include the name if you switch topics or restart
+the worker. The last specialist hint expires after 30 minutes.
+
+Austin, Jane and Lorry use the same decision loop in `reasoning.py`. The
+specialist sees its own recent exchanges and a list of available checks.
+Exact requests can supply the first result immediately. Ollama can then
+request another check, answer from the evidence, or ask for clarification.
+Each turn permits up to four different checks. Results over 1,500 characters
+are marked as partial in the model input. For full details use slash commands.
+
+- “Austin, is anything stuck waiting for resources?” Austin can inspect the
+  queue, look up a job ID from the result and explain its current state.
+- “Jane, which tasks should I tackle before tomorrow's meetings?” Jane can
+  compare task deadlines with tomorrow's calendar. She only checks Gmail
+  when you mention mail. Calendar queries cover today, tomorrow, the rest
+  of the week and the next seven days.
+- “Lorry, can I cover my planned expenses?” Lorry can compare the plan,
+  forecast and payment history. Follow up with “Did I pay it last month?”
+
+The worker binds each tool to a specific operation and validates the
+model's choice at each step. The model cannot send shell commands, write
+SQL, approve cluster operations or schedule a meeting. Explicit commands,
+approval prompts, file processing and independent queue checks retain
+their direct handlers. If a model call fails, the worker identifies an
+incomplete analysis or says that nothing was checked. A completed budget
+change remains visible even if the final model call fails.
 
 | Agent | Role | Try it |
 | --- | --- | --- |
@@ -752,21 +765,34 @@ stay in place.
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
 or “Lorry, why is my spending unusually high?” For a single category Lorry
 runs the monthly breakdown and cross-check together, then asks local
-Ollama for one interpretation. For broader questions the model can choose
-up to four lookups based on earlier results. These include
+Ollama to interpret them and choose any further checks within the four-lookup limit. These include
 saved plans, forecasts, recurring merchants and cross-category comparisons.
 
 The cross-check looks at this calendar month and the previous six across
 accounts. It flags similar merchant labels and amounts within 10% of the
 three largest distinct charges in that category, including transfers.
 A match is a lead to verify. Months without imported debits may reflect
-incomplete statements. The model’s interpretation appears separately
-from the ledger excerpts. If Ollama fails, Lorry shows available checks
-and a fallback lookup. Investigations use a read-only SQLite connection
+incomplete statements. If Ollama fails, Lorry shows the available checks. Investigations use a read-only SQLite connection
 for lookups and cannot reclassify transactions or edit plans.
 
-“Lorry, I pay 34000 each month for rent” searches for similar amounts
-across payees without editing the plan. Confirm the transaction ID first.
+### Declare monthly rent
+
+“Lorry, I pay 34000 each month for rent” lets Lorry check imported debits
+and book a recurring housing target starting this month. The amount comes
+from your statement. The payment check covers this month and the six
+preceding calendar months, including transfers. Equal amounts alone cannot
+identify a landlord. Lorry can save a target even if statement coverage is
+incomplete. The receipt shows the actual outcome. Check it with “Lorry,
+show my plan”.
+
+Only a direct, affirmative declaration addressed to Lorry enables this
+action. The decision uses your current words alone. If Ollama is unavailable
+before the decision, the check stays read-only. If the currency is ambiguous,
+repeat the declaration with the currency. A different recurring housing
+target stays in place until you explicitly replace it. Month-specific
+overrides still apply. A plan never moves money or changes past categories.
+
+Confirm the transaction ID before correcting a past payment.
 “4030 is a housing payment” and “Lorry, classify transaction 4030 as
 housing payment” apply the same correction as `/category 4030 housing`.
 This can update related guesses. A question ending with “?” previews
@@ -1079,10 +1105,15 @@ Austin and Jane. The histories are separate and stored in plain text in
 bytes and fits the most recent exchanges that have room. Direct command results do not
 automatically enter these histories. To stop saving them, send `/clear` and
 then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
-separately. Clearing general chat leaves finance history, saved rules,
+separately in the local ledger database. Specialist turns use excerpts of
+up to four recent exchanges. After the relay accepts a reply, the specialist
+stores the question, the names of checks and a reply excerpt. This may
+include sensitive details from your calendar, finances or cluster. The
+worker does not store hidden model reasoning in conversation memory. Clearing general chat leaves finance history, saved rules,
 tasks, calendar entries and project settings intact.
 
-The default model settings use six threads, a 4096-token context and a
+Specialist decisions use `AGENT_CONTEXT_SIZE=8192` by default to leave room for history and observations.
+General chat uses six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.
 Try `/mode fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
@@ -1111,7 +1142,7 @@ Try asking “How much RAM and disk space do I have free?” Then send `/stats`.
 The model can skip a check or give an incorrect summary. Verify results with
 the direct commands.
 
-The model can request up to five different checks at once. Only `slurm_job`
+In general chat the model can request up to five different checks at once. Only `slurm_job`
 accepts an argument, a `job_id` string. The worker checks all requests before
 it runs any of them. It sends the results to local Ollama once for a summary.
 The model cannot run shell commands, choose file paths or submit jobs.
@@ -1190,8 +1221,8 @@ its noninteractive `PATH`. Job accounting needs `sacct`. Check with your site
 if it uses a different quota command. Queries time out after 22 seconds.
 Most results show up to 30 lines of 180 bytes each.
 
-You can also ask “Which of my jobs failed today?” Large results go directly
-to chat. Check model summaries with `/jobs failed` or `/jobs history`.
+You can also ask “Which of my jobs failed today?” Austin sees an excerpt of large results.
+Check model summaries with `/jobs failed` or `/jobs history`.
 
 ## Optional BMN production workflow
 

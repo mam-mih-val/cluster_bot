@@ -1,0 +1,134 @@
+"""Specialist conversations with real data stores and simulated Ollama decisions."""
+from contextlib import closing
+from datetime import date, timedelta
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import lorry
+import personal
+import planning
+import production
+import worker
+
+
+def choose(tool, summary=""):
+    return json.dumps({"tool": tool, "summary": summary})
+
+
+class Conversations(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
+        self.enterContext(patch.object(production, "DB", root / "runs.db"))
+        self.enterContext(patch.multiple(worker, FILE=root / "history.json", _recent={}, LIMIT=5))
+        self.send = self.enterContext(patch.object(worker, "relay", return_value={"accepted": True}))
+        self.model = self.enterContext(patch.object(worker, "personal_model"))
+        self.db = self.enterContext(closing(personal.database()))
+        self.month = date.today().isoformat()[:7]
+        self.last = date.today().replace(day=1) - timedelta(days=1)
+        self.prompt = "Lorry, I pay 34000 each month for rent"
+        with self.db as db:
+            for day in [self.last, self.last.replace(day=1) - timedelta(days=1)]:
+                db.execute("""INSERT INTO entries(day,description,currency,cents,category,account)
+                    VALUES(?, 'Oak apartment', 'RUB', -3400000, 'housing', 'main')""", (day.isoformat(),))
+        self.number = 0
+
+    def process(self, prompt, *decisions):
+        self.send.reset_mock()
+        self.model.reset_mock()
+        self.model.side_effect = decisions
+        self.number += 1
+        worker.process({"id": self.number, "lease": "test", "prompt": prompt})
+        self.assertEqual(self.model.call_count, len(decisions))
+        return self.send.call_args.args[1]["reply"]
+
+    def test_rent_then_unaddressed_followup_reads_fresh_ledger(self):
+        reply = self.process(self.prompt, choose("record_rent"),
+                             choose("finish", "I found two matching housing payments. Mind that budget."))
+        self.assertIn("two matching", reply)
+        self.assertIn("Saved 34,000.00 RUB monthly for housing", reply)
+        self.assertNotIn("context", self.model.call_args_list[0].args[1])
+        self.assertEqual(self.model.call_args.args[2]["properties"]["tool"]["enum"], ["finish"])
+        self.assertIn("2 distinct months", self.model.call_args.args[1]["observations"]["record_rent"])
+        self.assertEqual(planning.saved(self.db, "RUB", "2099-02"), {"housing": 3400000})
+        self.assertIn("still reserved 34,000.00", lorry.monthly(self.db, "RUB"))
+        with self.db as db:
+            db.execute("UPDATE entries SET category='transfer' WHERE day=?", (self.last.isoformat(),))
+        answer = self.process("Did I pay it last month?", '{"agent":"Lorry"}',
+                              choose("rent_history"), choose("finish", "I found a transfer. Check #1."))
+        self.assertIn("transfer", answer)
+        router, lookup, result = [call.args[1] for call in self.model.call_args_list]
+        self.assertEqual(router["recent_specialist"], "Lorry")
+        self.assertNotIn("34000", str(router))
+        self.assertIn("34000", str(lookup["context"]["recent_exchanges"]))
+        self.assertNotIn("record_rent", lookup["tools"])
+        self.assertIn("transfer · Oak", result["observations"]["rent_history"])
+        self.assertFalse(worker.FILE.exists())
+        self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
+
+    def test_repeated_declaration_and_existing_target(self):
+        for phrase, result in [(self.prompt, "Saved"), ("Lorry, my monthly rent is 34k RUB", "Already planned"),
+                               ("Lorry, I pay 50,000 RUB for rent every month", "Kept the existing")]:
+            reply = self.process(phrase, choose("record_rent"), choose("finish", "Checked."))
+            self.assertIn(result, reply)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM spending_plans").fetchone()[0], 1)
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {"housing": 3400000})
+
+    def test_ambiguous_currency_and_monthly_override(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+        self.assertIn("Which currency", self.process(self.prompt, choose("record_rent")))
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
+        planning.handle(self.db, planning.Request("set", "RUB", "housing", 4000000, "this month"))
+        reply = self.process("Lorry, my rent is 34k RUB a month", choose("record_rent"), "")
+        self.assertIn("Saved 34,000.00", reply)
+        self.assertIn("override still applies", reply)
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {"housing": 4000000})
+
+    def test_action_is_bound_to_the_owner_and_cannot_follow_an_observation(self):
+        for raw in ["", choose("record_rent", "unexpected"), '{"tool":"record_rent","summary":"","amount":5}']:
+            self.assertIn("No plan changes", self.process(self.prompt, raw))
+        for question in [self.prompt + "?", "Lorry, suppose I pay 34000 each month for rent",
+                         "Lorry, could you check the account?"]:
+            reply = self.process(question, choose("record_rent"))
+            self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
+            self.assertNotIn("Saved", reply)
+            self.assertNotIn("record_rent", self.model.call_args.args[2]["properties"]["tool"]["enum"])
+        self.process("Lorry, are these statements current?", choose("accounts"), choose("record_rent"))
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
+    def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
+        self.process("Jane, help me prioritize", choose("clarify", "Is the physics seminar urgent?"))
+        self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
+        worker._recent.clear()
+        self.process("Jane, yes, it is", choose("chat", "Put the seminar first."))
+        self.assertIn("physics", str(self.model.call_args.args[1]["context"]))
+        self.process("Austin, tell me about Slurm", choose("chat", "It schedules jobs."))
+        self.assertNotIn("physics", str(self.model.call_args.args[1]))
+        self.send.return_value = {"accepted": False}
+        self.process("Jane, I changed my mind", choose("chat", "Okay."))
+        self.assertEqual(len(worker.load()["chats"]["Jane"]), 2)
+        self.send.return_value = {"accepted": True}
+        self.process("/clear")
+        self.assertFalse(worker.load()["chats"])
+
+    def test_large_observation_and_invalid_repeat_are_bounded(self):
+        with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
+            self.process("Austin, show my jobs", choose("jobs"))
+            read.assert_called_once()
+            view = self.model.call_args.args[1]["observations"]["jobs"]
+            self.assertLessEqual(len(view), 1500)
+            self.assertIn("partial", view)
+
+    def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):
+        with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
+                                                              "123_4|RUNNING|3|cpu|None"]) as read:
+            reply = self.process("Austin, anything still waiting?", choose("jobs"),
+                                 choose("job_123_4"), choose("finish", "123_4 has now started."))
+            self.assertIn("started", reply)
+            read.assert_called_with("job", "123_4")
+            self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])
+            self.assertIn("job_123_4", self.model.call_args_list[1].args[1]["tools"])
