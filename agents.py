@@ -1,0 +1,264 @@
+"""Opt-in local specialist services. The VPS retains the durable job queue."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+import fcntl
+import http.client
+from http.server import BaseHTTPRequestHandler
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import socketserver
+import sqlite3
+import tempfile
+import threading
+import time
+
+import personal
+import production
+import routing
+import secretary
+import worker
+
+ROOT = Path.home() / ".local/share/ornith"
+RUN = Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "ornith"
+JANE = {"tasks", "reminders", "mail_seen", "mail_threads"}
+LORRY = {"entries", "imports", "import_entries", "account_key", "account_numbers", "ledger_cleanup",
+         "ledger_resets", "budgets", "needs", "merchant_rules", "provider_cache", "entry_sources",
+         "transfer_pairs", "finance_chat", "statement_layouts"}
+
+
+def migrate(root):
+    """Run offline. Publish both verified files by a single directory rename."""
+    root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    target = root / "agents"
+    if target.exists():
+        if not all((target / name).is_file() for name in ("jane.db", "lorry.db", "ready")):
+            raise RuntimeError("Incomplete agent databases. Stop and inspect agents/ before continuing.")
+        return
+    source = root / "personal.db"
+    with tempfile.TemporaryDirectory(dir=root) as scratch:
+        staged = Path(scratch) / "agents"
+        staged.mkdir(mode=0o700)
+        with closing(sqlite3.connect(source.as_uri() + "?mode=ro" if source.exists() else ":memory:",
+                                     uri=True)) as src:
+            src.execute("BEGIN")
+            tables = {t for t, in src.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                      if not t.startswith("sqlite_")}
+            if tables - JANE - LORRY:
+                raise RuntimeError("Unrecognized personal database tables. Original preserved.")
+            for role, keep in (("jane", JANE), ("lorry", LORRY)):
+                path = staged / (role + ".db")
+                with closing(sqlite3.connect(path)) as db:
+                    src.backup(db)
+                    db.execute("PRAGMA journal_mode=DELETE")
+                    for table in tables - keep:
+                        db.execute(f'DROP TABLE "{table}"')
+                    db.commit()
+                    db.execute("VACUUM")
+                    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+                        raise RuntimeError("Database integrity check failed")
+                    for table in tables & keep:
+                        query = f'SELECT count(*) FROM "{table}"'
+                        if src.execute(query).fetchone() != db.execute(query).fetchone():
+                            raise RuntimeError("Migration row count mismatch")
+                path.chmod(0o600)
+        (staged / "ready").touch(mode=0o600)
+        staged.rename(target)
+
+
+class LocalConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(self.timeout)
+        self.sock.connect(str(RUN / (self.host + ".sock")))
+
+
+def request(role, payload=None):
+    if role not in routing.ROLES:
+        raise ValueError("Unknown specialist")
+    with closing(LocalConnection(role.lower(), timeout=1 if payload is None else 30 if "briefing" in payload else 900)) as conn:
+        if payload is None:
+            conn.request("GET", "/health")
+        else:
+            conn.request("POST", "/v1/job", json.dumps(payload).encode(), {"Content-Type": "application/json"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise RuntimeError("Agent rejected request")
+        return json.load(response)
+
+
+def brief(role):
+    if role == "Austin":
+        return worker.cluster_read("n_jobs")
+    with closing(personal.database()) as con:
+        if role == "Jane":
+            return secretary.tasks(con)
+        return personal.accountant(con, ["/forecast"], lambda: {})
+
+
+def briefing():
+    def section(role):
+        try:
+            result = request(role, {"briefing": True})["text"]
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            result = "Unavailable"
+        return f"{role} · {result[:1200]}"
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        return "\n\n".join(pool.map(section, routing.ROLES))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def respond(self, data):
+        body = json.dumps(data).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path != "/health":
+            return self.send_error(404)
+        self.respond({"agent": self.server.role, "busy": self.server.lock.locked()})
+
+    def do_POST(self):
+        try:
+            size = int(self.headers["Content-Length"])
+            if self.path != "/v1/job" or not 0 < size <= 262144:
+                return self.send_error(400)
+            payload = json.loads(self.rfile.read(size))
+            if payload == {"briefing": True}:
+                if not self.server.lock.acquire(blocking=False):
+                    return self.respond({"text": "Busy"})
+                try:
+                    return self.respond({"text": brief(self.server.role)})
+                finally:
+                    self.server.lock.release()
+            job, original = payload["job"], payload["original"]
+            if (job["voice"] != self.server.role or not isinstance(job["id"], int)
+                    or not all(isinstance(x, str) for x in (original, job["lease"], job["prompt"]))):
+                return self.send_error(400)
+        except (TypeError, ValueError, KeyError):
+            return self.send_error(400)
+        with self.server.lock:
+            ref = worker.process(job, original_prompt=original)
+        self.respond({"reference": ref})
+
+
+class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    def __init__(self, role):
+        self.role = role
+        self.lock = threading.Lock()
+        path = RUN / (role.lower() + ".sock")
+        path.unlink(missing_ok=True)
+        super().__init__(str(path), Handler)
+        path.chmod(0o600)
+
+
+def serve(role):
+    if role in ("Jane", "Lorry"):
+        personal.DATABASE_ROLE = role
+        personal.DB = ROOT / "agents" / (role.lower() + ".db")
+        if not personal.DB.is_file():
+            raise RuntimeError("Missing specialist database")
+        with closing(personal.database()):
+            pass
+        threading.Thread(target=worker.backup_loop, daemon=True).start()
+    if role == "Lorry":
+        production.DB = ROOT / "agents" / "charts.db"
+        threading.Thread(target=worker.deliver_reports, args=(True,), daemon=True).start()
+    if role == "Jane":
+        threading.Thread(target=secretary.loop, args=(worker.relay,), daemon=True).start()
+    if role == "Austin":
+        worker.start_cluster()
+        threading.Thread(target=worker.deliver_reports, daemon=True).start()
+    with Server(role) as server:
+        def shutdown(*_):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+        signal.signal(signal.SIGTERM, shutdown)
+        server.serve_forever()
+
+
+def status():
+    lines = ["Ornith · online"]
+    for role in routing.ROLES:
+        try:
+            state = "busy" if request(role)["busy"] else "ready"
+        except (OSError, ValueError, RuntimeError, http.client.HTTPException):
+            state = "unavailable"
+        lines.append(f"{role} · {state}")
+    return "\n".join(lines)
+
+
+def run(job, busy):
+    def dispatch(prepared, original):
+        role = prepared["voice"]
+        busy[job["id"]] = role
+        try:
+            return request(role, {"job": prepared, "original": original})["reference"]
+        except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
+            raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc
+
+    prompt = routing.phrase(job["prompt"])
+    if prompt in ("/agents", "/briefing", "give me a morning briefing", "morning briefing"):
+        reply = status() if prompt == "/agents" else briefing()
+        worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
+    else:
+        worker.process(job, dispatch=dispatch)
+
+
+def coordinate():
+    # systemd Type=simple starts the interpreter before its socket is listening.
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and "unavailable" in status():
+        time.sleep(.1)
+    stop = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    workers, busy = {}, {}
+    while not stop.is_set():
+        for key in list(workers):
+            if not workers[key][0].is_alive():
+                del workers[key], busy[key]
+        try:
+            if not workers:
+                job = worker.relay("/poll", {})
+            elif len(workers) < 3 and all(busy.values()):
+                job = worker.relay("/poll-next", {"busy": list(busy.values()),
+                                   "leases": {k: v[1] for k, v in workers.items()}})
+            else:
+                worker.relay("/heartbeat", {})
+                job = None
+            if job:
+                key = job["id"]
+                busy[key] = None
+                thread = threading.Thread(target=run, args=(job, busy))
+                workers[key] = thread, job["lease"]
+                thread.start()
+        except (OSError, ValueError, http.client.HTTPException) as exc:
+            print("Coordinator retry", type(exc).__name__, flush=True)
+            stop.wait(4)
+        stop.wait(1)
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("role", choices=["migrate", "Ornith", *routing.ROLES])
+    role = parser.parse_args().role
+    RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
+    worker.INFERENCE_GATE = RUN / "foreground.lock"
+    with (RUN / (role + ".lock")).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if role == "migrate":
+            migrate(ROOT)
+        elif role == "Ornith":
+            coordinate()
+        else:
+            serve(role)

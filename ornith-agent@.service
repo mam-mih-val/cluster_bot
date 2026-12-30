@@ -1,0 +1,13 @@
+[Unit]
+Description=Ornith specialist %i
+PartOf=ornith.service
+
+[Service]
+EnvironmentFile=%h/.config/ornith/worker.env
+ExecStart=%h/.local/share/ornith/personal-venv/bin/python %h/.local/share/ornith/agents.py %i
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=480
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

@@ -2,6 +2,7 @@
 
 import json
 from collections import Counter
+from contextlib import contextmanager
 import os
 import re
 import shlex
@@ -368,6 +369,19 @@ def load():
     return data
 
 
+def save_chat(data, voice):
+    # Merge just this specialist's turns under a process lock.
+    import fcntl
+    with FILE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        latest = load()
+        if voice in data["chats"]:
+            latest["chats"][voice] = data["chats"][voice]
+        if "stats" in data:
+            latest["stats"] = data["stats"]
+        save(latest)
+
+
 def save(data):
     FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     tmp = FILE.with_suffix(".tmp")
@@ -386,6 +400,8 @@ def error(exc):
 
 def command(prompt, data):
     pairs = data["pairs"]
+    if prompt in ("/agents", "/briefing"):
+        return "The single worker is active. Enable specialist services for this command."
     if prompt in ("/fast", "/think"):
         data["think"] = prompt == "/think"
         return "Thinking mode enabled." if data["think"] else "Fast mode enabled."
@@ -627,6 +643,36 @@ def messages(prompt, pairs, voice=None):
     ]
 
 
+INFERENCE_GATE = None
+
+
+@contextmanager
+def foreground_model():
+    """Let classification yield between batches to active interactive calls."""
+    if INFERENCE_GATE is None:
+        yield
+        return
+    import fcntl
+    with INFERENCE_GATE.open("a") as gate:
+        fcntl.flock(gate, fcntl.LOCK_SH)
+        yield
+
+
+def yield_to_foreground():
+    if INFERENCE_GATE is None:
+        return
+    import fcntl
+    with INFERENCE_GATE.open("a") as gate:
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                time.sleep(.1)
+
+
+@foreground_model()
 def generate(payload, job):
     req = urllib.request.Request(
         URL + "/api/chat",
@@ -791,6 +837,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def personal_model(system, data, structured, *, think=None, strict=False):
+    if strict:
+        yield_to_foreground()
+        return model_request(system, data, structured, think=think, strict=True)
+    with foreground_model():
+        return model_request(system, data, structured, think=think)
+
+
+def model_request(system, data, structured, *, think=None, strict=False):
     def failure(reason):
         if strict:
             raise providers.ModelError(reason)
@@ -1099,7 +1153,10 @@ def agent_request(original, voice, routed, job_id, reference=None):
                         result = lorry.answer(con, cmd, job_id, personal_model)
                     else:
                         args = ["/mail", text] if cmd == "/mail review" and len(parts) == 1 else cmd.split()
-                        result = secretary.handle(con, args, job_id, personal_model, reference=reference)
+                        if voice == "Lorry":
+                            result = personal.accountant(con, args, lambda: {})
+                        else:
+                            result = secretary.handle(con, args, job_id, personal_model, reference=reference)
             except personal.InputError as exc:
                 result = str(exc)
             except (OSError, ValueError, RuntimeError, sqlite3.Error, HTTPException) as exc:
@@ -1270,7 +1327,7 @@ def independent_read(job, reference):
     return cluster_read(cmd[1:])
 
 
-def process(job):
+def process(job, *, dispatch=None, original_prompt=None):
     token = None
     question = {}
     reference = {}
@@ -1279,16 +1336,23 @@ def process(job):
     started = routed_at = time.monotonic()
     try:
         # Check the literal command before voice shortcuts or chat normalization.
-        original = job["prompt"].strip()
+        original = original_prompt if original_prompt is not None else job["prompt"].strip()
         reset_books = personal.is_book_reset(original)
         team = routing.team_answer(original)
-        if not job.get("independent"):
+        if original_prompt is None and not job.get("independent"):
             job["voice"], job["prompt"] = route_voice(original)
             resolve_followup(job, original)
             if not team and not reset_books and not job["voice"] and not original.startswith("/"):
                 job["voice"] = choose_agent(original, strict=not job.get("chat_hint"))
                 if not job["voice"] and job.get("chat_hint") in ("Jane", "Austin"):
                     job["voice"] = job["chat_hint"]
+        if reset_books:
+            job["voice"] = "Lorry"
+        if dispatch and not team and job.get("voice") in routing.ROLES:
+            ref = dispatch(job, original)
+            if ref is not None:
+                remember_read(job, ref)
+            return
         routed_at = time.monotonic()
         words = job["prompt"].split()
         if job.get("independent"):
@@ -1337,12 +1401,14 @@ def process(job):
                         reply = personal.accountant(con, words, lambda: relay("/statement", {
                             "id": job["id"], "lease": job["lease"]}),
                             ask=personal_model, scan=lambda db, scope: scan_vendors(job, db, scope))
+                    elif words[0] in personal.FINANCE:
+                        reply = personal.accountant(con, words, lambda: {})
                     elif words[0] not in personal.COMMANDS:
                         reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
                     else:
                         reply = secretary.handle(con, words, job["id"], personal_model, reference=reference)
-                        if words[0] == "/month" and len(words) == 3 and reply != personal.HELP:
-                            reference["month"] = words[2].upper()
+                    if words[0] == "/month" and len(words) == 3 and reply != personal.HELP:
+                        reference["month"] = words[2].upper()
                     if words[0] == "/schedule" and len(words) >= 2 and reply.startswith("Choose a future time"):
                         reply = f"What future local time for #{words[1]}? Send YYYY-MM-DD HH:MM or tomorrow at 14:00."
                         question["follow"] = "Jane /schedule " + words[1]
@@ -1436,10 +1502,13 @@ def process(job):
             remember_read(job, reference)
         if result["accepted"] and data is not None:
             try:
-                save(data)
+                if original_prompt is not None:
+                    save_chat(data, job["voice"])
+                else:
+                    save(data)
             except OSError as exc:
                 print("Memory write failed", error(exc), flush=True)
-        return
+        return reference if result["accepted"] else None
 
 
 def backup_loop():
@@ -1451,10 +1520,13 @@ def backup_loop():
         time.sleep(3600)
 
 
-def deliver_reports():
+def deliver_reports(charts_only=False):
+    deliveries = [(production.report_tick, relay)]
+    if not charts_only:
+        deliveries.insert(0, (production.chain_notify, cluster_notice))
     while True:
         # A rejected attachment must not suppress the failure diagnosis.
-        for tick, send in ((production.chain_notify, cluster_notice), (production.report_tick, relay)):
+        for tick, send in deliveries:
             try:
                 tick(send)
             except (sqlite3.Error, OSError, HTTPException, ValueError) as exc:
@@ -1462,16 +1534,22 @@ def deliver_reports():
         time.sleep(10)
 
 
-def main():
-    os.umask(0o077)
-    threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
-    threading.Thread(target=backup_loop, daemon=True).start()
-    threading.Thread(target=deliver_reports, daemon=True).start()
+def start_cluster():
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(target=production.chain_loop, args=([*ssh_args(), HOST],), daemon=True).start()
         threading.Thread(
             target=monitor.loop, args=([*ssh_args(), HOST], cluster_notice), daemon=True
         ).start()
+
+
+def main():
+    if (personal.DB.parent / "agents" / "ready").exists():
+        raise RuntimeError("Split databases active. Start Ornith with enable-agents.sh.")
+    os.umask(0o077)
+    threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
+    threading.Thread(target=deliver_reports, daemon=True).start()
+    start_cluster()
     active = None
     quick = None
     heartbeat = 0

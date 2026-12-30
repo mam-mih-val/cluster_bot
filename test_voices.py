@@ -129,7 +129,8 @@ class Voices(unittest.TestCase):
     def test_lorry_tool_selection(self):
         with (patch.object(worker, "personal_model", return_value='{"tools":["accounts"]}'),
               patch.object(worker.personal, "database"),
-              patch.object(worker.secretary, "handle", return_value="ledger accounts") as handle,
+              patch.object(worker.personal, "accountant", return_value="ledger accounts") as handle,
+              patch.object(worker.secretary, "handle", side_effect=AssertionError("Jane received finance request")),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Lorry, which ledgers are on file?"})
             self.assertEqual(handle.call_args.args[1], ["/accounts"])
@@ -197,8 +198,9 @@ class AgentRouting(unittest.TestCase):
             read.assert_called_once_with("jobs")
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
+            handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
             with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}','{"tools":["'+tool+'"]}']),
-                  patch.object(worker.personal,"database"), patch.object(worker.secretary,"handle",return_value="data"),
+                  patch.object(worker.personal,"database"), patch.object(*handler, return_value="data"),
                   patch.object(worker,"relay",return_value={"accepted":True}) as send):
                 worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
                 self.assertEqual(send.call_args.args[1]["reply"], name + " · data")

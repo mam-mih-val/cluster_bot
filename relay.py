@@ -169,6 +169,8 @@ HELP_TOPICS = {
 /help lorry · statements and budgets
 /help jane · mail, tasks and calendar
 /help bot · updates, laptop and chat settings
+/agents · specialist availability in split mode
+/briefing · cluster, open tasks and forecast in split mode
 
 /status · worker and pending requests
 /cancel · clear pending requests""",
@@ -445,6 +447,8 @@ def ingest(update, owner):
                 if count >= 25 and not callback:
                     answer = "Queue full. Try later."
             elif prompt.startswith("/") and prompt not in {
+                "/agents",
+                "/briefing",
                 "/cluster",
                 "/jobs",
                 "/n_jobs",
@@ -648,7 +652,33 @@ async def poll_read(authorization: str = Header("")):
     return claim(authorization, True)
 
 
-def claim(authorization, concurrent):
+class Running(BaseModel):
+    leases: dict[int, str]
+    busy: list[str]
+
+
+@app.post("/poll-next")
+async def poll_next(item: Running, authorization: str = Header("")):
+    return claim(authorization, False, item)
+
+
+def parallel_target(prompt):
+    """Only bypass leased work for an independent, explicitly targeted request."""
+    cmd = prompt.split()[0] if prompt else ""
+    if cmd == "/agents":
+        return "Ornith"
+    if cmd in personal.COMMANDS:
+        return "Lorry" if cmd in personal.FINANCE else "Jane"
+    if cmd in {"/jobs", "/job", "/n_jobs", "/quota", "/failed", "/nodes", "/projects", "/flo", "/history"}:
+        return "Austin"
+    agent, text = routing.address(prompt)
+    if agent:
+        return agent
+    read = routing.read(None, routing.phrase(text))
+    return read[0] if read else None
+
+
+def claim(authorization, concurrent, running=None):
     authorize(authorization)
     now = int(time.time())
     with closing(db()) as con, con:
@@ -658,8 +688,19 @@ def claim(authorization, concurrent):
         con.execute("DELETE FROM questions WHERE expires<=?", (now,))
         rows = con.execute(
             """SELECT id,prompt,until_ts,chat_hint,queued FROM jobs
-               WHERE reply IS NULL ORDER BY id LIMIT 2"""
+               WHERE reply IS NULL ORDER BY id LIMIT 4"""
         ).fetchall()
+        if running:
+            # Skip only live leases owned by this coordinator. Preserve FIFO otherwise.
+            if not running.busy or len(running.leases) > 3:
+                return {}
+            while rows and rows[0][2] > now:
+                key = rows.pop(0)[0]
+                if not con.execute("SELECT 1 FROM jobs WHERE id=? AND lease=?",
+                                   (key, running.leases.get(key))).fetchone():
+                    return {}
+            if not rows or not (target := parallel_target(rows[0][1])) or target in running.busy:
+                return {}
         if concurrent:
             # Never skip a queued write or a continuation. Only overlap the
             # immediately following independent read with a leased request.

@@ -10,6 +10,7 @@ connects to the cluster over SSH.
 | Task | Start here |
 | --- | --- |
 | Install Ornith for the first time | Set up the [VPS relay](#vps-relay), then the [worker PC](#worker-pc). |
+| Run Ornith, Austin, Jane and Lorry independently | [Optional specialist services](#optional-specialist-services) |
 | Move to another PC | Keep the relay. Follow the [worker PC instructions](#worker-pc). |
 | Maintain the bot | [Troubleshooting](#troubleshooting) · [Manual updates](#manual-bot-updates) · [Automatic updates](#optional-automatic-updates) |
 | Use the bot | [Meet the team](#meet-the-team) · [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
@@ -184,6 +185,74 @@ updates only on the active worker.
 For cluster access, set up [SSH](#optional-slurm-access) on the new PC.
 Check `/project`. Register missing projects again or transfer
 `~/.config/ornith/projects.json` securely if the SSH aliases match.
+
+## Optional specialist services
+
+One PC can run four systemd user services. The VPS relay still authenticates
+the owner, stores Telegram updates, tracks pending questions and sends replies.
+Only Ornith claims work from the relay. No new TCP ports or model installations
+are required. The original single worker remains the default until migration.
+
+| Service | Work | Persistent data under ~/.local/share/ornith |
+| --- | --- | --- |
+| ornith.service | Routing, follow-up references, general chat, team briefing | history.json |
+| ornith-agent@Lorry.service | Statements, categories, budgets, forecasts, exports | agents/lorry.db, agents/charts.db |
+| ornith-agent@Jane.service | Tasks, mail, calendar and reminders | agents/jane.db |
+| ornith-agent@Austin.service | SSH, Slurm, approvals, production, monitoring | approvals.db, monitors.db |
+
+### Switch an existing worker
+
+1. Update the VPS relay first. Confirm the current worker has the matching checkout,
+   a configured worker.env and the personal Python environment from
+   `bash ~/cluster_bot/enable-personal.sh`. Finish pending jobs and approvals.
+2. On the worker PC run `bash ~/cluster_bot/enable-agents.sh` as the desktop user.
+   This stops the worker, installs the local modules and unit template, and runs
+   the migration before starting the coordinator and three specialists.
+3. Send `/agents`, then check `/accounts` and `/tasks` against your records.
+   Send `/briefing` or “Give me a morning briefing” for the Slurm job count,
+   open tasks and spending forecast. Each specialist contributes a separate
+   read-only section. A failed or busy specialist can be omitted with a status.
+4. For diagnostics use `journalctl --user -u ornith-agent@Lorry.service -n 50`.
+   Restart one idle specialist with `systemctl --user restart ornith-agent@Lorry.service`.
+   Restarting ornith.service restarts the whole group. Normal worker updates
+   refresh Python modules together. Rerun enable-agents.sh for unit changes.
+
+### Data and recovery
+
+The offline migration copies a single SQLite snapshot into two private files,
+removes unrelated tables, checks integrity and retained row counts, then
+publishes both files together. Unknown tables stop migration. A completed
+migration is never replayed. The original personal.db and its backups remain
+unchanged. In split mode, paths below for Excel, CSV and providers.json move
+to the agents/ subdirectory. Jane and Lorry each keep up to seven daily snapshots of their main
+database under agents/backups/.
+Existing report and approval queues remain on the worker.
+
+If migration fails, leave the worker stopped while checking the error.
+Without an agents/ready marker the original database is still authoritative.
+After a successful split, personal.db is a historical copy. Never switch
+back to that copy after new changes. Stop the group before restoring data,
+preserve the whole data directory and restore the affected specialist database
+from its matching backup. There is no automatic merge back into personal.db.
+
+### Routing and isolation
+
+Ornith resolves explicit commands, addresses and follow-ups before consulting
+local Ollama for ambiguous requests. Agent selection cannot invent commands.
+The coordinator passes the original text and routed job over a private HTTP
+Unix socket under `$XDG_RUNTIME_DIR/ornith`. Specialists use the original
+relay lease for progress, attachments and results. The relay allows an
+independently targeted request for a different specialist while work is in
+flight. A queued request for the same specialist or an ambiguous continuation
+waits in order. A slow model call already in progress cannot be preempted.
+Vendor classification yields up to 15 seconds between batches for interactive
+model calls.
+
+This separates processes and data ownership. All four services still trust
+the same Linux user and worker credentials, share Python handler code and
+use the same Ollama instance. General, Jane and Austin chat turns remain
+in separate sections of history.json. Lorry's finance history stays in
+lorry.db. Specialists do not have an OS security boundary between them.
 
 ## Troubleshooting
 

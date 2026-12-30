@@ -1,0 +1,132 @@
+"""Exercise real specialist processes with isolated data and local stub inference."""
+from contextlib import closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+import agents
+import personal
+import relay
+
+
+class Split(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.root = self.home / ".local/share/ornith"
+        self.enterContext(patch.object(personal, "DB", self.root / "personal.db"))
+        self.enterContext(patch.dict(os.environ, QUEUE_DB=str(self.home / "queue.db"), WORKER_TOKEN="test"))
+        self.enterContext(patch.object(agents, "RUN", self.home / "ornith"))
+        relay.initialize()
+        with closing(personal.database()) as con, con:
+            con.execute("INSERT INTO tasks(id,title,state) VALUES(7,'Dentist','open')")
+            con.execute("""INSERT INTO entries(id,day,description,currency,account,cents,category)
+                           VALUES(42,'2026-01-03','Sunflower','RUB','main',-10000,'other')""")
+        self.client = TestClient(relay.app, headers={"authorization": "Bearer test"})
+
+    def send(self, uid, text):
+        relay.ingest({"update_id": uid, "message": {"from": {"id": 7}, "chat": {"id": 7, "type": "private"},
+                                                   "text": text}}, 7)
+
+    def test_migration(self):
+        agents.migrate(self.root)
+        for role, table, other, entry in [("Jane","tasks","entries",7), ("Lorry","entries","tasks",42)]:
+            path = self.root / "agents" / (role.lower() + ".db")
+            with patch.multiple(personal, DB=path, DATABASE_ROLE=role), closing(personal.database()) as db, db:
+                self.assertEqual(db.execute(f"SELECT id FROM {table}").fetchone()[0], entry)
+                self.assertFalse(db.execute("SELECT name FROM sqlite_master WHERE name=?", (other,)).fetchall())
+                db.execute(f"DELETE FROM {table}")
+        agents.migrate(self.root)
+        with closing(sqlite3.connect(self.root / "agents/jane.db")) as db:
+            self.assertFalse(db.execute("SELECT * FROM tasks").fetchall())
+        with closing(personal.database()) as db:
+            self.assertEqual(db.execute("SELECT id FROM tasks").fetchone()[0], 7)
+
+    def test_unknown_schema_stops_migration(self):
+        with closing(personal.database()) as db:
+            db.execute("CREATE TABLE unexpected(x)")
+        with self.assertRaises(RuntimeError):
+            agents.migrate(self.root)
+        self.assertFalse((self.root / "agents").exists())
+
+    def test_order_and_lease(self):
+        for uid, text in enumerate(["/classify", "/tasks", "/accounts", "/jobs"], 1):
+            self.send(uid, text)
+        job = self.client.post("/poll").json()
+        args = {"busy": ["Lorry"], "leases": {"1": "wrong"}}
+        self.assertEqual(self.client.post("/poll-next", json=args).json(), {})
+        args["leases"]["1"] = job["lease"]
+        second = self.client.post("/poll-next", json=args).json()
+        self.assertEqual(second["prompt"], "/tasks")
+        args["leases"]["2"] = second["lease"]
+        args["busy"].append("Jane")
+        self.assertEqual(self.client.post("/poll-next", json=args).json(), {})
+
+    def test_real_processes(self):
+        agents.migrate(self.root)
+        started, resume = threading.Event(), threading.Event()
+        client = self.client
+        class Bridge(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers["content-length"]))
+                if self.path == "/api/chat":
+                    started.set()
+                    resume.wait(20)
+                    answer = {"results": [dict(id=0, provider="sunflower", category="housing", confident=True)]}
+                    raw = json.dumps({"message": {"content": json.dumps(answer)}}).encode()
+                else:
+                    result = client.post(self.path, json=json.loads(body))
+                    raw = result.content
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(raw)
+
+        bridge = self.enterContext(ThreadingHTTPServer(("127.0.0.1", 0), Bridge))
+        threading.Thread(target=bridge.serve_forever, daemon=True).start()
+        self.addCleanup(bridge.shutdown)
+        url = "http://127.0.0.1:" + str(bridge.server_port)
+        env = dict(os.environ, HOME=str(self.home), XDG_RUNTIME_DIR=str(self.home), CLUSTER_HOST="",
+                   RELAY_URL=url, OLLAMA_URL=url, MODEL="local", NO_PROXY="127.0.0.1")
+        def finish(proc):
+            proc.terminate()
+            proc.wait(timeout=8)
+        for role in ("Jane", "Austin", "Lorry", "Ornith"):
+            proc = subprocess.Popen([sys.executable, "agents.py", role], env=env)
+            self.addCleanup(finish, proc)
+        self.addCleanup(resume.set)
+        def reply(uid):
+            for _ in range(100):
+                with closing(relay.db()) as db:
+                    text = db.execute("SELECT reply FROM jobs WHERE id=?", (uid,)).fetchone()[0]
+                if text:
+                    return text
+                time.sleep(.1)
+            self.fail(f"Missing result {uid}")
+
+        self.send(1, "/agents")
+        self.assertEqual(reply(1).count("ready"), 3)
+        self.send(2, "/classify")
+        self.assertTrue(started.wait(8))
+        self.send(3, "/tasks")
+        self.assertIn("Dentist", reply(3))
+        self.assertTrue(agents.request("Lorry")["busy"])
+        resume.set()
+        self.assertIn("1 purchases classified", reply(2))
+        self.send(4, "Lorry, what are my housing costs?")
+        self.assertIn("100.00", reply(4))
+        self.send(5, "/briefing")
+        summary = reply(5)
+        for text in ("Jane ·", "Dentist", "Lorry ·", "Austin ·"):
+            self.assertIn(text, summary)

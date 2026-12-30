@@ -96,13 +96,17 @@ ENTRIES = """CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY AUTOINCRE
     cents INTEGER, category TEXT)"""
 
 
+DATABASE_ROLE = None
+
+
 def database():
     DB.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     con = sqlite3.connect(DB, timeout=10)
     os.chmod(DB, 0o600)
     con.row_factory = sqlite3.Row
-    con.execute(ENTRIES)
-    con.executescript("""
+    if DATABASE_ROLE != "Jane":
+        con.execute(ENTRIES)
+        con.executescript("""
         CREATE TABLE IF NOT EXISTS imports(currency TEXT, digest TEXT, account TEXT,
             PRIMARY KEY(currency,digest));
         CREATE TABLE IF NOT EXISTS import_entries(currency TEXT, digest TEXT, entry_id INTEGER,
@@ -122,6 +126,9 @@ def database():
             category TEXT, confident INTEGER, done INTEGER);
         CREATE TABLE IF NOT EXISTS entry_sources(entry_id INTEGER PRIMARY KEY, source TEXT);
         CREATE TABLE IF NOT EXISTS transfer_pairs(entry_id INTEGER PRIMARY KEY, partner INTEGER, original TEXT);
+        """)
+    if DATABASE_ROLE != "Lorry":
+        con.executescript("""
         CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY, source TEXT UNIQUE,
             title TEXT, due INTEGER, state TEXT, event TEXT UNIQUE);
         CREATE TABLE IF NOT EXISTS reminders(key TEXT PRIMARY KEY);
@@ -700,7 +707,8 @@ def backup_database():
         return
     folder = DB.parent / "backups"
     folder.mkdir(mode=0o700, exist_ok=True)
-    target = folder / f"personal-{date.today()}.db"
+    prefix = DATABASE_ROLE.lower() if DATABASE_ROLE else "personal"
+    target = folder / f"{prefix}-{date.today()}.db"
     if target.exists():
         return
     with tempfile.TemporaryDirectory(dir=folder) as tmp:
@@ -710,9 +718,9 @@ def backup_database():
             source.backup(dest, pages=256)
         staged.chmod(0o600)
         os.replace(staged, target)
-    snapshots = sorted(folder.glob("personal-????-??-??.db"))
+    snapshots = sorted(folder.glob(f"{prefix}-????-??-??.db"))
     for old in snapshots[:-7]:
-        if re.fullmatch(r"personal-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db", old.name):
+        if re.fullmatch(prefix + r"-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db", old.name):
             old.unlink(missing_ok=True)
 
 
