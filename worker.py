@@ -1416,6 +1416,15 @@ def process(job):
         return
 
 
+def backup_loop():
+    while True:
+        try:
+            personal.backup_database()
+        except (OSError, sqlite3.Error) as exc:
+            print("Database backup failed", type(exc).__name__, flush=True)
+        time.sleep(3600)
+
+
 def deliver_reports():
     while True:
         # A rejected attachment must not suppress the failure diagnosis.
@@ -1430,6 +1439,7 @@ def deliver_reports():
 def main():
     os.umask(0o077)
     threading.Thread(target=secretary.loop, args=(relay,), daemon=True).start()
+    threading.Thread(target=backup_loop, daemon=True).start()
     threading.Thread(target=deliver_reports, daemon=True).start()
     if HOST and AUTH in {"key", "password"}:
         threading.Thread(target=production.chain_loop, args=([*ssh_args(), HOST],), daemon=True).start()

@@ -26,10 +26,15 @@ def inventory(con):
     return groups
 
 
+def prune(con):
+    live = inventory(con)
+    stale = [(k,) for k, in con.execute("SELECT merchant FROM provider_cache") if k not in live]
+    con.executemany("DELETE FROM provider_cache WHERE merchant=?", stale)
+
+
 def export(con, path):
     groups = inventory(con)
     cache = {r["merchant"]: r for r in con.execute("SELECT * FROM provider_cache")}
-    con.executemany("DELETE FROM provider_cache WHERE merchant=?", [(k,) for k in cache.keys()-groups.keys()])
     records = []
     for key, rows in sorted(groups.items()):
         item = cache.get(key)

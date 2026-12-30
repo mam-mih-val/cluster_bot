@@ -513,10 +513,11 @@ within the file. Check identical purchases when importing partial statements.
 | `/category 18 transfer` | Exclude one transfer entry from both totals. |
 | `/transfer 18` | Look up the opposite entry or list up to five possible matches without changing the books. |
 | `/transfer 18 29` | Mark both sides of a transfer. Use equal and opposite amounts in the same currency from different accounts. |
-| `/transfer review` | Check existing entries again, refresh the workbook and show up to 12 recent automatic matches. |
+| `/transfer review` | Check existing entries again and show up to 12 recent automatic matches. |
 | `/accounts` | List account names, dates and transaction counts. |
 | `/undostatement RUB checking` | Ask for the original file and preview removing one import. |
 | `/clearaccount RUB checking` | Preview clearing every transaction for this currency and nickname. |
+| `/export 2026-12` | Save December transactions across accounts and currencies as a CSV on the worker. |
 | `/ledger` | Rebuild the private Excel workbook on the worker PC. |
 
 Categories use keywords. Check the results, especially transfers and refunds.
@@ -539,8 +540,8 @@ re-import the other original statements under the correct nickname first.
 This protects identical rows. Then request a fresh preview.
 
 Use `/clearaccount RUB main-alfa` only to start that account over. It also
-requires confirmation. Both commands remove the selected import records,
-refresh the workbook and keep budgets, saved rules and other accounts.
+requires confirmation. Both commands remove the selected import records
+and keep budgets, saved rules and other accounts.
 Only the latest preview works. Changes to the account invalidate it.
 
 ### Reset all transactions
@@ -549,7 +550,7 @@ Send `\lorry reset` or `/lorry reset` as a standalone message in your private
 bot chat. **This immediately clears every account and currency without a
 confirmation step.** It removes transactions, account number matches and
 import records. It cancels pending account selection and cleanup previews.
-Lorry rebuilds `lorry.xlsx`. You can import the same files again.
+Existing exports and backups remain on disk. You can import the same files again.
 
 Budget limits, saved classification rules, finance chat history and Jane's
 tasks stay in place. To remove just one statement, use `/undostatement`.
@@ -581,14 +582,23 @@ Two unrelated transfers can look alike. Use `/transfer review` to check the resu
 Correct a false match with `/category ID CATEGORY` or use `/transfer ID ID`
 to mark a missed pair. Lorry keeps your manual corrections.
 
-After each import, budget change or category correction, Lorry replaces
+SQLite holds the live ledger. Only `/ledger` rebuilds
 `~/.local/share/ornith/lorry.xlsx` on the worker. The workbook has three
 sheets for monthly budgets, account totals and individual transactions.
 It includes all existing records from the local database. Use `/ledger`
 to refresh it without uploading another statement. The file stays on the PC
 and is unencrypted. Edits to the workbook are overwritten on the next refresh.
 Make corrections through the bot. If the export fails, the database keeps
-the changes and the previous workbook stays in place.
+the changes. Run `/export YYYY-MM` to replace `lorry-YYYY-MM.csv` in the
+same directory. The UTF-8 file includes transfers, signed amounts and a
+currency column. Empty months produce a header only. Neither export is sent
+to Telegram. Earlier copies may include records you have since removed.
+
+The worker checks hourly and saves one SQLite snapshot per local day to
+`~/.local/share/ornith/backups/personal-YYYY-MM-DD.db` when the database exists.
+It keeps the seven latest snapshots. Each contains the entire personal database,
+including tasks. Protect these unencrypted copies. A reset leaves them intact.
+Copies on the same disk cannot protect against disk loss.
 
 ### Forecast bills and money left to spend
 
@@ -627,7 +637,7 @@ stay in place.
 
 ### Refresh merchant categories
 
-Send `/classify` without an ID to check all accounts and rebuild `lorry.xlsx`.
+Send `/classify` without an ID to check all accounts.
 The bot also accepts `\classify`. No statement upload is needed. The refresh
 keeps individual corrections, learned corrections, saved vendor rules, transfers
 and incoming money. It reports how many purchases changed. New imports use
@@ -682,8 +692,7 @@ are no pending questions, it lists up to five recent expenses with IDs. You can
 change an answer by classifying the same ID again. The rule applies to
 matching debits on that account in that currency, including earlier
 entries. Individual corrections made with `/category` or `/transfer`
-after this update take priority. Lorry refreshes the workbook after each
-answer. Use `/forecast RUB` to see the revised estimate.
+after this update take priority. Use `/forecast RUB` to see the revised estimate.
 
 Until you answer, Lorry reserves an unconfirmed charge if it appears once
 per month and the largest amount is within 15% of the smallest. Check
@@ -758,7 +767,7 @@ stay protected. The worker saves each batch in the local database. Retry
 `/classify` after an interruption to resume. The first full scan can take
 time on a slow model. Telegram shows batch progress.
 
-The worker writes a private provider list to
+The `/ledger` command also writes a private provider list to
 `~/.local/share/ornith/providers.json` beside `lorry.xlsx`. It contains masked
 merchant names, proposed provider names, categories and counts. It does
 not include amounts or transaction dates. Do not share it publicly.

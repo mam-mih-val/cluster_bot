@@ -47,11 +47,13 @@ class ProviderTests(unittest.TestCase):
         unused = Mock()
         self.cmd("/classify", unused)
         unused.assert_not_called()
+        self.cmd("/ledger")
         path = personal.DB.with_name("providers.json")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(len(json.loads(path.read_text())), 52)
         self.assertNotIn("123.45", path.read_text())
         personal.reset_books(self.con, 99)
+        self.cmd("/ledger")
         self.assertEqual(json.loads(path.read_text()), [])
 
     def test_group_answer_and_protections(self):

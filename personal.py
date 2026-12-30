@@ -6,6 +6,8 @@ from datetime import date, datetime
 from decimal import Decimal
 from hashlib import sha256
 from itertools import chain, islice
+import csv
+import tempfile
 import base64
 import hmac
 import io
@@ -23,7 +25,7 @@ import providers
 from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
-FINANCE = {"/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger",
+FINANCE = {"/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger", "/export",
            "/undostatement", "/clearaccount", "/confirmcleanup", "/transfers",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
@@ -57,6 +59,7 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /transfer 17 · find the other side across accounts
 /transfer 17 29 · exclude both sides of a transfer
 /transfer review · recheck transfers across existing accounts
+/export YYYY-MM · save monthly CSV on the worker
 /ledger · rebuild the private spreadsheet on the worker
 /budget 2026-12 USD 750 · monthly spending limit
 /entries 2026-12 USD 1 · review transactions by page
@@ -691,10 +694,56 @@ def write_ledger(con, output):
     book.save(output)
 
 
+def backup_database():
+    """Take one consistent snapshot per local day, retaining seven snapshots."""
+    if not DB.is_file():
+        return
+    folder = DB.parent / "backups"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    target = folder / f"personal-{date.today()}.db"
+    if target.exists():
+        return
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:
+        staged = Path(tmp) / target.name
+        with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as source, \
+                closing(sqlite3.connect(staged)) as dest:
+            source.backup(dest, pages=256)
+        staged.chmod(0o600)
+        os.replace(staged, target)
+    snapshots = sorted(folder.glob("personal-????-??-??.db"))
+    for old in snapshots[:-7]:
+        if re.fullmatch(r"personal-[0-9]{4}-[0-9]{2}-[0-9]{2}\.db", old.name):
+            old.unlink(missing_ok=True)
+
+
+def export_month(con, month):
+    def safe(text):
+        return "'" + text if text.lstrip().startswith(("=", "+", "-", "@")) else text
+
+    target = DB.with_name(f"lorry-{month}.csv")
+    rows = con.execute("""SELECT id,day,account,currency,cents,category,description FROM entries
+                          WHERE substr(day,1,7)=? ORDER BY day,id""", (month,))
+    count = 0
+    try:
+        with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+            staged = Path(tmp) / target.name
+            with staged.open("w", encoding="utf-8-sig", newline="") as out:
+                writer = csv.writer(out)
+                writer.writerow(["id", "date", "account", "currency", "amount", "category", "description"])
+                for entry, day, account, cur, cents, category, description in rows:
+                    writer.writerow([entry, day, safe(account), cur, f"{Decimal(cents)/100:.2f}",
+                                     category, safe(description)])
+                    count += 1
+            staged.chmod(0o600)
+            os.replace(staged, target)
+    except OSError:
+        return "CSV export failed. Check disk space and permissions on the worker."
+    return f"Saved {target.name} on the worker · {count} transactions."
+
+
 def refresh_ledger(con):
     """Keep the database authoritative even if the workbook cannot be replaced."""
     import fcntl
-    import tempfile
 
     target = DB.with_name("lorry.xlsx")
     try:
@@ -892,7 +941,7 @@ def reset_books(con, job_id):
         con.execute("DELETE FROM imports")
         removed = con.execute("DELETE FROM entries").rowcount
     return (f"Books reset. Removed {removed} transactions across all accounts and currencies. "
-            f"Budget limits and saved rules kept. {refresh_ledger(con)}")
+            "Budget limits and saved rules kept. Existing exports and backups are unchanged.")
 
 
 def confirm_cleanup(con, token):
@@ -917,8 +966,9 @@ def confirm_cleanup(con, token):
                         ((currency, row[0]) for row in files))
         lorry.reconcile_transfers(con)
         lorry.relearn(con, currency, account)
+        providers.prune(con)
     return (f"Removed {removed} transactions and {len(files)} statement records from {currency} {account}. "
-            f"{refresh_ledger(con)}\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
+            f"Existing exports and backups are unchanged.\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
 
 
 def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None, scan=None):
@@ -1050,7 +1100,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     ordered = sorted(months, reverse=True)
     lines = [f"Added {inserted}. Skipped {total-inserted} duplicates.",
              f"Months covered: {len(months)} · {ordered[-1]} to {ordered[0]} · {currency}"]
-    lines.extend([f"Account {account} · Combined totals across all {currency} accounts", refresh_ledger(con)])
+    lines.append(f"Account {account} · Combined totals across all {currency} accounts")
     if report:
         lines.append(report)
     if learned:
@@ -1128,7 +1178,7 @@ def summary(con, month, currency, compact=False):
         for _, _, name, credits, debits in accounts[:10]:
             lines.append(f"{name} · Income {fmt(credits)} · Spending {fmt(debits)}")
         if len(accounts) > 10:
-            lines.append("See lorry.xlsx for all accounts.")
+            lines.append("Use /ledger for all accounts.")
     lines.extend(f"{key.title()} {fmt(value)}" for key, value in groups.most_common())
     for key, value in groups.most_common():
         if key in ("dining", "entertainment", "shopping", "subscriptions") and value >= 10:
@@ -1164,7 +1214,7 @@ def reclassify(con, scan=None):
             con.execute("UPDATE entries SET category=? WHERE id=?", (category, row["id"]))
             con.execute("DELETE FROM entry_sources WHERE entry_id=?", (row["id"],))
     report = scan(con, None) if scan else ""
-    return f"Reclassified {changed} purchases across all accounts. {report} " + refresh_ledger(con)
+    return f"Reclassified {changed} purchases across all accounts. {report}".rstrip()
 
 
 def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
@@ -1202,7 +1252,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
         report = scan(con, tuple(accounts[0]) if parts else None) if scan else ""
         question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True)
         return "\n".join(filter(None, [f"Checked {len(accounts)} account(s). Reclassified {changed} purchases.",
-                            report, refresh_ledger(con) if changed or report else "",
+                            report,
                             question or "No unclear repeated vendors."]))
     if cmd == "/recurring" and len(parts) <= 1:
         return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
@@ -1235,7 +1285,11 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
         reply = lorry.remember_charge(con, entry, category, kind)
         if not reply:
             return lorry.classification_help(con, entry)
-        return "\n".join(filter(None, [reply, refresh_ledger(con), lorry.review(con, vendors=True)]))
+        return "\n".join(filter(None, [reply, lorry.review(con, vendors=True)]))
+    if cmd == "/export":
+        if len(parts) != 1 or not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", parts[0]):
+            return "Use /export YYYY-MM, for example /export 2026-12."
+        return export_month(con, parts[0])
     if cmd == "/ledger" and not parts:
         return refresh_ledger(con)
     if cmd == "/transfers" and not parts:
@@ -1251,8 +1305,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
                 d.account,c.account,d.id,c.id FROM transfer_pairs p JOIN entries d ON d.id=p.entry_id
                 JOIN entries c ON c.id=p.partner WHERE d.cents<0 ORDER BY d.day DESC,d.id DESC LIMIT 12"""):
             lines.append(f"{day} · {fmt(cents)} {cur} · {src} #{debit} → {dest} #{credit}")
-        lines.extend(["Review /entries. Use /transfer ID ID to match a pair or /category ID CATEGORY to correct an entry.",
-                      refresh_ledger(con)])
+        lines.append("Review /entries. Use /transfer ID ID to match a pair or /category ID CATEGORY to correct an entry.")
         return "\n".join(lines)
     if cmd == "/accounts" and not parts:
         rows = con.execute("""SELECT currency,account,min(day),max(day),count(*) FROM entries
@@ -1274,7 +1327,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
             lorry.reconcile_transfers(con)
             for item in pair:
                 lorry.relearn(con, item["currency"], item["account"])
-        return "Both entries excluded from income and spending. " + refresh_ledger(con)
+        return "Both entries excluded from income and spending."
     if cmd in ("/statement", "/undostatement"):
         if not (len(parts) == 2 or (cmd == "/statement" and
                 (not parts or (len(parts) == 3 and parts[2] in ("new", "existing"))))):
@@ -1309,7 +1362,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
         if not changed.rowcount:
             return "Entry not found."
         detail = f"Reclassified {learned} related purchases. " if learned else ""
-        return "Category updated. " + detail + refresh_ledger(con)
+        return "Category updated. " + detail
     if cmd not in ("/month", "/entries", "/budget") or len(parts) not in (2, 3):
         return HELP
     month, currency = parts[0], parts[1].upper()
@@ -1320,7 +1373,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
             return HELP
         with con:
             con.execute("INSERT OR REPLACE INTO budgets VALUES(?,?,?)", (month, currency, limit))
-        return summary(con, month, currency) + "\n" + refresh_ledger(con)
+        return summary(con, month, currency)
     if cmd == "/entries":
         page = parts[2] if len(parts) == 3 else "1"
         if not re.fullmatch("[1-9][0-9]{0,5}", page):

@@ -135,6 +135,7 @@ class Assistants(unittest.TestCase):
         self.assertIn("USD · bank", accounts)
         self.assertIn("RUB · spare", accounts)
         self.assertIn("Budget 100.00", self.run_cmd("/month 2026-12 RUB"))
+        self.run_cmd("/ledger")
         with closing(openpyxl.load_workbook(personal.DB.with_name("lorry.xlsx"), read_only=True)) as book:
             self.assertEqual(book["Transactions"].max_row, 11)
         self.assertIn("Added 5", personal.import_statement(self.con, raw, "RUB", "correct"))
@@ -156,6 +157,7 @@ class Assistants(unittest.TestCase):
         self.assertIn("Keep this task", self.run_cmd("/tasks"))
         self.assertIn("Budget 700.00", self.run_cmd("/month 2026-12 RUB"))
         self.assertEqual(self.con.execute("SELECT count(*) FROM merchant_rules").fetchone()[0], 1)
+        self.run_cmd("/ledger")
         with closing(openpyxl.load_workbook(personal.DB.with_name("lorry.xlsx"), read_only=True)) as book:
             self.assertEqual(book["Transactions"].max_row, 1)
             self.assertEqual(book["Accounts"].max_row, 1)
@@ -493,6 +495,8 @@ class Assistants(unittest.TestCase):
             personal.import_statement(self.con, second, "RUB", "wrong")
         personal.import_statement(self.con, workbook([head, [day, "Salary", 42]]), "USD", "other")
         path = personal.DB.with_name("lorry.xlsx")
+        self.assertFalse(path.exists())
+        self.run_cmd("/ledger")
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         with closing(openpyxl.load_workbook(path, read_only=True)) as book:
             self.assertEqual(list(book["Monthly budget"].values)[1:], [
@@ -504,13 +508,48 @@ class Assistants(unittest.TestCase):
             personal.import_statement(self.con, path.read_bytes(), "RUB", "copy")
         self.run_cmd("/category 5 transfer")
         self.run_cmd("/budget 2026-12 RUB 800")
+        self.run_cmd("/ledger")
         with closing(openpyxl.load_workbook(path, read_only=True)) as book:
             self.assertEqual(book["Monthly budget"]["G3"].value, 300)
+
+    def test_backup_retention(self):
+        with patch.object(personal, "date") as clock:
+            for day in range(1, 10):
+                clock.today.return_value = datetime(2026, 12, day).date()
+                personal.backup_database()
+        files = sorted(p.name for p in (personal.DB.parent / "backups").glob("*.db"))
+        self.assertEqual(files, [f"personal-2026-12-{day:02}.db" for day in range(3, 10)])
+
+    def test_month_csv_and_backup(self):
+        import csv
+        import sqlite3
+        raw = workbook([self.rows[0], ["2026-12-01", "@shop, Москва", -3.25],
+                        ["2027-01-01", "Rent", -400]])
+        with patch.object(personal, "write_ledger", side_effect=AssertionError):
+            personal.import_statement(self.con, raw, "RUB", "bank")
+            self.run_cmd("/category 1 housing")
+            self.assertIn("Use /export", self.run_cmd("/export 2026-13"))
+            self.assertIn("lorry-2026-12.csv", self.run_cmd("/export 2026-12"))
+        path = personal.DB.with_name("lorry-2026-12.csv")
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            row, = csv.DictReader(f)
+        self.assertEqual(row["amount"], "-3.25")
+        self.assertEqual(row["category"], "housing")
+        self.assertTrue(row["description"].startswith("'@"))
+        personal.backup_database()
+        personal.reset_books(self.con, 42)
+        personal.backup_database()
+        snapshot, = (personal.DB.parent / "backups").glob("*.db")
+        self.assertEqual(snapshot.stat().st_mode & 0o777, 0o600)
+        with closing(sqlite3.connect(snapshot)) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
 
     def test_ledger_export_retry(self):
         data = workbook(self.rows)
         with patch.object(personal, "write_ledger", side_effect=OSError):
-            reply = personal.import_statement(self.con, data, "USD", "bank")
+            personal.import_statement(self.con, data, "USD", "bank")
+            reply = self.run_cmd("/ledger")
         self.assertIn("retry /ledger", reply)
         self.assertIn("Updated lorry.xlsx", self.run_cmd("/ledger"))
         path = personal.DB.with_name("lorry.xlsx")
