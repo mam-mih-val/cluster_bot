@@ -737,7 +737,16 @@ stay in place.
 
 ### Refresh merchant categories
 
-Send `/classify` without an ID to check all accounts.
+Send `/classify` without an ID or say “Lorry, classify my spending” to check
+all accounts. “Lorry, clear all the entries in the ledger” and `/lorry clear`
+show reset instructions without deleting anything.
+
+To investigate a missing recurring payment, say “Lorry, I pay Alex Smith
+34,000 RUB every month”. Lorry checks imported debits across accounts,
+including transfers, for the current month and six prior recorded budget
+months. It lists name matches separately from other payments of the same
+amount. It never adds missing payments or changes categories during a check.
+Use `/category ID housing` only for a verified individual expense.
 The bot also accepts `\classify`. No statement upload is needed. The refresh
 keeps individual corrections, learned corrections, saved vendor rules, transfers
 and incoming money. It reports how many purchases changed. New imports use

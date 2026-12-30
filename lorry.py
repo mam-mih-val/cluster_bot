@@ -1,5 +1,6 @@
 """Private budget analysis for the single Telegram owner."""
 import io
+import routing
 import json
 import re
 from calendar import monthrange, month_name, month_abbr
@@ -336,6 +337,7 @@ def review(con, currency=None, account=None, *, vendors=False):
     total = sum(r["cost"] for r in rows)
     return (f"How should I classify #{entry} · “{label(text)}” on {name}? "
             f"{len(rows)} charges totaling {fmt(total)} {cur} · {count} recorded month(s).\n"
+            f"Dates · {rows[0]['day']} to {rows[-1]['day']}\n"
             f"Examples · {samples}\n"
             "Just send the category, for example groceries, transport or transfer.\n"
             f"Reply /classify {entry} CATEGORY to apply it to past and future matches on {name}.")
@@ -617,6 +619,98 @@ def chart(job, currency, months, spending, groups):
         queue.execute("INSERT OR IGNORE INTO report_outbox VALUES(?,?,?)",
                       (token, name, buf.getvalue()))
     return "Spending charts queued for Telegram."
+
+
+def ledger_request(text):
+    """Exact owner intents. Only a direct classification imperative may start a scan."""
+    q = routing.phrase(text)
+    if re.fullmatch(r"(?:re)?classify (?:all )?(?:my |the )?(?:spendings?|expenses|purchases|transactions|charges)", q):
+        if re.search(r"[?？]", text) or re.match(r"(?i)^(?:can|could|would) you ", text):
+            return "scan_help", None
+        return "scan", None
+    if re.fullmatch(r"(?:clear|reset|delete|remove)(?: (?:all )?(?:the |my )?"
+                    r"(?:ledger|books|transactions|entries)(?: (?:in|from) (?:the |my )?ledger)?)?", q):
+        return "reset_help", None
+
+    # Preserve the full name and amount even in a conversational correction.
+    amount = r"([0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:[.]([0-9]{2}))?"
+    match = re.fullmatch(
+        r"(?:(?:check|double[- ]check|recheck)(?: (?:once )?again)?[, ]+(?:because |as )?)?"
+        r"(?:i (?:pay|paid|send|sent|transfer|transferred)(?: to)?|(?:check|find|show) (?:my )?payments to)"
+        r" (.{2,100}?) (?:of )?" + amount + r"(?: ([a-z]{3})| ₽)?(?: every month| monthly| a month| per month)?", q)
+    if match:
+        name, integer, fraction, currency = match.groups()
+        cents = int(integer.replace(",", "").replace(" ", "")) * 100 + int(fraction or 0)
+        if cents and re.search(r"[^\W\d_]{2}", name):
+            return "payments", (name, cents, "RUB" if "₽" in q else (currency or "").upper())
+    if re.fullmatch(r"(?:check|double[- ]check|recheck)(?: (?:once )?again)?", q):
+        return "payment_help", None
+
+
+def payment_report(con, name, cents, currency):
+    """Audit debits, including excluded transfers. Never infer a payee from an amount."""
+    currencies = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
+    if not currencies:
+        return "No statements loaded. Send /lorry to import one."
+    if not currency and len(currencies) == 1:
+        currency = currencies[0]
+    if currency not in currencies:
+        return "Include one currency after the amount. Available currencies include " + ", ".join(currencies)
+
+    def tokens(value):
+        return " ".join(re.findall(r"[^\W_]+", value.casefold().replace("ё", "е")))
+
+    needle = " " + tokens(name) + " "
+    now = date.today().isoformat()[:7]
+    months = [now] + [m for m, in con.execute("""SELECT DISTINCT substr(day,1,7) AS m FROM entries
+        WHERE currency=? AND category!='transfer' AND substr(day,1,7)<? ORDER BY m DESC LIMIT 6""",
+        (currency, now))]
+    # Include recent transfer-only months even though the budget skips them.
+    recent = now
+    for _ in range(6):
+        recent = (date.fromisoformat(recent + "-01") - timedelta(days=1)).isoformat()[:7]
+    named, possible = defaultdict(list), defaultdict(list)
+    older = []
+    for row in con.execute("""SELECT id,day,account,description,-cents AS cost,category FROM entries
+            WHERE currency=? AND cents<0 ORDER BY day DESC,id DESC""", (currency,)):
+        month = row["day"][:7]
+        same_name = needle in " " + tokens(row["description"]) + " "
+        if month not in months and recent <= month <= now and (same_name or row["cost"] == cents):
+            months.append(month)
+        if month not in months:
+            if same_name:
+                older.append(row["day"])
+            continue
+        if same_name:
+            named[month].append(row)
+        elif row["cost"] == cents:
+            possible[month].append(row)
+
+    lines = [f"Checking {label(name)} · {fmt(cents)} {currency} monthly · all accounts",
+             "Name matches by month · transfers are excluded from spending"]
+    counts = Counter(r["category"] for m in months if m != now for r in named[m] if r["cost"] == cents)
+    if counts:
+        lines.insert(1, "Prior payments matching both name and amount · " +
+                     ", ".join(f"{category} {n}" for category, n in counts.most_common()))
+    for month in sorted(months, reverse=True):
+        rows = named[month]
+        exact = sum(r["cost"] == cents for r in rows)
+        note = f"{exact} at expected amount" if exact else "no exact match"
+        lines.append(f"{month} · {note}" + (f" · {len(rows)} by name" if rows else ""))
+        for r in sorted(rows, key=lambda row: row["cost"] != cents)[:3]:
+            lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {fmt(r['cost'])} · {r['category']}")
+    if older:
+        lines.append(f"Outside this period · {len(older)} name matches · {older[-1]} to {older[0]}")
+    if possible:
+        lines.append("Same amount, different label · verify the payee before correcting")
+        for month, rows in possible.items():
+            for r in rows[:2]:
+                lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {r['category']} · {label(r['description'])}")
+            if len(rows) > 2:
+                lines.append(f"{month} · {len(rows)-2} more · /entries {month} {currency}")
+    lines.append("Only imported entries checked. Missing matches can mean different labels or incomplete statements. "
+                 "Nothing changed. /category ID CATEGORY corrects a verified charge and can update related guesses.")
+    return "\n".join(lines)
 
 
 def category_request(text):

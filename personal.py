@@ -1466,7 +1466,21 @@ def finance_request(con, job, original, reference, question, personal_model, rel
     def scan(db, scope):
         return scan_vendors(job, db, scope, relay, personal_model, on_issue)
 
-    if filename := export_name(original):
+    intent, args = lorry.ledger_request(job["prompt"]) or (None, None)
+    if intent == "reset_help":
+        return ("Nothing deleted. /lorry reset immediately removes all entries and import records "
+                "across every account and currency. It keeps budgets, rules, backups and exports. "
+                "For one account, use /clearaccount CURRENCY ACCOUNT to preview removal.")
+    if intent == "payments":
+        return lorry.payment_report(con, *args)
+    if intent == "payment_help":
+        return "Tell me the payee and amount, for example “Lorry, I pay Alex Smith 34000 RUB every month”."
+    if intent == "scan_help":
+        return "Send /classify to review spending across all accounts. Nothing changed."
+    if intent == "scan":
+        words = ["/classify"]
+        reply = accountant(con, words, None, scan=scan)
+    elif filename := export_name(original):
         reply = send_export(con, job, filename, relay)
     elif words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
         reply = lorry.charge_preview(con, words)

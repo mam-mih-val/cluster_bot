@@ -196,6 +196,60 @@ class AgentRequests(unittest.TestCase):
                            VALUES(?,?,'USD','test','ABC Market',?,'other')""",
                            [(1,"2020-01-01",-1234),(2,"2020-02-01",-3456)])
 
+    def test_ledger_clear_is_guidance_only(self):
+        self.seed()
+        for text in ("Lorry, clear all the entries in the ledger", "/lorry clear", "/lorry reset?"):
+            prompt, reply = self.ingest(text)
+            self.assertIsNone(reply)
+            result = self.process(prompt)["reply"]
+            self.assertIn("Nothing deleted", result)
+            self.assertIn("/lorry reset", result)
+        with closing(personal.database()) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
+        self.model.assert_not_called()
+
+    def test_explicit_scan_intent(self):
+        self.seed()
+        with patch.object(personal, "scan_vendors", return_value="Reviewed all vendors") as scan:
+            answer = self.process("Lorry, classify my spendings")
+            self.assertIn("Reviewed all vendors", answer["reply"])
+            self.assertEqual(answer["charge_id"], 2)
+            self.process("Lorry, classify my expenses?")
+            self.process("Lorry, don't classify my spendings")
+            self.process("Lorry, how do I classify my purchases?")
+            scan.assert_called_once()
+
+    def test_check_monthly_payment(self):
+        from datetime import date
+        with closing(personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
+                VALUES(?,?,'RUB',?,?,?,?)""", [
+                (1,"2026-07-03","bank","Перевод для В. Анна Петровна",-3400000,"housing"),
+                (2,"2026-08-03","bank","Перевод для В. Анна Петровна",-3400000,"housing"),
+                (3,"2026-09-04","second","В Анна Петровна",-3400000,"transfer"),
+                (4,"2026-10-08","second","Different payee",-3400000,"other"),
+                (5,"2026-11-08","second","В. АННА ПЕТРОВНА",-150000,"other"),
+                (6,"2026-04-05","bank","Coffee",-123,"dining"),
+                (7,"2026-06-01","bank","Coffee",-123,"dining"),
+                (8,"2026-03-01","bank","В. Анна Петровна",-3400000,"housing")])
+            before = list(db.iterdump())
+        with patch.object(worker.lorry, "date") as clock:
+            clock.today.return_value = date(2026,12,30)
+            clock.fromisoformat = date.fromisoformat
+            text = "Lorry, please check once again, because I pay В. Анна Петровна 34,000 every month"
+            answer = self.process(text)["reply"]
+            self.assertIn("housing 2, transfer 1", answer)
+            self.assertIn("2026-12 · no exact match", answer)
+            self.assertIn("#3 · 2026-09-04 · second · 34,000.00 · transfer", answer)
+            self.assertIn("#2 · 2026-08-03 · bank · 34,000.00 · housing", answer)
+            self.assertIn("2026-11 · no exact match", answer)
+            self.assertIn("Outside this period · 1", answer)
+            self.assertLess(answer.index("Same amount"), answer.index("#4 ·"))
+            self.assertNotIn("Combined budget", answer)
+        with closing(personal.database()) as db:
+            self.assertEqual(before, list(db.iterdump()))
+        self.model.assert_not_called()
+
     def test_question_cannot_create_merchant_rule(self):
         self.seed()
         for text in ["#1 is groceries?", "classify #1 as groceries?", "maybe #1 is groceries",

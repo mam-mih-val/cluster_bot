@@ -544,7 +544,8 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
-        if lorry.category_request(phrase):
+        intent = lorry.ledger_request(prompt)
+        if (intent and (voice or intent[0] in {"payments", "scan", "scan_help"})) or lorry.category_request(phrase):
             return "Lorry", prompt
         spending = lorry.spending_request(phrase)
         if spending:
@@ -1000,6 +1001,8 @@ def agent_request(original, voice, routed, job_id, reference=None):
     if not addressed and (original.startswith("/") or routed.startswith("/")):
         return None
     phrase = routing.phrase(text)
+    if voice == "Lorry" and lorry.ledger_request(routed):
+        return None
     if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
                     r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):
         return capabilities(voice)
