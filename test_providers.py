@@ -77,3 +77,30 @@ class ProviderTests(unittest.TestCase):
         self.cmd("/classify", disagree)
         self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
                          ["other", "health", "groceries"])
+
+    def test_isolate_invalid_vendor_and_resume(self):
+        self.upload(["Sunflower North", "Sunflower South", "Sunflower West"])
+
+        def partial(prompt, items, schema):
+            if any("south" in item["name"] for item in items):
+                return '{"results":[]}'
+            return self.model(prompt, items, schema)
+
+        report = self.cmd("/classify", partial)
+        self.assertIn("2 purchases classified by Ollama", report)
+        self.assertIn("Retry /classify", report)
+        self.assertIn("1 purchases classified by Ollama", self.cmd("/classify", self.model))
+
+    def test_timeout_diagnostic(self):
+        import worker
+        self.upload(["Sunflower North"])
+        with (patch.object(worker, "relay", return_value={"accepted": True}),
+              patch.object(worker, "URL", "http://localhost:7777"),
+              patch.object(worker, "MODEL", "local"),
+              patch.object(worker.urllib.request, "build_opener") as client):
+            client.return_value.open.side_effect = TimeoutError()
+            report = worker.scan_vendors({"id": 1, "lease": "a"}, self.con, None)
+            self.assertIn("Ollama timed out", report)
+            client.return_value.open.assert_called_once()
+            request = client.return_value.open.call_args.args[0]
+            self.assertFalse(json.loads(request.data)["think"])

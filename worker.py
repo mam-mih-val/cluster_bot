@@ -784,12 +784,17 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def personal_model(system, data, structured, *, think=None):
+def personal_model(system, data, structured, *, think=None, strict=False):
+    def failure(reason):
+        if strict:
+            raise providers.ModelError(reason)
+        return ""
+
     # Private prompts have no tool access, proxies or HTTP redirects.
     if MODEL.lower().endswith((":cloud", "-cloud")):
-        return ""
+        return failure("Lorry requires a local model and loopback Ollama URL.")
     if not re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", URL):
-        return ""
+        return failure("Lorry requires a local model and loopback Ollama URL.")
     think = PERSONAL_THINKING if think is None else think
     payload = {"model": MODEL, "stream": False, "think": think,
                "options": {"temperature": 0, "num_predict": 512},
@@ -807,9 +812,17 @@ def personal_model(system, data, structured, *, think=None):
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         with client.open(request, timeout=90 if think else 60) as response:
             result = json.load(response)["message"]["content"]
-        return result.strip() if isinstance(result, str) else ""
-    except (OSError, ValueError, TypeError, KeyError, HTTPException):
-        return ""
+        if isinstance(result, str) and result.strip():
+            return result.strip()
+        return failure("Ollama returned empty content.")
+    except urllib.error.HTTPError as exc:
+        return failure(f"Ollama returned HTTP {exc.code}. Check /ollama and the configured model.")
+    except (OSError, HTTPException) as exc:
+        if isinstance(getattr(exc, "reason", exc), TimeoutError):
+            return failure("Ollama timed out.")
+        return failure("Cannot reach Ollama. Check /ollama.")
+    except (ValueError, TypeError, KeyError):
+        return failure("Invalid Ollama API response.")
 
 
 # Each key maps to a fixed handler. Model responses cannot supply command text,
@@ -1160,7 +1173,10 @@ def scan_vendors(job, con, scope):
                                       "reply": signed("Lorry", status)})["accepted"]
         except (OSError, ValueError, KeyError, HTTPException):
             return False
-    return providers.scan(con, personal_model, progress, scope)
+    def classify(prompt, items, schema):
+        return personal_model(prompt, items, schema, think=False, strict=True)
+
+    return providers.scan(con, classify, progress, scope)
 
 
 # Keep only read references in memory. A late slow reply must not displace
