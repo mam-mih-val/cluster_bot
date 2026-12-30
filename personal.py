@@ -22,6 +22,8 @@ import time
 import zipfile
 
 import lorry
+import planning
+import routing
 import providers
 from lorry import RULES, fmt
 
@@ -120,6 +122,8 @@ def database():
         CREATE TABLE IF NOT EXISTS ledger_resets(job_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
             PRIMARY KEY(month,currency));
+        CREATE TABLE IF NOT EXISTS spending_plans(currency TEXT, month TEXT, category TEXT,
+            recurring INTEGER, cents INTEGER, PRIMARY KEY(currency,month,category,recurring));
         CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);
         CREATE TABLE IF NOT EXISTS merchant_rules(currency TEXT, account TEXT, merchant TEXT,
             category TEXT, kind TEXT, PRIMARY KEY(currency,account,merchant));
@@ -688,7 +692,11 @@ def write_ledger(con, output):
         income[month, currency] += credit
         spent[month, currency] += debit
     monthly = []
+    for cur, month in con.execute("SELECT currency,month FROM spending_plans WHERE category='total'"):
+        income[month, cur] += 0
     for key in sorted(income.keys() | limits.keys(), reverse=True):
+        if key not in limits and (cap := planning.limit(con, key[1], key[0])):
+            limits[key] = cap[0]
         left = limits[key] - spent[key] if key in limits else None
         monthly.append((*key, income[key], spent[key], income[key]-spent[key], limits.get(key), left))
     sheet("Monthly budget", ["Month", "Currency", "Income", "Spending", "Net", "Limit", "Remaining"],
@@ -1181,7 +1189,7 @@ def summary(con, month, currency, compact=False):
         else:
             spending -= n
             groups[row["category"]] -= n
-    budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (month, currency)).fetchone()
+    budget = planning.limit(con, currency, month)
     if compact:
         status = ""
         if budget:
@@ -1291,7 +1299,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
     if cmd == "/recurring" and len(parts) <= 1:
         return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
     if cmd == "/forecast":
-        currencies = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
+        currencies = planning.currencies(con)
         if not currencies:
             return "Send /lorry and upload a statement first."
         if not parts and len(currencies) == 1:
@@ -1466,6 +1474,11 @@ def finance_request(con, job, original, reference, question, personal_model, rel
     def scan(db, scope):
         return scan_vendors(job, db, scope, relay, personal_model, on_issue)
 
+    if plan := planning.parse(job["prompt"]):
+        # A model-selected read or a rewritten follow-up must never become a write.
+        if plan.action != "show" and planning.parse(routing.address(original)[1]) != plan:
+            return planning.HELP
+        return planning.handle(con, plan)
     intent, args = lorry.ledger_request(job["prompt"]) or (None, None)
     if intent == "reset_help":
         return ("Nothing deleted. /lorry reset immediately removes all entries and import records "

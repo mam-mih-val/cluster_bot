@@ -22,6 +22,7 @@ import providers
 import monitor
 import production
 import personal
+import planning
 import secretary
 import routing
 
@@ -544,6 +545,8 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
+        if (plan := planning.parse(prompt)) and (voice or plan.action != "help"):
+            return "Lorry", prompt
         intent = lorry.ledger_request(prompt)
         if (intent and (voice or intent[0] in {"payments", "scan", "scan_help"})) or lorry.category_request(phrase):
             return "Lorry", prompt
@@ -921,7 +924,7 @@ AGENT_ACTIONS = {
     "Jane": "Check Gmail for task suggestions, search mail, manage tasks and reminders. "
             "Only /schedule confirms a calendar entry.",
     "Lorry": "Import Excel or PDF statements, review monthly entries, classify spending, "
-             "track transfers, review vendors with /vendors and set budgets. Send /lorry to start an upload.",
+             "track transfers, review vendors with /vendors and set budgets. Try “plan 40000 RUB for housing” or “show my plan”. Send /lorry to start an upload.",
 }
 
 
@@ -1001,7 +1004,7 @@ def agent_request(original, voice, routed, job_id, reference=None):
     if not addressed and (original.startswith("/") or routed.startswith("/")):
         return None
     phrase = routing.phrase(text)
-    if voice == "Lorry" and lorry.ledger_request(routed):
+    if voice == "Lorry" and (lorry.ledger_request(routed) or planning.parse(routed)):
         return None
     if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
                     r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):

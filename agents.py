@@ -27,7 +27,7 @@ ROOT = Path.home() / ".local/share/ornith"
 RUN = Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "ornith"
 JANE = {"tasks", "reminders", "mail_seen", "mail_threads", "mail_retry"}
 LORRY = {"entries", "imports", "import_entries", "account_key", "account_numbers", "ledger_cleanup",
-         "ledger_resets", "budgets", "needs", "merchant_rules", "provider_cache", "entry_sources",
+         "ledger_resets", "budgets", "spending_plans", "needs", "merchant_rules", "provider_cache", "entry_sources",
          "transfer_pairs", "finance_chat", "statement_layouts"}
 
 

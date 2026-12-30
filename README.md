@@ -756,6 +756,22 @@ keeps individual corrections, learned corrections, saved vendor rules, transfers
 and incoming money. It reports how many purchases changed. New imports use
 these mappings automatically.
 
+Lorry saves spending plans locally in SQLite. Set an overall limit and
+targets for individual spending categories with messages like these.
+
+- “Lorry, set my monthly budget to 200,000 RUB”
+- “Lorry, plan 40k RUB for housing”
+- “Lorry, change my housing budget to 42,000 RUB for next month”
+- “Lorry, show my plan for next month”
+- “Lorry, remove my housing plan for next month”
+
+Amounts repeat monthly from the current month unless you specify “this
+month”, “next month” or a month like “2027-01”. Removing a month-specific
+override restores the recurring amount. Omit the month to remove the
+recurring target. Use “Lorry, show my plan” to compare saved amounts with
+recorded spending. Forecasts reserve the unspent part of each target
+in place of that category’s historical estimate. Plans never create charges.
+
 | Names or transaction details | Category | Default |
 | --- | --- | --- |
 | Lavka, VkusVill, VV, Diksy, Diksi, Dixy, Magnit, Pyatyorochka, Perekrestok | groceries | essential |

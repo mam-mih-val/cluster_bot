@@ -459,12 +459,18 @@ def remember_charge(con, entry, category, kind):
 
 
 def monthly(con, currency, now=None, limit=6, compact=False):
+    import planning
     now = now or date.today().isoformat()[:7]
+    targets = planning.saved(con, currency, now)
+    targets.pop("total", None)
+    budget = planning.limit(con, currency, now)
     history = con.execute("""SELECT substr(day,1,7) AS month,
         sum(CASE WHEN cents>0 AND category!='refund' THEN cents ELSE 0 END)
         FROM entries WHERE currency=? AND category!='transfer' AND substr(day,1,7)<?
         GROUP BY month ORDER BY month DESC LIMIT ?""", (currency, now, limit)).fetchall()
     if not history:
+        if targets or budget:
+            return planning.overview(con, currency, now)
         if compact:
             return ""
         return "I need a previous month of statements to estimate bills and free money."
@@ -476,7 +482,7 @@ def monthly(con, currency, now=None, limit=6, compact=False):
     income = (sum(r[1] for r in history) + n//2) // n
     prefs = dict(con.execute("SELECT category,essential FROM needs"))
     saved = merchant_rules(con, currency)
-    daily, paid = Counter(), Counter()
+    daily, paid, planned_paid = Counter(), Counter(), Counter()
     spent = bills = uncertain = 0
     details = []
 
@@ -495,6 +501,11 @@ def monthly(con, currency, now=None, limit=6, compact=False):
             this_month = row["day"][:7] == now
             if this_month:
                 spent += row["cost"]
+            # A saved category target replaces both recurring and everyday estimates.
+            if row["category"] in targets:
+                if this_month:
+                    planned_paid[row["category"]] += row["cost"]
+                continue
             if rule and row["source"] == "manual" and row["category"] != rule[0]:
                 # A one-off correction must not mark a different bill as paid.
                 everyday(row)
@@ -538,10 +549,13 @@ def monthly(con, currency, now=None, limit=6, compact=False):
 
     typical_needs = {k: (v + n//2)//n for k, v in daily.items()}
     reserved = sum(max(0, cost-paid[k]) for k, cost in typical_needs.items())
-    budget = con.execute("SELECT cents FROM budgets WHERE currency=? AND month=?", (currency, now)).fetchone()
+    planned_left = sum(max(0, amount - planned_paid[key]) for key, amount in targets.items())
     lines = [f"Forecast · {now} · {currency} · {n} past months ({oldest} to {newest})",
              f"Average income excluding refunds {fmt(income)} · Already spent {fmt(spent)}",
              f"Estimated bills still to cover {fmt(bills)}"]
+    if targets:
+        lines.append(f"Saved plan · still reserved {fmt(planned_left)} · " +
+                     ", ".join(f"{k} {fmt(v)}" for k, v in sorted(targets.items())))
     lines.extend(text for _, _, text in sorted(details)[:8])
     if len(details) > 8:
         lines.append(f"Plus {len(details)-8} more charges included in totals.")
@@ -556,13 +570,13 @@ def monthly(con, currency, now=None, limit=6, compact=False):
     if budget:
         base = min(income, budget[0]) if income else budget[0]
     if base:
-        left = base - spent - bills - reserved - uncertain
+        left = base - spent - bills - reserved - uncertain - planned_left
         heading = "Estimated free money" if income else "Room in budget (no income history)"
         conclusion = (heading if left >= 0 else "Estimated shortfall") + f" · {fmt(abs(left))} {currency}"
     else:
         conclusion = "No income history or spending limit. I can’t estimate free money yet."
     if compact:
-        return (f"{now} estimate · Spent {fmt(spent)} · Reserve {fmt(bills+uncertain)} for bills "
+        return (f"{now} estimate · Spent {fmt(spent)} · Reserve {fmt(bills+uncertain+planned_left)} for bills and plans "
                 f"and {fmt(reserved)} for necessities. {conclusion}")
     lines.append(conclusion)
     if not con.execute("SELECT 1 FROM entries WHERE currency=? AND substr(day,1,7)=? LIMIT 1",
@@ -905,7 +919,8 @@ def answer(con, question, job, ask):
 
 def analyse(con, question, q, job, ask, history, prefs):
     now = date.today().isoformat()[:7]
-    currencies = [r[0] for r in con.execute("SELECT currency FROM entries UNION SELECT currency FROM budgets")]
+    import planning
+    currencies = planning.currencies(con)
     if not currencies:
         return "Send Lorry, then upload a statement so I can calculate your budget."
     selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
@@ -947,7 +962,7 @@ def analyse(con, question, q, job, ask, history, prefs):
         months.append(now)
     months.reverse()
     n = len(months)
-    budget = con.execute("SELECT cents FROM budgets WHERE month=? AND currency=?", (now, cur)).fetchone()
+    budget = planning.limit(con, cur, now)
     count = con.execute("SELECT count(DISTINCT account) FROM entries WHERE currency=?", (cur,)).fetchone()[0]
     coverage = f"{count} accounts" if count != 1 else "1 account"
     lines = [f"{now} · {cur} · Combined budget · {coverage}",
@@ -955,6 +970,10 @@ def analyse(con, question, q, job, ask, history, prefs):
     if budget:
         left = budget[0] - spending[now]
         lines.append(f"Limit {fmt(budget[0])} · " + ("Remaining " if left >= 0 else "Over by ") + fmt(abs(left)))
+    plans = planning.saved(con, cur, now)
+    plans.pop("total", None)
+    if plans:
+        lines.append("Saved targets · " + ", ".join(f"{key} {fmt(value)}" for key, value in sorted(plans.items())))
     if not n:
         return "\n".join(lines + ["No spending history yet."])
     totals = Counter()
@@ -974,7 +993,7 @@ def analyse(con, question, q, job, ask, history, prefs):
         lines.append("Current month only. Too early for a historical estimate.")
     elif spent:
         target = min(spent, earned) if earned else spent
-        lines.append(f"Estimated monthly budget {fmt(mean(target))} based on recorded spending"
+        lines.append(("Historical comparison only · " if budget else "") + f"Estimated monthly budget {fmt(mean(target))} based on recorded spending"
                      + (" capped at income." if earned else ". No income recorded."))
     lines.append("Category averages include recorded months with zero charges.")
     needs = {k for k in totals if essential_preference(prefs, k, k in DEFAULT_NEEDS)}
