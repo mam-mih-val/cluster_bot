@@ -633,6 +633,10 @@ def ledger_request(text):
         return "reset_help", None
 
     # Preserve the full name and amount even in a conversational correction.
+    due = re.search(r" (?:on|around|near) (?:the )?([0-9]{1,2})(?:st|nd|rd|th)?"
+                    r"(?: of (?:each|every|the) month| every month| monthly)?$", q)
+    if due:
+        q = q[:due.start()]
     amount = r"([0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:[.]([0-9]{2}))?"
     match = re.fullmatch(
         r"(?:(?:check|double[- ]check|recheck)(?: (?:once )?again)?[, ]+(?:because |as )?)?"
@@ -642,12 +646,39 @@ def ledger_request(text):
         name, integer, fraction, currency = match.groups()
         cents = int(integer.replace(",", "").replace(" ", "")) * 100 + int(fraction or 0)
         if cents and re.search(r"[^\W\d_]{2}", name):
-            return "payments", (name, cents, "RUB" if "₽" in q else (currency or "").upper())
+            if due and not 1 <= int(due[1]) <= 31:
+                return "payment_help", None
+            return "payments", (name, cents, "RUB" if "₽" in q else (currency or "").upper(),
+                                int(due[1]) if due else None)
     if re.fullmatch(r"(?:check|double[- ]check|recheck)(?: (?:once )?again)?", q):
         return "payment_help", None
 
 
-def payment_report(con, name, cents, currency):
+def payment_distance(day, due):
+    """Closest monthly due date, including early or late month-boundary postings."""
+    first = day.replace(day=1)
+    following = (first + timedelta(days=32)).replace(day=1)
+    previous = first - timedelta(days=1)
+    return min(abs((day - m.replace(day=min(due, monthrange(m.year, m.month)[1]))).days)
+               for m in (previous, first, following))
+
+
+def usual_payment_day(days):
+    # One vote per month. Require a majority of months to agree within three days.
+    months = {(d.year, d.month) for d in days}
+    if len(months) < 2:
+        return None
+    def score(due):
+        distances = defaultdict(list)
+        for day in days:
+            distances[day.year, day.month].append(payment_distance(day, due))
+        best = [min(values) for values in distances.values()]
+        return sum(n <= 3 for n in best), -sum(best)
+    due = max(sorted({d.day for d in days}), key=score)
+    return due if score(due)[0] * 2 > len(months) else None
+
+
+def payment_report(con, name, cents, currency, due=None):
     """Audit debits, including excluded transfers. Never infer a payee from an amount."""
     currencies = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
     if not currencies:
@@ -671,11 +702,16 @@ def payment_report(con, name, cents, currency):
         recent = (date.fromisoformat(recent + "-01") - timedelta(days=1)).isoformat()[:7]
     named, possible = defaultdict(list), defaultdict(list)
     older = []
+    history = []
+    tolerance = cents // 10
     for row in con.execute("""SELECT id,day,account,description,-cents AS cost,category FROM entries
             WHERE currency=? AND cents<0 ORDER BY day DESC,id DESC""", (currency,)):
         month = row["day"][:7]
         same_name = needle in " " + tokens(row["description"]) + " "
-        if month not in months and recent <= month <= now and (same_name or row["cost"] == cents):
+        near = abs(row["cost"] - cents) <= tolerance
+        if same_name and near and month < now and len(history) < 60:
+            history.append(date.fromisoformat(row["day"]))
+        if month not in months and recent <= month <= now and (same_name or near):
             months.append(month)
         if month not in months:
             if same_name:
@@ -683,11 +719,30 @@ def payment_report(con, name, cents, currency):
             continue
         if same_name:
             named[month].append(row)
-        elif row["cost"] == cents:
+        elif near:
             possible[month].append(row)
 
+    supplied = due is not None
+    if not supplied:
+        due = usual_payment_day(history)
+
+    def rank(row):
+        delta = abs(row["cost"] - cents)
+        distance = payment_distance(date.fromisoformat(row["day"]), due) if due else 0
+        return delta > tolerance, distance > 3, delta, distance
+
+    def timing(row):
+        if not due:
+            return ""
+        distance = payment_distance(date.fromisoformat(row["day"]), due)
+        return " · on date" if not distance else f" · {distance}d off"
+
     lines = [f"Checking {label(name)} · {fmt(cents)} {currency} monthly · all accounts",
-             "Name matches by month · transfers are excluded from spending"]
+             f"±10% · {fmt(cents-tolerance)}–{fmt(cents+tolerance)} {currency}"]
+    if due:
+        source = "specified" if supplied else "estimated from past payments"
+        lines.append(f"Day {due} ±3 days · {source}")
+    lines.append("Name matches by month · transfers are excluded from spending")
     counts = Counter(r["category"] for m in months if m != now for r in named[m] if r["cost"] == cents)
     if counts:
         lines.insert(1, "Prior payments matching both name and amount · " +
@@ -697,15 +752,16 @@ def payment_report(con, name, cents, currency):
         exact = sum(r["cost"] == cents for r in rows)
         note = f"{exact} at expected amount" if exact else "no exact match"
         lines.append(f"{month} · {note}" + (f" · {len(rows)} by name" if rows else ""))
-        for r in sorted(rows, key=lambda row: row["cost"] != cents)[:3]:
-            lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {fmt(r['cost'])} · {r['category']}")
+        for r in sorted(rows, key=rank)[:3]:
+            lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {fmt(r['cost'])} · {r['category']}{timing(r)}")
     if older:
         lines.append(f"Outside this period · {len(older)} name matches · {older[-1]} to {older[0]}")
     if possible:
-        lines.append("Same amount, different label · verify the payee before correcting")
+        lines.append("Same amount or within 10%, different label · verify the payee")
         for month, rows in possible.items():
-            for r in rows[:2]:
-                lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {r['category']} · {label(r['description'])}")
+            for r in sorted(rows, key=rank)[:2]:
+                lines.append(f"#{r['id']} · {r['day']} · {r['account']} · {fmt(r['cost'])} · "
+                             f"{r['category']}{timing(r)} · {label(r['description'])}")
             if len(rows) > 2:
                 lines.append(f"{month} · {len(rows)-2} more · /entries {month} {currency}")
     lines.append("Only imported entries checked. Missing matches can mean different labels or incomplete statements. "

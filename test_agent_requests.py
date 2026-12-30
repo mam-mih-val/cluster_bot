@@ -250,6 +250,42 @@ class AgentRequests(unittest.TestCase):
             self.assertEqual(before, list(db.iterdump()))
         self.model.assert_not_called()
 
+    def test_payment_amount_and_date_ranking(self):
+        from datetime import date
+        with closing(personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
+                              VALUES(?,?,'RUB','bank',?,?,'other')""", [
+                (1,"2026-07-03","Alex Smith",-3400000),
+                (2,"2026-08-04","Alex Smith",-3350000),
+                (3,"2026-09-25","Unrelated",-3400000),
+                (4,"2026-09-06","Upper limit",-3740000),
+                (5,"2026-09-03","Lower limit",-3060000),
+                (6,"2026-09-03","Too high",-3740001),
+                (7,"2026-09-03","Too low",-3059999)])
+        with patch.object(worker.lorry, "date", wraps=date) as clock:
+            clock.today.return_value = date(2026,10,1)
+            prompt = "Lorry, I pay Alex Smith 34,000 RUB every month"
+            result = self.process(prompt)["reply"]
+            self.assertIn("Day 3 ±3 days · estimated", result)
+            self.assertIn("30,600.00–37,400.00", result)
+            self.assertIn("#4 ·", result)
+            self.assertIn("#5 ·", result)
+            for key in ("#3 ·", "#6 ·", "#7 ·"):
+                self.assertNotIn(key, result)
+            explicit = self.process(prompt + " around the 25th")["reply"]
+            self.assertIn("Day 25 ±3 days · specified", explicit)
+            self.assertIn("#3 ·", explicit)
+        self.model.assert_not_called()
+
+    def test_due_date_boundaries(self):
+        from datetime import date
+        distance = worker.lorry.payment_distance
+        self.assertEqual(distance(date(2026,1,1), 31), 1)
+        self.assertEqual(distance(date(2024,2,29), 31), 0)
+        self.assertEqual(distance(date(2026,2,28), 31), 0)
+        self.assertIsNone(worker.lorry.usual_payment_day([date(2026,2,3), date(2026,3,20)]))
+        self.assertIsNone(worker.lorry.usual_payment_day([date(2026,2,3), date(2026,2,4)]))
+
     def test_question_cannot_create_merchant_rule(self):
         self.seed()
         for text in ["#1 is groceries?", "classify #1 as groceries?", "maybe #1 is groceries",

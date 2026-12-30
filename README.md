@@ -744,8 +744,12 @@ show reset instructions without deleting anything.
 To investigate a missing recurring payment, say “Lorry, I pay Alex Smith
 34,000 RUB every month”. Lorry checks imported debits across accounts,
 including transfers, for the current month and six prior recorded budget
-months. It lists name matches separately from other payments of the same
-amount. It never adds missing payments or changes categories during a check.
+months. Add “around the 3rd” to specify a monthly due date. Otherwise Lorry
+estimates the day from past name matches within 10% of the amount when
+at least two months and a majority agree within three days. Lorry lists
+name matches at any amount separately from other labels within ±10%.
+Within each month it favors payments within three days of the due date,
+then closer amounts. A due date beyond month end uses the last day. It never adds missing payments or changes categories during a check.
 Use `/category ID housing` only for a verified individual expense.
 The bot also accepts `\classify`. No statement upload is needed. The refresh
 keeps individual corrections, learned corrections, saved vendor rules, transfers
