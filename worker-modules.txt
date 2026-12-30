@@ -10,3 +10,5 @@ agents.py
 planning.py
 reasoning.py
 investigation.py
+capabilities.py
+conversation.py

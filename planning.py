@@ -8,7 +8,8 @@ import lorry
 
 HELP = ("Nothing changed. Try “Lorry, plan 40000 RUB for housing”, "
         "“Lorry, set my budget to 200000 RUB for this month” or “Lorry, show my plan”.")
-AMOUNT = r"(?P<amount>(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:\.[0-9]{1,2})?k?)(?: (?P<cur>[a-z]{3}|₽))?"
+NUMBER = r"(?P<amount>(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:\.[0-9]{1,2})?k?)"
+AMOUNT = NUMBER + r"(?: (?P<cur>[a-z]{3}|₽))?"
 CATEGORY = r"(?P<category>public transport|[a-z]+)"
 PERIOD = r"(?: (?:for |in )?((?:this|next) month|[0-9]{4}-(?:0[1-9]|1[0-2])|monthly|every month|per month))$"
 
@@ -114,6 +115,9 @@ def handle(con, req, today=None):
     if req.action == "help":
         return HELP
     available = currencies(con)
+    if req.action == "show" and not req.currency and len(available) > 1:
+        # A read can present separate plans. Never choose a write currency this way.
+        return "\n\n".join(handle(con, Request("show", cur, period=req.period), today) for cur in available)
     currency = req.currency or (available[0] if len(available) == 1 else "")
     if not currency or (available and currency not in available):
         return "Nothing changed. Specify one currency after the amount or plan. " + ", ".join(available)
@@ -147,30 +151,49 @@ def handle(con, req, today=None):
 
 
 def rent_declaration(text):
-    """Bind the amount to an affirmative first-person statement, never to model text."""
-    q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!")
-    frequency = r"(?:each month|every month|monthly|a month|per month)"
-    purpose = r"(?:for|on) (?:my )?(?:rent|housing)"
-    for pattern in (
-        r"i (?:pay|spend) " + AMOUNT + rf" (?:{frequency} {purpose}|{purpose} {frequency})",
-        r"my (?:rent is|rent costs me) " + AMOUNT + " " + frequency,
-        r"my monthly rent is " + AMOUNT,
-    ):
-        if match := re.fullmatch(pattern, q):
-            # Use the same decimal conversion and range checks as explicit plans.
-            amount = match["amount"] + (" " + match["cur"] if match["cur"] else "")
-            request = parse(f"plan {amount} for housing")
-            if request and request.action == "set":
-                return request
+    """Restrict automatic saves to a single, unqualified owner declaration.
+
+    Other statements can still produce a proposal requiring owner confirmation.
+    """
+    q = " ".join(text.strip().rstrip(".!").split())
+    amounts = list(re.finditer(r"(?<![\w.+-])" + NUMBER + r"(?![\w.])", q, re.I))
+    if len(amounts) != 1:
+        return None
+    amount = amounts[0]
+    rest = q[:amount.start()] + " " + q[amount.end():]
+    words = rest.casefold().replace(",", " ").split()
+    # Inverted questions can arrive without punctuation, especially in dictated text.
+    if not words or words[0] in {"is", "pay", "spend"}:
+        return None
+    allowed = set("i my me pay spend rent housing cost costs is each every monthly per a month for on in".split())
+    extra = [word for word in words if word not in allowed]
+    # Never interpret a stray word such as "not", "may" or "was" as currency.
+    if extra and (len(extra) != 1 or extra[0] not in {
+            "rub", "₽", "usd", "eur", "gbp", "cad", "aud", "jpy", "cny", "chf", "inr", "kzt", "gel", "aed"}
+            or not q[amount.end():].strip().casefold().startswith(extra[0])):
+        return None
+    tokens = set(words)
+    recurring = "monthly" in tokens or ("month" in tokens and {"each", "every", "per", "a"} & tokens)
+    if not (recurring and {"rent", "housing"} & tokens and {"i", "my", "me"} & tokens
+            and {"pay", "spend", "costs", "is"} & tokens):
+        return None
+    value = amount["amount"] + (" " + extra[0] if extra else "")
+    request = parse(f"plan {value} for housing")
+    if request and request.action == "set":
+        return request
 
 
-def rent_check(con, request, *, save, today=None):
+def rent_check(con, request, *, save, today=None, job_id=None):
     """Audit recent payments, then atomically add a missing recurring target."""
     today = today or date.today()
     month = today.isoformat()[:7]
     with con:
         if save:
             con.execute("BEGIN IMMEDIATE")
+            if job_id is not None:
+                prior_result = con.execute("SELECT receipt FROM plan_receipts WHERE message=?", (job_id,)).fetchone()
+                if prior_result:
+                    return prior_result[0]
         available = currencies(con)
         cur = request.currency or (available[0] if len(available) == 1 else "")
         if not cur or (available and cur not in available):
@@ -194,6 +217,8 @@ def rent_check(con, request, *, save, today=None):
         current = prior[0] if prior else 0
         if not save:
             receipt = "No plan changes."
+            if current:
+                receipt += f" Existing recurring housing target: {lorry.fmt(current)} {cur}."
         elif current == request.cents:
             receipt = f"Already planned · {amount} monthly for housing."
         elif current:
@@ -207,6 +232,8 @@ def rent_check(con, request, *, save, today=None):
             AND recurring=0 AND month=?""", (cur, month)).fetchone()
         if override:
             receipt += f" This month's override still applies ({lorry.fmt(override[0])} {cur})."
+        if save and job_id is not None:
+            con.execute("INSERT INTO plan_receipts VALUES(?,?)", (job_id, receipt))
     return "\n".join([receipt, *evidence])
 
 

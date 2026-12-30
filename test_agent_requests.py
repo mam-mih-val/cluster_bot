@@ -36,7 +36,6 @@ class AgentRequests(unittest.TestCase):
         relay.initialize()
         self.uid = 0
         self.request_id = 0
-        self.enterContext(patch.object(worker, "_recent", {}))
 
     def process(self, text):
         self.send.reset_mock()
@@ -138,7 +137,7 @@ class AgentRequests(unittest.TestCase):
         self.pending("Jane", "chat")
         self.ingest("Show my jobs")
         worker.process(asyncio.run(relay.poll("Bearer probe")))
-        worker.cluster_read.assert_called_once_with("jobs")
+        worker.cluster_read.assert_called_once_with("jobs", page=1)
         self.assertIn("fake queue", self.send.call_args.args[1]["reply"])
         self.assertEqual(self.model.call_args.args[1]["observations"], {"jobs": "fake queue"})
 
@@ -147,6 +146,24 @@ class AgentRequests(unittest.TestCase):
             db.execute("INSERT INTO statement_wait VALUES(7,NULL,'example',?)", (int(time.time())+600,))
         self.assertEqual(self.ingest("Jane, show my tasks"), ("Jane, show my tasks", None))
         self.assertEqual(self.ingest("RUB checking")[0], "/statement RUB checking existing")
+
+    def test_currency_answer_is_bound_to_live_relay_question(self):
+        self.seed()
+        with closing(personal.database()) as db, db:
+            db.execute("INSERT INTO budgets VALUES('2020-01', 'RUB', 50000)")
+        self.ingest("Lorry, my rent is 34k a month")
+        auth = "Bearer probe"
+        worker.process(asyncio.run(relay.poll(auth)))
+        result = self.send.call_args.args[1]
+        self.assertEqual(result["follow"], "Lorry chat")
+        asyncio.run(relay.result(relay.Result(**result), auth))
+        asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 9}), 7, 1, result["reply"], None, None))
+        self.ingest("RUB")
+        continuation = asyncio.run(relay.poll(auth))
+        self.assertEqual(continuation["chat_hint"], "Lorry")
+        self.model.side_effect = ['{"tool":"record_rent","summary":""}', ""]
+        worker.process(continuation)
+        self.assertIn("Saved 34,000.00 RUB", self.send.call_args.args[1]["reply"])
 
     def test_intervening_status_keeps_explicit_reply(self):
         self.ingest("/build")
@@ -164,7 +181,7 @@ class AgentRequests(unittest.TestCase):
         with patch.object(secretary, "api", return_value={"organizer":{"displayName":"Sam"}}) as api:
             self.assertIn("Sam", self.process("Jane, who organized that?")["reply"])
             self.assertEqual(api.call_args.args[0], secretary.EVENTS + "/e")
-            with patch.object(worker.time, "monotonic", return_value=time.monotonic()+1900):
+            with patch.object(worker.time, "time", return_value=time.time()+1900):
                 self.assertIn("Which event", self.process("Jane, who organized that?")["reply"])
             self.assertEqual(api.call_count, 1)
         self.model.assert_called_once()
@@ -184,7 +201,8 @@ class AgentRequests(unittest.TestCase):
             with patch.object(secretary, "api", return_value={"messages":[]}) as mail:
                 self.assertIn("Sam", self.process(text)["reply"])
                 self.assertIn('from:"Sam"', mail.call_args.args[1]["q"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_count, 2)
+        self.assertIn("Sam", self.model.call_args.args[1]["observations"]["mail_review"])
 
     def test_model_mail_selection_preserves_filter(self):
         self.model.side_effect = ['{"agent":"Jane"}', '{"tool":"mail_review","summary":""}',
@@ -332,7 +350,7 @@ class AgentRequests(unittest.TestCase):
         worker.process({**read, "independent": True})
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
         self.assertFalse(worker.FILE.exists())
-        self.model.assert_not_called()
+        self.assertIn("flo_status", self.model.call_args.args[1]["observations"])
 
     def test_read_cannot_skip_queued_write(self):
         for text in ["/mail", "/schedule 1", "/jobs"]:
@@ -434,7 +452,8 @@ class AgentRequests(unittest.TestCase):
             self.assertIn("Project review", reply)
             self.assertEqual(api.call_args.args[1]["format"], "metadata")
             self.assertEqual(api.call_args.args[1]["metadataHeaders"], ["From","Subject"])
-        self.model.assert_not_called()
+        self.model.assert_called_once()
+        self.assertIn("Project review", self.model.call_args.args[1]["observations"]["mail_review"])
 
     def test_explicit_status_keeps_target_for_followup(self):
         self.record_run()

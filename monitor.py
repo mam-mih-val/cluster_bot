@@ -207,6 +207,12 @@ class RequestMetrics:
         self.errors = deque(maxlen=5)
         self.recent = deque(maxlen=50)
 
+    def tool(self, name, start, outcome):
+        # Only static capability names and timings. Never arguments or results.
+        record = self.active.get()
+        if record is not None:
+            record.setdefault("checks", []).append((name, round((time.monotonic()-start)*1000), outcome))
+
     def issue(self, code):
         record = self.active.get()
         if record is not None and not record["issue"]:

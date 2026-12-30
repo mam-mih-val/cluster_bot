@@ -18,7 +18,6 @@ class IsolatedWorker(unittest.TestCase):
         self.enterContext(patch.object(worker, "FILE", root / "history.json"))
         self.enterContext(patch.object(worker.personal, "DB", root / "personal.db"))
         self.enterContext(patch.object(production, "DB", root / "cluster.db"))
-        self.enterContext(patch.object(worker, "_recent", {}))
 
 
 class Voices(IsolatedWorker):
@@ -215,7 +214,7 @@ class AgentRouting(IsolatedWorker):
               patch.object(worker,"cluster_read",return_value="live queue") as read,
               patch.object(worker,"relay",return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
-            read.assert_called_once_with("jobs")
+            read.assert_called_once_with("jobs", page=1)
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
             handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")

@@ -23,7 +23,7 @@ class Conversations(unittest.TestCase):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
         self.enterContext(patch.object(production, "DB", root / "runs.db"))
-        self.enterContext(patch.multiple(worker, FILE=root / "history.json", _recent={}, LIMIT=5))
+        self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5))
         self.send = self.enterContext(patch.object(worker, "relay", return_value={"accepted": True}))
         self.model = self.enterContext(patch.object(worker, "personal_model"))
         self.db = self.enterContext(closing(personal.database()))
@@ -50,7 +50,7 @@ class Conversations(unittest.TestCase):
                              choose("finish", "I found two matching housing payments. Mind that budget."))
         self.assertIn("two matching", reply)
         self.assertIn("Saved 34,000.00 RUB monthly for housing", reply)
-        self.assertNotIn("context", self.model.call_args_list[0].args[1])
+        self.assertIn("2 distinct months", self.model.call_args_list[0].args[1]["observations"]["check_rent"])
         self.assertEqual(self.model.call_args.args[2]["properties"]["tool"]["enum"], ["finish"])
         self.assertIn("2 distinct months", self.model.call_args.args[1]["observations"]["record_rent"])
         self.assertEqual(planning.saved(self.db, "RUB", "2099-02"), {"housing": 3400000})
@@ -80,7 +80,7 @@ class Conversations(unittest.TestCase):
     def test_ambiguous_currency_and_monthly_override(self):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
-        self.assertIn("Which currency", self.process(self.prompt, choose("record_rent")))
+        self.assertIn("Which currency", self.process(self.prompt))
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
         planning.handle(self.db, planning.Request("set", "RUB", "housing", 4000000, "this month"))
         reply = self.process("Lorry, my rent is 34k RUB a month", choose("record_rent"), "")
@@ -88,22 +88,22 @@ class Conversations(unittest.TestCase):
         self.assertIn("override still applies", reply)
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {"housing": 4000000})
 
-    def test_action_is_bound_to_the_owner_and_cannot_follow_an_observation(self):
+    def test_only_an_owner_declaration_authorizes_an_action(self):
         for raw in ["", choose("record_rent", "unexpected"), '{"tool":"record_rent","summary":"","amount":5}']:
             self.assertIn("No plan changes", self.process(self.prompt, raw))
         for question in [self.prompt + "?", "Lorry, suppose I pay 34000 each month for rent",
                          "Lorry, could you check the account?"]:
-            reply = self.process(question, choose("record_rent"))
+            reply = self.process(question, choose("record_rent"), choose("record_rent"))
             self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
             self.assertNotIn("Saved", reply)
             self.assertNotIn("record_rent", self.model.call_args.args[2]["properties"]["tool"]["enum"])
-        self.process("Lorry, are these statements current?", choose("accounts"), choose("record_rent"))
+        self.process("Lorry, are these statements current?", choose("accounts"), choose("record_rent"), choose("record_rent"))
         self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
 
     def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
         self.process("Jane, help me prioritize", choose("clarify", "Is the physics seminar urgent?"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
-        worker._recent.clear()
+        self.assertIn("goal", worker.previous_read("Jane"))
         self.process("Jane, yes, it is", choose("chat", "Put the seminar first."))
         self.assertIn("physics", str(self.model.call_args.args[1]["context"]))
         self.process("Austin, tell me about Slurm", choose("chat", "It schedules jobs."))
@@ -117,7 +117,7 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, show my jobs", choose("jobs"))
+            self.process("Austin, show my jobs", choose("jobs"), choose("finish", "Partial queue."))
             read.assert_called_once()
             view = self.model.call_args.args[1]["observations"]["jobs"]
             self.assertLessEqual(len(view), 1500)
@@ -127,8 +127,8 @@ class Conversations(unittest.TestCase):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
             reply = self.process("Austin, anything still waiting?", choose("jobs"),
-                                 choose("job_123_4"), choose("finish", "123_4 has now started."))
+                                 json.dumps(dict(tool="job", summary="", arguments={"job_id":"123_4"})), choose("finish", "123_4 has now started."))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])
-            self.assertIn("job_123_4", self.model.call_args_list[1].args[1]["tools"])
+            self.assertIn("123_4", str(self.model.call_args_list[1].args[1]["observations"]["jobs"]))

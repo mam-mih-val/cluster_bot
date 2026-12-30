@@ -28,7 +28,7 @@ RUN = Path(os.getenv("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")) / "ornith"
 JANE = {"tasks", "reminders", "mail_seen", "mail_threads", "mail_retry"}
 LORRY = {"entries", "imports", "import_entries", "account_key", "account_numbers", "ledger_cleanup",
          "ledger_resets", "budgets", "spending_plans", "needs", "merchant_rules", "provider_cache", "entry_sources",
-         "transfer_pairs", "finance_chat", "statement_layouts"}
+         "transfer_pairs", "finance_chat", "statement_layouts", "plan_receipts"}
 
 
 def migrate(root):
@@ -191,6 +191,18 @@ class Handler(BaseHTTPRequestHandler):
             if self.path != "/v1/job" or not 0 < size <= 262144:
                 return self.send_error(400)
             payload = json.loads(self.rfile.read(size))
+            if "consultation" in payload:
+                text, uid = payload["consultation"], payload["id"]
+                if (not isinstance(text, str) or not isinstance(uid, int)
+                        or self.server.role not in routing.consultation_scope(text)):
+                    return self.send_error(400)
+                if not self.server.lock.acquire(blocking=False):
+                    return self.respond({"answer": "Busy. Try again shortly.", "verified": False})
+                try:
+                    with diagnostics.trace(self.server.role, uid, 0):
+                        return self.respond(worker.consult(self.server.role, text, uid))
+                finally:
+                    self.server.lock.release()
             if payload == {"briefing": True}:
                 if not self.server.lock.acquire(blocking=False):
                     return self.respond({"text": "Busy"})
@@ -265,6 +277,10 @@ def run(job, busy):
             diagnostics.issue("specialist_unavailable")
             raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc
 
+    def read_specialist(role, text, uid):
+        with diagnostics.specialist():
+            return request(role, {"consultation": text, "id": uid})
+
     prompt = routing.phrase(job["prompt"])
     if query := routing.diagnostics_request(job["prompt"]):
         worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=report(*query)))
@@ -273,7 +289,7 @@ def run(job, busy):
         worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
     else:
         with diagnostics.trace("Ornith", job["id"], job.get("queue_seconds", 0)):
-            worker.process(job, dispatch=dispatch)
+            worker.process(job, dispatch=dispatch, read_specialist=read_specialist)
 
 
 def coordinate():

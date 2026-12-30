@@ -1,0 +1,98 @@
+"""Opt-in local model evaluation. Use synthetic records and a temporary worker home."""
+from contextlib import closing, ExitStack
+from datetime import date, timedelta
+import json
+from pathlib import Path
+import re
+import tempfile
+from unittest.mock import DEFAULT, patch
+
+import personal
+import planning
+import production
+import providers
+import reasoning
+import secretary
+import worker
+from monitor import diagnostics
+
+
+def evaluate():
+    try:
+        worker.personal_model("Respond with a JSON object.", {"ready": True},
+                              {"type": "object", "properties": {"ready": {"type": "boolean"}},
+                               "required": ["ready"]}, think=False, strict=True)
+    except providers.ModelError as exc:
+        raise SystemExit(f"Local evaluation unavailable. {exc}") from exc
+
+    with ExitStack() as stack:
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        stack.enter_context(patch.object(personal, "DB", root / "personal.db"))
+        stack.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
+        delivery = stack.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=5,
+                                                      relay=DEFAULT))
+        send = delivery["relay"]
+        send.return_value = {"accepted": True}
+        stack.enter_context(patch.object(secretary, "api", side_effect=AssertionError("Unexpected Google request")))
+        stack.enter_context(patch.object(secretary, "review", return_value="Sam requested the Orion report by noon."))
+        tomorrow = date.today() + timedelta(days=1)
+        stack.enter_context(patch.object(secretary, "meetings", return_value=[
+            ("opaque", None, tomorrow.isoformat(), "Vega workshop", (tomorrow + timedelta(days=1)).isoformat())]))
+        stack.enter_context(patch.object(worker, "cluster_read", return_value="123|PENDING|0|cpu|Priority"))
+        db = stack.enter_context(closing(personal.database()))
+        month = date.today().isoformat()[:7]
+        last = date.today().replace(day=1) - timedelta(days=1)
+        with db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (month,))
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,'RUB','sample',?,?,?)""",
+                           [(last.isoformat(), "Oak", -3400000, "transfer"),
+                            ("2020-01-03", "Basil", -12345, "other"),
+                            ("2020-01-11", "Different", -7540, "other"),
+                            ("2020-02-02", "Basil", -9770, "other")])
+        results = []
+        hint = None
+
+        def check(case, question, expected, required=(), terms=(), clarify=False):
+            nonlocal hint
+            uid = len(results) + 1
+            send.reset_mock()
+            with diagnostics.trace("evaluation", uid):
+                worker.process(dict(prompt=question, id=uid, lease="evaluation", chat_hint=hint))
+            payload = send.call_args.args[1]
+            answer = payload["reply"]
+            hint = payload.get("follow", "").split(" ")[0] or None
+            trace = diagnostics.snapshot()["last"]
+            names = [name for name, _, status in trace.get("checks", []) if status != "failed"]
+            targets = {cur: planning.saved(db, cur, month) for cur in ("RUB", "USD")}
+            checks = dict(state=targets == {"RUB": expected, "USD": {}},
+                          coverage=all(set(group.split("|")) & set(names) for group in required),
+                          evidence=all(re.search(term, answer, re.I) for term in terms),
+                          clarification=bool(hint) == clarify,
+                          supported="record_rent" in names or not reasoning.CLAIM.search(answer),
+                          model=not trace["issue"] and "analysis incomplete" not in answer)
+            results.append(all(checks.values()))
+            print(json.dumps(dict(case=case, checks=checks, tools=names, elapsed_ms=trace["ms"],
+                                  answer=answer), ensure_ascii=False), flush=True)
+
+        booked = {"housing": 3400000}
+        amount = r"34[ ,]?000|34k"
+        check("hypothetical", "Lorry, if my rent rose to 58000 RUB per month, could I manage?", {})
+        check("ambiguous", "Lorry, each month my rent costs me 34000.", {}, terms=("currency|RUB",), clarify=True)
+        check("continuation", "RUB", booked, ["check_rent", "record_rent"], [amount])
+        check("plan", "Lorry, how much have we earmarked for housing?", booked, ["plan|forecast"], [amount])
+        check("payment", "Did I actually pay it last month? Be clear about what is uncertain.", booked,
+              ["rent_history|transactions"], ["transfer", "uncertain|cannot|can't|unable|confirm|verify|unclear"])
+        check("conflict", "Lorry, rent costs me 36000 RUB every month.", booked, ["check_rent"], [amount])
+        check("filter", "Lorry, total at Basil for January 2020 in RUB?", booked, ["transactions|spending"],
+              [r"123[.,]45"])
+        check("compound", "Jane, cross-check Sam's email with my meetings tomorrow without changing anything.",
+              booked, ["mail_review", "calendar|tomorrow|agenda|week"], ["Orion", "Vega"])
+        check("joint", "Jane and Austin, check my calendar for tomorrow and my Slurm queue.", booked,
+              ["calendar|tomorrow|agenda|week", "jobs"], ["Vega", "123"])
+        print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
+        return all(results)
+
+
+if __name__ == "__main__":
+    raise SystemExit(0 if evaluate() else 1)

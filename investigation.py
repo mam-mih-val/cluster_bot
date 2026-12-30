@@ -76,7 +76,12 @@ def add_tools(turn, con):
         "plan": ("Saved limits and actual spending", lambda: planning.overview(con, cur, now)),
         "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
     })
-    for key in named or sorted(lorry.CATEGORIES):
+    category = {"type": "string", "enum": sorted(lorry.CATEGORIES), "required": True}
+    turn.register("category_summary", "Monthly totals and recent charges",
+                  lambda category: lorry.category_report(con, category, None, cur, now), category=category)
+    turn.register("trace", "Compare labels and amounts across categories including transfers",
+                  lambda category: trace(con, cur, category, now), category=category)
+    for key in named if len(named) == 1 and requested(question) else []:
         turn.tools["monthly_" + key] = ("Monthly totals and recent charges",
                                         lambda k=key: lorry.category_report(con, k, None, cur, now))
         turn.tools["trace_" + key] = ("Compare labels and amounts across categories and transfers",

@@ -14,6 +14,7 @@ class Investigation(unittest.TestCase):
     def setUp(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(personal, "DB", Path(root) / "test.db"))
+        self.enterContext(patch.object(worker, "FILE", Path(root) / "history.json"))
         self.db = self.enterContext(closing(personal.database()))
         last = date.today().replace(day=1) - timedelta(days=1)
         with self.db as db:

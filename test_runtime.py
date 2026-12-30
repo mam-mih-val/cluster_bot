@@ -1,0 +1,190 @@
+"""Full worker conversations on an isolated ledger with scripted model decisions."""
+from contextlib import closing
+from datetime import date, timedelta
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import capabilities
+import conversation
+import personal
+import planning
+import production
+import reasoning
+import secretary
+import worker
+
+
+def decision(tool, summary="", **fields):
+    return json.dumps(dict(tool=tool, summary=summary, **fields))
+
+
+class Runtime(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=5))
+        self.enterContext(patch.object(production, "DB", root / "projects.db"))
+        self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
+        self.db = self.enterContext(closing(personal.database()))
+        self.model = self.enterContext(patch.object(worker, "personal_model"))
+        self.send = self.enterContext(patch.object(worker, "relay", return_value={"accepted": True}))
+        self.enterContext(patch.object(secretary, "api", side_effect=AssertionError("No network")))
+        self.month = date.today().isoformat()[:7]
+        self.last = date.today().replace(day=1) - timedelta(days=1)
+        self.uid = 0
+        with self.db as db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES(?,'RUB','main','Oak',-3400000,'transfer')""", (self.last.isoformat(),))
+
+    def request(self, text, *choices, **extra):
+        self.uid += 1
+        self.model.reset_mock()
+        self.model.side_effect = choices
+        self.send.reset_mock()
+        worker.process(dict(prompt=text, id=self.uid, lease="test", **extra))
+        self.send.assert_called_once()
+        self.assertEqual(self.model.call_count, len(choices))
+        return self.send.call_args.args[1]["reply"]
+
+    def test_declarations_and_hypotheticals(self):
+        for statement in ("Rent costs me 34000 every month", "I pay 34000 in rent every month",
+                          "Every month I pay 34000 for rent", "My rent is 34k a month"):
+            reply = self.request("Lorry, " + statement, decision("record_rent"), decision("finish", "Check #1."))
+            self.assertIn("34,000.00 RUB", reply)
+            self.assertIn("transfer", self.model.call_args_list[0].args[1]["observations"]["check_rent"])
+        for statement in ("Is my monthly rent 34000", "I may pay 34000 rent monthly", "I pay not 34000 for rent per month",
+                          "My rent is 34000 or 35000 every month", "I pay 34000 for rent this month",
+                          "My rent is 34000 RUB a month?", "My rent is -34000 per month"):
+            self.assertIsNone(planning.rent_declaration(statement), statement)
+
+    def test_inspect_before_proposal_and_no_implicit_success(self):
+        prompt = "Lorry, every month I pay 34000 for rent"
+        reply = self.request(prompt, decision("finish", "One matching transfer."))
+        self.assertIn("No changes made", reply)
+        self.assertFalse(planning.saved(self.db, "RUB", self.month))
+        reply = self.request(prompt, decision("transactions", arguments={"include": "debits"}),
+                             decision("record_rent"), decision("finish", "One matching transfer."))
+        self.assertIn("Saved 34,000.00 RUB", reply)
+        self.assertEqual(len(self.model.call_args_list[1].args[1]["observations"]), 2)
+
+    def test_currency_continuation_and_receipt_replay(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+        self.assertIn("Which currency", self.request("Lorry, I pay 34000 each month for rent"))
+        self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
+        state = conversation.load(worker.FILE.with_suffix(".state.db"), "Lorry")
+        self.assertEqual(state["pending_rent"]["choices"], ["RUB", "USD"])
+        self.assertFalse(worker.previous_read("Jane"))
+        reply = self.request("RUB", decision("record_rent"), decision("finish", "One possible transfer."),
+                             chat_hint="Lorry")
+        self.assertIn("Saved 34,000.00 RUB", reply)
+        self.assertFalse(planning.saved(self.db, "USD", self.month))
+        self.assertNotIn("pending_rent", worker.previous_read("Lorry"))
+        self.request("Lorry, show my plan", decision("finish", "Housing."))
+        self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
+        self.request("Did I pay it last month?", '{"agent":"Lorry"}', decision("rent_history"),
+                     decision("finish", "One transfer, payee uncertain."))
+        self.assertIn("transfer · Oak", self.model.call_args.args[1]["observations"]["rent_history"])
+        # A delayed redelivery cannot overwrite a new plan or create another receipt.
+        planning.handle(self.db, planning.Request("set", "RUB", "housing", 5000000))
+        replay = planning.rent_check(self.db, planning.Request("set", "RUB", "housing", 3400000),
+                                     save=True, job_id=2)
+        self.assertIn("Saved 34,000.00 RUB", replay)
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {"housing": 5000000})
+        self.assertEqual(self.db.execute("SELECT count(*) FROM plan_receipts").fetchone()[0], 1)
+
+    def test_no_pending_authority_without_relay_hint(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+        self.request("Lorry, my monthly rent is 34k")
+        self.request("Lorry, RUB", decision("clarify", "What should I check?"))
+        self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
+
+    def test_invented_change_rejected_and_proposals_never_execute(self):
+        claim = decision("chat", "I saved 55,000 RUB.")
+        reply = self.request("Lorry, put aside 55000 RUB for me.", claim, claim)
+        self.assertNotIn("saved", reply)
+        reply = self.request("Lorry, could we reserve 55k RUB for housing?",
+                             decision("propose_target", arguments=dict(category="housing",
+                                                                       amount_cents=5500000, currency="RUB")))
+        self.assertIn("No change made", reply)
+        self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
+
+    def test_filtered_ledger_totals_across_pages(self):
+        with self.db as db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES('2020-01-10','RUB','test',?,-1000,'other')""",
+                           [("Ёлка",)] * 11 + [("Different",)])
+        args = dict(merchant="ёлка", start="2020-01-01", end="2020-01-31", currency="RUB")
+        self.request("Lorry, what was my January 2020 RUB total at Ёлка?",
+                     decision("transactions", arguments=args), decision("transactions", arguments=dict(args, page=2)),
+                     decision("finish", "110 RUB."))
+        first, second = self.model.call_args.args[1]["observations"].values()
+        self.assertEqual(first["signed_total"], "-110.00")
+        self.assertEqual(first["next_page"], 2)
+        self.assertEqual(len(second["rows"]), 1)
+        self.assertIsNone(second["next_page"])
+        self.assertEqual(capabilities.transactions(self.db, merchant="' OR 1=1 --")["matched"], 0)
+
+    def test_mail_and_calendar_require_both_and_preserve_event_order(self):
+        events = [[("today-id", None, "2030-03-04", "Alpha", "2030-03-05")],
+                  [("tomorrow-id", None, "2030-03-05", "Beta", "2030-03-06")]]
+        with patch.object(secretary, "review", return_value="Sam wrote about Beta") as mail, \
+                patch.object(secretary, "meetings", side_effect=events):
+            self.request("Jane, compare emails from Sam with tomorrow's meetings",
+                         decision("finish", "Only mail."), decision("today"), decision("tomorrow"),
+                         decision("finish", "Beta then Alpha.", events=["E2", "E1"]))
+            self.assertIn("Sam", mail.call_args.args[1])
+            self.assertEqual(self.model.call_args_list[0].args[1]["outstanding"], ["calendar"])
+            self.assertIn("correction", self.model.call_args_list[1].args[1])
+            self.assertIn("2030-03-06", self.model.call_args.args[1]["observations"]["tomorrow"])
+        with patch.object(secretary, "api", return_value={"organizer": {"displayName": "Sam"}}) as api:
+            self.request("Jane, who organized the first one?")
+            self.assertEqual(api.call_args.args[0], secretary.EVENTS + "/tomorrow-id")
+
+    def test_constrained_read_includes_end_time_without_mail(self):
+        events = [dict(id="private", start={"dateTime": "2030-03-04T09:00:00Z"},
+                       end={"dateTime": "2030-03-04T11:00:00Z"}, summary="Review")]
+        with patch.object(secretary, "pages", return_value=events), patch.dict("os.environ", PERSONAL_TZ="UTC"):
+            self.request("Jane, check tomorrow's calendar without changing anything",
+                         decision("calendar", arguments=dict(start="2030-03-04")), decision("finish", "Review."))
+        data = self.model.call_args.args[1]
+        self.assertNotIn("mail_review", data["tools"])
+        self.assertNotIn("private", str(data))
+        self.assertIn("11:00", next(iter(data["observations"].values()))["rows"][0]["end"])
+
+    def test_queued_read_can_follow_an_array_job_on_second_page(self):
+        rows = [f"{i}|PENDING|0|cpu|Priority" for i in range(1, 12)]
+        with patch.object(worker, "cluster_read", side_effect=["\n".join(rows), "11_9|PENDING|0|cpu|Priority",
+                                                               "11_9|RUNNING"]) as read:
+            self.request("Austin, show my jobs", decision("jobs", arguments={"page": 2}),
+                         decision("job", arguments={"job_id": "11_9"}), decision("finish", "11_9 started."),
+                         independent=True)
+            read.assert_called_with("job", "11_9")
+            self.assertEqual(self.model.call_args_list[0].args[1]["observations"]["jobs"]["next_page"], 2)
+
+    def test_joint_checks_are_read_only_and_only_deliver_once(self):
+        self.request("Jane and Lorry, check my tasks and my spending", '{"agent":"team"}',
+                     decision("tasks"), decision("finish", "No tasks."),
+                     decision("accounts"), decision("finish", "One account."), decision("finish", "Both checked."))
+        for call in self.model.call_args_list[1:-1]:
+            self.assertNotIn("propose_target", call.args[1]["tools"])
+            self.assertEqual(call.args[1]["context"]["recent_exchanges"], [])
+        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"Jane", "Lorry"})
+        self.assertFalse(worker.previous_read(None))
+        with self.assertRaises(ValueError):
+            worker.consult("Austin", "Jane and Lorry, check my tasks and spending", 2)
+
+    def test_model_plan_and_repair_are_bounded(self):
+        turn = reasoning.Turn("Compare", "", {"a": ("A", lambda: 1), "b": ("B", lambda: 2)})
+        self.model.side_effect = [decision("a", checks=["a", "b"]), decision("finish", "Incomplete"),
+                                  decision("b"), decision("finish", "Covered")]
+        self.assertEqual(turn.run(self.model, think=False), ("Covered", "finish"))
+        self.assertEqual(self.model.call_args_list[1].args[1]["outstanding"], ["b"])
+        with patch.object(worker, "cluster_read") as read:
+            self.request("Austin, inspect the delay", decision("job", arguments={"job_id": "4; command"}),
+                         decision("jobs", arguments={"page": True}))
+            read.assert_not_called()

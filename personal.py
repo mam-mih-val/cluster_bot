@@ -122,6 +122,7 @@ def database():
         CREATE TABLE IF NOT EXISTS ledger_resets(job_id INTEGER PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS budgets(month TEXT, currency TEXT, cents INTEGER,
             PRIMARY KEY(month,currency));
+        CREATE TABLE IF NOT EXISTS plan_receipts(message INTEGER PRIMARY KEY, receipt TEXT);
         CREATE TABLE IF NOT EXISTS spending_plans(currency TEXT, month TEXT, category TEXT,
             recurring INTEGER, cents INTEGER, PRIMARY KEY(currency,month,category,recurring));
         CREATE TABLE IF NOT EXISTS needs(category TEXT PRIMARY KEY, essential INTEGER);

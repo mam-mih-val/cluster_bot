@@ -445,7 +445,9 @@ def meetings(now, horizon):
         start = event["start"]
         title = " ".join(event.get("summary", "Busy").split())[:140]
         ts = int(datetime.fromisoformat(start["dateTime"]).timestamp()) if "dateTime" in start else None
-        yield event["id"], ts, start.get("date"), title
+        end = event.get("end", {})
+        until = local(datetime.fromisoformat(end["dateTime"]).timestamp()) if "dateTime" in end else end.get("date")
+        yield event["id"], ts, start.get("date"), title, until
 
 
 def organizer(event_ids, question):
@@ -535,10 +537,12 @@ def handle(con, args, job_id, ask=None, *, reference=None):
             period = {"today": "left today", "tomorrow": "tomorrow", "week": "left this week"}[parts[0]]
         if reference is not None:
             reference["agenda"] = []
-        for event_id, ts, day, title in meetings(start, horizon):
+        for event_id, ts, day, title, *ends in meetings(start, horizon):
             if reference is not None:
                 reference["agenda"].append(event_id)
-            lines.append(f"{local(ts) if ts else day + ' all day'} · {title}")
+                reference.setdefault("event_titles", []).append((event_id, title))
+            until = f" to {ends[0]}" if ends and ends[0] else ""
+            lines.append(f"{local(ts) if ts is not None else day + ' all day'}{until} · {title}")
             if len(lines) >= 20:
                 break
         reply = "\n".join(lines) or f"No events {period}. A little breathing room! 🌼"
@@ -598,7 +602,7 @@ def remind(con, relay, now):
 
 
 def calendar_reminders(con, relay, now):
-    for event, ts, _, title in meetings(now, 86401):
+    for event, ts, _, title, *_ in meetings(now, 86401):
         if ts is None:
             continue
         task = con.execute("SELECT id,state FROM tasks WHERE event=?", (event,)).fetchone()

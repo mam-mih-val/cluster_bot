@@ -195,7 +195,7 @@ are required. The original single worker remains the default until migration.
 
 | Service | Work | Persistent data under ~/.local/share/ornith |
 | --- | --- | --- |
-| ornith.service | Routing, follow-up references, general chat, team briefing | history.json |
+| ornith.service | Routing, follow-up references, general chat, team briefing | history.json, history.state.db |
 | ornith-agent@Lorry.service | Statements, categories, budgets, forecasts, exports | agents/lorry.db, agents/charts.db |
 | ornith-agent@Jane.service | Tasks, mail, calendar and reminders | agents/jane.db |
 | ornith-agent@Austin.service | SSH, Slurm, approvals, production, monitoring | approvals.db, monitors.db |
@@ -251,7 +251,7 @@ journalctl --user -u ornith.service -u ornith-agent@Lorry.service --since today 
 ```
 
 Ornith, the specialist and the relay use the same Telegram update ID.
-These diagnostics record timings and issue codes without prompts, file
+These diagnostics record timings, tool names, outcomes and issue codes without prompts, file
 contents, credentials or replies. The in-memory list resets on restart.
 The system journal and Docker logs follow your host's retention settings.
 
@@ -419,35 +419,48 @@ lookups for one assistant in a message.
 
 ### How the specialists answer
 
-Ornith passes the original message to one specialist. If the name and
-shortcuts leave the choice open, local Ollama sees the current message
-and the last specialist's name, when available. The router receives no
-prior replies or records. Include the name if you switch topics or restart
-the worker. The last specialist hint expires after 30 minutes.
+Ornith passes your original message to the specialist. When routing is
+ambiguous, local Ollama sees the current message and the last specialist's
+name. The router receives no prior replies or records.
 
-Austin, Jane and Lorry use the same decision loop in `reasoning.py`. The
-specialist sees its own recent exchanges and a list of available checks.
-Exact requests can supply the first result immediately. Ollama can then
-request another check, answer from the evidence, or ask for clarification.
-Each turn permits up to four different checks. Results over 1,500 characters
-are marked as partial in the model input. For full details use slash commands.
+Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
+sees its own recent exchanges, available tools, checked sources and outstanding
+work. It can choose several checks, inspect one result, then refine the next
+query. Exact requests can supply the first result immediately. The worker
+allows four reads per specialist, including additional pages. It can return
+one invalid read decision for correction. A failed or incomplete analysis
+can still show the evidence the worker obtained.
 
-- “Austin, is anything stuck waiting for resources?” Austin can inspect the
-  queue, look up a job ID from the result and explain its current state.
-- “Jane, which tasks should I tackle before tomorrow's meetings?” Jane can
-  compare task deadlines with tomorrow's calendar. She only checks Gmail
-  when you mention mail. Calendar queries cover today, tomorrow, the rest
-  of the week and the next seven days.
-- “Lorry, can I cover my planned expenses?” Lorry can compare the plan,
-  forecast and payment history. Follow up with “Did I pay it last month?”
+- “Austin, which of my array jobs are waiting for resources?” Austin can
+  page through the queue and inspect a specific array task by ID.
+- “Jane, compare emails from Sam with tomorrow's meetings.” Jane can
+  review mail and inspect calendar dates and end times. Mention mail
+  explicitly for a Gmail review. A calendar search covers up to 32 days.
+- “Lorry, what was my January 2020 USD total at ABC?” Lorry can search
+  imported transactions by currency, date, merchant, category and amount.
+  Totals cover all matching rows. A page holds ten rows.
+- “Jane and Austin, check my calendar for tomorrow and my Slurm queue.”
+  The router can request a joint read when you name multiple specialists
+  or their data sources. Each receives the original question without chat
+  history and returns a short report. Ornith combines the reports into one
+  reply. A busy or unavailable service can leave a partial answer.
 
-The worker binds each tool to a specific operation and validates the
-model's choice at each step. The model cannot send shell commands, write
-SQL, approve cluster operations or schedule a meeting. Explicit commands,
-approval prompts, file processing and independent queue checks retain
-their direct handlers. If a model call fails, the worker identifies an
-incomplete analysis or says that nothing was checked. A completed budget
-change remains visible even if the final model call fails.
+The worker validates each call against the selected tool's fields. It
+keeps SQL, shell commands and approval tokens out of model control.
+Explicit commands, approval prompts and file processing retain their
+direct handlers. A budget change has a separate receipt even if the last
+model call fails. Use slash commands for raw reports.
+
+#### Test the configured local model
+
+From the checkout with the worker environment loaded, run
+`python3 eval_ollama.py`. It uses your local Ollama model, temporary
+databases and synthetic service results. It sends no Telegram messages
+and requires no cluster or Google connection. It prints the answer,
+checks used, latency and pass criteria for each scenario. Review the
+answers alongside the scores. Text checks can miss a good paraphrase
+or accept a misleading answer. The regular unit tests supply simulated
+model decisions and run without Ollama.
 
 | Agent | Role | Try it |
 | --- | --- | --- |
@@ -478,7 +491,7 @@ approval previews directly.
 
 For general advice, try `/jane Help me break a big project into three steps`.
 Austin and Jane use local Ollama and keep separate chat histories on the worker.
-Ask “Jane, did I miss anything?” for a Gmail review. Do not paste account details or private mail
+Ask “Jane, did I miss anything in Gmail?” for a mail review. Do not paste account details or private mail
 into chat. Unaddressed messages go to Ornith unless a shortcut or follow-up applies.
 
 ### Answer a follow-up
@@ -486,10 +499,14 @@ into chat. Unaddressed messages go to Ornith unless a shortcut or follow-up appl
 A pending chat is a hint. For example, if Jane asks a question, you can
 still ask “What’s the status of flo task?” and get Austin’s answer.
 The worker also remembers recent job IDs, FLO targets, calendar event IDs
-and monthly summary currencies in memory for up to 30 minutes. Try asking
+and monthly summary currencies for up to 30 minutes. Try asking
 “Who organized that?” after viewing a calendar event or “And February
-2026?” after `/month 2026-01 USD`. These references expire on worker
-restart or `/clear`. Set `HISTORY_MESSAGES=0` to disable them.
+2026?” after `/month 2026-01 USD`. The worker saves these references and unresolved
+questions in `~/.local/share/ornith/history.state.db` after the relay
+accepts the response. They survive a worker restart. Jane keeps event
+references in presentation order when the model supplies event handles
+or quotes the titles. Send `/clear` to remove this state. Set
+`HISTORY_MESSAGES=0` to disable it.
 
 The relay remembers one delivered question per agent for 30 minutes, even
 after a restart. Answer the latest question directly. If you switch topics,
@@ -779,17 +796,21 @@ for lookups and cannot reclassify transactions or edit plans.
 
 “Lorry, I pay 34000 each month for rent” lets Lorry check imported debits
 and book a recurring housing target starting this month. The amount comes
-from your statement. The payment check covers this month and the six
+from your message. The payment check covers this month and the six
 preceding calendar months, including transfers. Equal amounts alone cannot
 identify a landlord. Lorry can save a target even if statement coverage is
 incomplete. The receipt shows the actual outcome. Check it with “Lorry,
 show my plan”.
 
 Only a direct, affirmative declaration addressed to Lorry enables this
-action. The decision uses your current words alone. If Ollama is unavailable
-before the decision, the check stays read-only. If the currency is ambiguous,
-repeat the declaration with the currency. A different recurring housing
-target stays in place until you explicitly replace it. Month-specific
+action. Lorry sees the evidence before choosing whether to book it.
+If the model is unavailable before the decision, the check stays read-only.
+If several currencies are present, answer the pending question with a code
+such as “RUB”. The worker revalidates the original declaration. If context
+is disabled or the question expired, repeat the declaration with its currency.
+Other phrasings can produce a proposed plan for you to confirm explicitly.
+The ledger stores the receipt by Telegram update ID to prevent repeat writes.
+A different recurring housing target stays in place until you explicitly replace it. Month-specific
 overrides still apply. A plan never moves money or changes past categories.
 
 Confirm the transaction ID before correcting a past payment.
@@ -1105,8 +1126,8 @@ Austin and Jane. The histories are separate and stored in plain text in
 bytes and fits the most recent exchanges that have room. Direct command results do not
 automatically enter these histories. To stop saving them, send `/clear` and
 then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
-separately in the local ledger database. Specialist turns use excerpts of
-up to four recent exchanges. After the relay accepts a reply, the specialist
+separately in the local ledger database. Specialists use a shared limit of 4,000 characters for
+their own recent dialogue excerpts per turn. After the relay accepts a reply, the specialist
 stores the question, the names of checks and a reply excerpt. This may
 include sensitive details from your calendar, finances or cluster. The
 worker does not store hidden model reasoning in conversation memory. Clearing general chat leaves finance history, saved rules,

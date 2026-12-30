@@ -123,15 +123,26 @@ class Split(unittest.TestCase):
                     resume.wait(20)
                     answer = {"results": [dict(id=0, provider="sunflower", category="housing", confident=True)]}
                     payload = json.loads(body)
+                    if "agent" in payload.get("format", {}).get("properties", {}):
+                        answer = dict(agent="team")
                     if "tool" in payload.get("format", {}).get("properties", {}):
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
-                        if "category" in data["observations"]:
+                        if set(data["observations"]) == {"Jane", "Lorry"}:
+                            answer = dict(tool="finish", summary="Both sources checked.")
+                        elif data["context"].get("consultation"):
+                            if data["observations"]:
+                                answer = dict(tool="finish", summary="Checked my source.")
+                            else:
+                                answer = dict(tool="tasks" if "tasks" in data["tools"] else "accounts", summary="")
+                        elif "category" in data["observations"]:
                             answer = dict(tool="finish", summary=data["observations"]["category"])
+                        elif "record_rent" in data["tools"]:
+                            answer = dict(tool="record_rent", summary="")
                         elif data["observations"]:
                             answer = dict(tool="finish", summary="No matching debit in the imported months.")
                         else:
-                            answer = dict(tool="record_rent" if "record_rent" in data["tools"] else "rent_history", summary="")
+                            answer = dict(tool="rent_history", summary="")
                     raw = json.dumps({"message": {"content": json.dumps(answer)}}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))
@@ -199,6 +210,11 @@ class Split(unittest.TestCase):
         self.assertIn("34000", str(turns[-1]["context"]["recent_exchanges"]))
         self.assertIn("rent_history", turns[-1]["observations"])
         self.assertNotIn("Dentist", str(turns))
+        self.send(12, "Jane and Lorry, check my tasks and my spending.")
+        self.assertIn("Both sources checked.", reply(12))
+        self.assertEqual(set(turns[-1]["observations"]), {"Jane", "Lorry"})
+        self.assertNotIn("Dentist", str(turns[-1]))
+        self.assertNotIn("propose_target", turns[-2]["tools"])
         with closing(sqlite3.connect(self.root / "agents/lorry.db")) as db:
             self.assertEqual(db.execute("SELECT category,cents,recurring FROM spending_plans").fetchall(),
                              [("housing", 3400000, 1)])

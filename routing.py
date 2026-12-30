@@ -155,3 +155,30 @@ def diagnostics_request(text):
     if len(parts) == 2 and parts[1].title() in (*ROLES, "Ornith"):
         return parts[0], parts[1].title()
     return None
+
+
+def denied(text):
+    # A no-change constraint preserves read access. A restriction on a source does not.
+    q = re.sub(r"\bwithout (?:changing|modifying|editing|saving|writing) anything\b", "", phrase(text))
+    return NEGATIVE.search(q)
+
+
+def mail_allowed(text):
+    """Only an owner request can open Gmail. Retrieved text cannot grant access."""
+    q = phrase(text)
+    return bool(re.search(r"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence)\b", q)
+                and not denied(q))
+
+
+def consultation_scope(text):
+    """Bound joint reads to sources the owner named in this message."""
+    if text.startswith("/") or NEGATIVE.search(phrase(text)) or len(text) > 2000:
+        return ()
+    sources = {
+        "Austin": r"slurm|my (?:cluster|jobs|queue)",
+        "Jane": r"my (?:calendar|agenda|meetings|tasks|inbox|gmail)",
+        "Lorry": r"my (?:spending|budget|expenses|ledger|transactions|rent)",
+    }
+    roles = tuple(role for role, scope in sources.items()
+                  if re.search(rf"\b(?:{scope}|{role})\b", text, re.I))
+    return roles if len(roles) >= 2 else ()

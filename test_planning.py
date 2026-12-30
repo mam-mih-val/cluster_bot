@@ -16,6 +16,7 @@ class Planning(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", self.root / "personal.db"))
+        self.enterContext(patch.object(worker, "FILE", self.root / "history.json"))
         self.db = self.enterContext(closing(personal.database()))
         self.today = date(2026, 12, 3)
 
