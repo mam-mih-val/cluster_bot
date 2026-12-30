@@ -205,6 +205,7 @@ class RequestMetrics:
         self.count = 0
         self.last = None
         self.errors = deque(maxlen=5)
+        self.recent = deque(maxlen=50)
 
     def issue(self, code):
         record = self.active.get()
@@ -214,7 +215,7 @@ class RequestMetrics:
     @contextmanager
     def trace(self, role, job_id, queue_seconds=0):
         start = time.monotonic()
-        record = dict(agent=role, id=job_id, queue_s=int(queue_seconds), model_ms=0, issue="")
+        record = dict(agent=role, id=job_id, queue_s=int(queue_seconds), model_ms=0, calls=0, specialist_ms=0, issue="")
         token = self.active.set(record)
         try:
             yield
@@ -227,9 +228,20 @@ class RequestMetrics:
             with self.lock:
                 self.count += 1
                 self.last = record
+                self.recent.append(record)
                 if record["issue"]:
                     self.errors.append(record)
             print("Request", " ".join(f"{k}={v}" for k, v in record.items() if v != ""), flush=True)
+
+    @contextmanager
+    def specialist(self):
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            record = self.active.get()
+            if record is not None:
+                record["specialist_ms"] += round((time.monotonic()-start)*1000)
 
     @contextmanager
     def inference(self):
@@ -239,11 +251,15 @@ class RequestMetrics:
         finally:
             record = self.active.get()
             if record is not None:
+                record["calls"] += 1
                 record["model_ms"] += round((time.monotonic()-start)*1000)
 
     def snapshot(self):
         with self.lock:
-            return dict(uptime=int(time.monotonic()-self.started), count=self.count, last=self.last,
+            n = len(self.recent)
+            averages = {key: round(sum(r[key] for r in self.recent)/n, 1)
+                        for key in ("queue_s", "ms", "model_ms", "calls", "specialist_ms")} if n else {}
+            return dict(samples=n, averages=averages, uptime=int(time.monotonic()-self.started), count=self.count, last=self.last,
                         errors=list(reversed(self.errors)))
 
 

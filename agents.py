@@ -148,6 +148,10 @@ def detail(role, errors_only):
         if last:
             lines.append(f"Last #{last['id']} · queue {last['queue_s']}s · elapsed {last['ms']}ms"
                          f" · model {last['model_ms']}ms")
+        if avg := state.get("averages"):
+            lines.append(f"Mean of {state['samples']} · queue {avg['queue_s']}s · elapsed {avg['ms']}ms"
+                         f" · model {avg['model_ms']}ms in {avg['calls']} calls"
+                         + (f" · specialist wait {avg['specialist_ms']}ms" if role == "Ornith" else ""))
         if state["errors"]:
             lines.append("Latest issue · " + state["errors"][0]["issue"])
         return "\n".join(lines)
@@ -255,7 +259,8 @@ def run(job, busy):
         role = prepared["voice"]
         busy[job["id"]] = role
         try:
-            return request(role, {"job": prepared, "original": original})["reference"]
+            with diagnostics.specialist():
+                return request(role, {"job": prepared, "original": original})["reference"]
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
             diagnostics.issue("specialist_unavailable")
             raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc

@@ -28,12 +28,11 @@ class Investigation(unittest.TestCase):
                             "prompt": "Lorry, my housing expenses look suspiciously low. Can you investigate?"})
             return send.call_args.args[1]["reply"]
 
-    def test_observations_inform_next_lookup(self):
+    def test_focused_checks_in_one_call(self):
         def model(system, data, schema, **kwargs):
             results = data["observations"]
             self.assertIn("34,000.00", results["monthly_housing"])
-            if len(results) == 1:
-                return '{"tool":"trace_housing","summary":""}'
+            self.assertEqual(len(results), 2)
             self.assertIn("transfer · Alex Smith", results["trace_housing"])
             self.assertNotIn("trace_housing", schema["properties"]["tool"]["enum"])
             return '{"tool":"finish","summary":"Check transfer #2."}'
@@ -47,6 +46,29 @@ class Investigation(unittest.TestCase):
             self.assertIn("transfer · Alex Smith", answer)
             self.assertIn("incomplete", answer)
             self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
+
+    def test_transcript(self):
+        with self.db as db:
+            db.execute("""INSERT INTO entries(id,day,currency,account,description,cents,category)
+                          VALUES(4030,?,'RUB','alfa','Different label',-3400000,'other')""", (date.today().isoformat(),))
+        with patch.object(worker, "relay", return_value={"accepted": True}) as send, \
+                patch.object(worker, "personal_model", return_value="") as model:
+            def run(text):
+                worker.process({"id": 403, "lease": "fake", "prompt": text})
+                return send.call_args.args[1]["reply"]
+            report = run("The housing expenses are quite low, why so?")
+            self.assertIn("#4030", report)
+            self.assertEqual(model.call_count, 1)
+            model.reset_mock()
+            self.assertIn("Nothing changed", run("4030 is a housing payment?"))
+            self.assertIn("other → housing", run("4030 is a housing payment"))
+            self.assertIn("Already classified", run("Lorry, classify transaction 4030 as housing payment"))
+            report = run("Lorry, I pay 34000 each month for rent")
+            self.assertIn("#4030", report)
+            self.assertIn("transfer", report)
+            self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+            self.assertFalse(self.db.execute("SELECT * FROM merchant_rules").fetchall())
+            model.assert_not_called()
 
     def test_bound(self):
         def select(system, data, schema, **kwargs):

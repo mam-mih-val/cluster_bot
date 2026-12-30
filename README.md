@@ -221,8 +221,20 @@ are required. The original single worker remains the default until migration.
 
 Send `/health` for a summary or `/health lorry` for one service. It shows
 uptime, number of traced requests, last request ID, queue wait, elapsed time
-and time in model calls. The coordinator's elapsed time includes waiting
-for the specialist. Model timing belongs to the process running the call.
+and time in model calls. Each process also reports mean queue, elapsed,
+model time and model call count for its last 50 completed requests or
+fewer since restart. Ornith reports mean time waiting for the specialist.
+That interval includes the specialist’s work and its local socket round trip.
+Do not add it to specialist elapsed time. Both services see the same relay
+queue wait. Model timing belongs to the process running the call.
+
+High queue times can reflect the one-second polling interval, a busy
+specialist or a request awaiting routing. When model time dominates,
+check the call count. Jane can make 20 sequential model calls for 100
+messages in batches of five. When elapsed time dominates model time,
+check external services. Austin may run separate SSH queries for live
+and historical job status. Jane fetches messages with four Gmail workers.
+These timings exclude Telegram delivery.
 The database check opens one table read-only with a short timeout. It does
 not validate every record or contact Google or the cluster.
 
@@ -738,9 +750,10 @@ stay in place.
 ### Investigate spending
 
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
-or “Lorry, why is my spending unusually high?” For a named category Lorry
-starts with the monthly breakdown. Local Ollama can choose subsequent
-checks based on the results, up to four lookups in total. These include
+or “Lorry, why is my spending unusually high?” For a single category Lorry
+runs the monthly breakdown and cross-check together, then asks local
+Ollama for one interpretation. For broader questions the model can choose
+up to four lookups based on earlier results. These include
 saved plans, forecasts, recurring merchants and cross-category comparisons.
 
 The cross-check looks at this calendar month and the previous six across
@@ -751,6 +764,13 @@ incomplete statements. The model’s interpretation appears separately
 from the ledger excerpts. If Ollama fails, Lorry shows available checks
 and a fallback lookup. Investigations use a read-only SQLite connection
 for lookups and cannot reclassify transactions or edit plans.
+
+“Lorry, I pay 34000 each month for rent” searches for similar amounts
+across payees without editing the plan. Confirm the transaction ID first.
+“4030 is a housing payment” and “Lorry, classify transaction 4030 as
+housing payment” apply the same correction as `/category 4030 housing`.
+This can update related guesses. A question ending with “?” previews
+the correction. Use `/classify 4030 housing` for a recurring merchant rule.
 
 ### Refresh merchant categories
 

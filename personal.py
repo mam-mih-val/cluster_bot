@@ -1484,6 +1484,19 @@ def finance_request(con, job, original, reference, question, personal_model, rel
         return ("Nothing deleted. /lorry reset immediately removes all entries and import records "
                 "across every account and currency. It keeps budgets, rules, backups and exports. "
                 "For one account, use /clearaccount CURRENCY ACCOUNT to preview removal.")
+    if intent in {"correct_entry", "correction_preview"}:
+        entry, category = args
+        row = con.execute("SELECT category,day,currency,-cents FROM entries WHERE id=? AND cents<0",
+                          (entry,)).fetchone()
+        if not row:
+            return f"No debit #{entry}. Nothing changed."
+        detail = f"#{entry} · {row[1]} · {fmt(row[3])} {row[2]} · {row[0]}"
+        if intent != "correct_entry" or lorry.ledger_request(routing.address(original)[1]) != (intent, args):
+            return detail + f". Nothing changed. To correct it, send /category {entry} {category}."
+        if row[0] == category:
+            return detail + ". Already classified."
+        result = accountant(con, ["/category", entry, category], None)
+        return detail + f" → {category}. " + result
     if intent == "payments":
         return lorry.payment_report(con, *args)
     if intent == "payment_help":

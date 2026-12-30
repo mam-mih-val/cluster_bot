@@ -646,12 +646,36 @@ def ledger_request(text):
                     r"(?:ledger|books|transactions|entries)(?: (?:in|from) (?:the |my )?ledger)?)?", q):
         return "reset_help", None
 
+    # Require explicit transaction language for a correction. Short vendor
+    # shortcuts still preview a recurring rule.
+    literal = " ".join(text.lower().split()).rstrip(".!")
+    correction = re.fullmatch(
+        r"(?:please )?(?:(?:re)?classify |mark )?(?:(transaction|charge|payment|entry) )?"
+        r"#?([1-9][0-9]{0,17}) (?:is|as) (?:a |an )?(public transport|[a-z]+)( payment| expense| charge)?",
+        literal.rstrip("?？"))
+    if correction and (correction[1] or correction[4]):
+        category = "housing" if correction[3] == "rent" else correction[3]
+        if category in CHARGE_CATEGORIES:
+            return ("correction_preview" if re.search("[?？]", text) else "correct_entry",
+                    (correction[2], category))
+
     # Preserve the full name and amount even in a conversational correction.
     due = re.search(r" (?:on|around|near) (?:the )?([0-9]{1,2})(?:st|nd|rd|th)?"
                     r"(?: of (?:each|every|the) month| every month| monthly)?$", q)
     if due:
         q = q[:due.start()]
     amount = r"([0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:[.]([0-9]{2}))?"
+    repeat = r"(?:each month|every month|monthly|a month|per month)"
+    purpose = r"(?:for|on) (?:my )?(?:rent|housing)"
+    rent = re.fullmatch(r"i (?:pay|spend) " + amount + r"(?: ([a-z]{3})| ₽)? (?:"
+                        + repeat + " " + purpose + "|" + purpose + " " + repeat + ")", q)
+    if rent:
+        integer, fraction, currency = rent.groups()
+        cents = int(integer.replace(",", "").replace(" ", "")) * 100 + int(fraction or 0)
+        if not cents or (due and not 1 <= int(due[1]) <= 31):
+            return "payment_help", None
+        return "payments", (None, cents, "RUB" if "₽" in q else (currency or "").upper(),
+                            int(due[1]) if due else None)
     match = re.fullmatch(
         r"(?:(?:check|double[- ]check|recheck)(?: (?:once )?again)?[, ]+(?:because |as )?)?"
         r"(?:i (?:pay|paid|send|sent|transfer|transferred)(?: to)?|(?:check|find|show) (?:my )?payments to)"
@@ -705,7 +729,7 @@ def payment_report(con, name, cents, currency, due=None):
     def tokens(value):
         return " ".join(re.findall(r"[^\W_]+", value.casefold().replace("ё", "е")))
 
-    needle = " " + tokens(name) + " "
+    needle = " " + tokens(name or "") + " "
     now = date.today().isoformat()[:7]
     months = [now] + [m for m, in con.execute("""SELECT DISTINCT substr(day,1,7) AS m FROM entries
         WHERE currency=? AND category!='transfer' AND substr(day,1,7)<? ORDER BY m DESC LIMIT 6""",
@@ -721,7 +745,7 @@ def payment_report(con, name, cents, currency, due=None):
     for row in con.execute("""SELECT id,day,account,description,-cents AS cost,category FROM entries
             WHERE currency=? AND cents<0 ORDER BY day DESC,id DESC""", (currency,)):
         month = row["day"][:7]
-        same_name = needle in " " + tokens(row["description"]) + " "
+        same_name = name is not None and needle in " " + tokens(row["description"]) + " "
         near = abs(row["cost"] - cents) <= tolerance
         if same_name and near and month < now and len(history) < 60:
             history.append(date.fromisoformat(row["day"]))
@@ -750,6 +774,24 @@ def payment_report(con, name, cents, currency, due=None):
             return ""
         distance = payment_distance(date.fromisoformat(row["day"]), due)
         return " · on date" if not distance else f" · {distance}d off"
+
+    if name is None:
+        lines = [f"Rent check · {fmt(cents)} {currency} monthly · ±10% · all accounts",
+                 "Amount matches only. Verify the payee. No charges or plans changed."]
+        if due:
+            lines.append(f"Day {due} ±3 days")
+        for month in sorted(months, reverse=True):
+            rows = sorted(possible[month], key=rank)
+            if not rows:
+                lines.append(f"{month} · no matching imported debit")
+            for r in rows[:3]:
+                lines.append(f"#{r['id']} · {r['day']} · {fmt(r['cost'])} · {r['category']} · "
+                             f"{r['account']} · {label(r['description'])}{timing(r)}")
+            if len(rows) > 3:
+                lines.append(f"{len(rows)-3} more · /entries {month} {currency}")
+        lines.append("To set a total housing target, say “Lorry, plan " +
+                     fmt(cents) + f" {currency} for housing”.")
+        return "\n".join(lines)
 
     lines = [f"Checking {label(name)} · {fmt(cents)} {currency} monthly · all accounts",
              f"±10% · {fmt(cents-tolerance)}–{fmt(cents+tolerance)} {currency}"]

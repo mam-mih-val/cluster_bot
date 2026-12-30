@@ -83,6 +83,19 @@ class Split(unittest.TestCase):
         args["busy"].append("Jane")
         self.assertEqual(self.client.post("/poll-next", json=args).json(), {})
 
+    def test_health_rollup(self):
+        metrics = RequestMetrics()
+        with metrics.trace("Ornith", 1, 4):
+            with metrics.inference(), metrics.specialist():
+                pass
+        with metrics.trace("Ornith", 2, 2):
+            pass
+        state = metrics.snapshot()
+        self.assertEqual(state["samples"], 2)
+        self.assertEqual(state["averages"]["calls"], 0.5)
+        self.assertEqual(state["averages"]["queue_s"], 3)
+        self.assertIn("specialist_ms", state["averages"])
+
     def test_diagnostic_privacy_and_bound(self):
         diagnostics = RequestMetrics()
         for i in range(7):

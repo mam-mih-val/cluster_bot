@@ -551,7 +551,7 @@ def route_voice(prompt):
         if (plan := planning.parse(prompt)) and (voice or plan.action != "help"):
             return "Lorry", prompt
         intent = lorry.ledger_request(prompt)
-        if (intent and (voice or intent[0] in {"payments", "scan", "scan_help"})) or lorry.category_request(phrase):
+        if (intent and (voice or intent[0] in {"payments", "scan", "scan_help", "correct_entry", "correction_preview"})) or lorry.category_request(phrase):
             return "Lorry", prompt
         spending = lorry.spending_request(phrase)
         if spending:
