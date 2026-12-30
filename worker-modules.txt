@@ -8,3 +8,5 @@ lorry.py
 providers.py
 agents.py
 planning.py
+reasoning.py
+investigation.py

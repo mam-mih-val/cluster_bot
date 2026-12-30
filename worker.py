@@ -23,6 +23,7 @@ import monitor
 import production
 import personal
 import planning
+import investigation
 import secretary
 import routing
 
@@ -545,6 +546,8 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
+        if not routing.NEGATIVE.search(phrase) and investigation.requested(prompt):
+            return "Lorry", prompt
         if (plan := planning.parse(prompt)) and (voice or plan.action != "help"):
             return "Lorry", prompt
         intent = lorry.ledger_request(prompt)
@@ -1012,6 +1015,11 @@ def agent_request(original, voice, routed, job_id, reference=None):
     if phrase in ("hi", "hey", "hello") or routing.NEGATIVE.search(phrase) or (
             "/" in text and not routing.flo_request(phrase)):
         return None
+
+    if voice == "Lorry" and not routed.startswith("/") and investigation.requested(text):
+        with personal.closing(personal.database()) as con:
+            con.execute("PRAGMA query_only=ON")
+            return investigation.run(con, text, personal_model)
 
     if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
         status = flo_status(text, reference)

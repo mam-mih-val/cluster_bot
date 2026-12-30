@@ -735,6 +735,23 @@ purchases and model guesses against your corrections. If your answers for
 a vendor disagree, he stops applying that inference. Individual corrections
 stay in place.
 
+### Investigate spending
+
+Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
+or “Lorry, why is my spending unusually high?” For a named category Lorry
+starts with the monthly breakdown. Local Ollama can choose subsequent
+checks based on the results, up to four lookups in total. These include
+saved plans, forecasts, recurring merchants and cross-category comparisons.
+
+The cross-check looks at this calendar month and the previous six across
+accounts. It flags similar merchant labels and amounts within 10% of the
+three largest distinct charges in that category, including transfers.
+A match is a lead to verify. Months without imported debits may reflect
+incomplete statements. The model’s interpretation appears separately
+from the ledger excerpts. If Ollama fails, Lorry shows available checks
+and a fallback lookup. Investigations use a read-only SQLite connection
+for lookups and cannot reclassify transactions or edit plans.
+
 ### Refresh merchant categories
 
 Send `/classify` without an ID or say “Lorry, classify my spending” to check
