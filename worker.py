@@ -244,6 +244,9 @@ def cluster_read(key, job_id=None, *, page=None):
     except OSError:
         return "Cannot start OpenSSH on the laptop."
     if result.returncode == 255:
+        if "Bad owner or permissions on /etc/ssh/" in (result.stderr or ""):
+            return ("OpenSSH rejected system SSH config ownership or permissions. "
+                    "Check Austin's PrivateTmp setting and the system SSH config from the service.")
         if AUTH == "password":
             return (
                 "SSH unavailable. Start or renew the password connection on the laptop."

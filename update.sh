@@ -20,12 +20,31 @@ target=$(git rev-parse FETCH_HEAD)
 git merge-base --is-ancestor HEAD "$target" || { echo "Divergent history. Update skipped."; exit 1; }
 git merge --ff-only "$target"
 stamp="$state/$role.revision"
-if [[ -f $stamp && $(cat "$stamp") == "$target" ]]; then exit 0; fi
+# The previous updater may have fetched and stamped this revision without
+# installing its unit change. Reconcile the Austin drop-in even in that case.
+units="$HOME/.config/systemd/user"
+override="$units/ornith-agent@Austin.service.d/20-ornith-ssh.conf"
+refresh_austin=false
+if [[ $role == worker && -f $units/ornith.service.d/zz-agents.conf ]] &&
+        ! cmp -s ornith-austin-ssh.conf "$override"; then
+    refresh_austin=true
+fi
+if [[ $refresh_austin == false && -f $stamp && $(cat "$stamp") == "$target" ]]; then
+    if [[ $role != worker || ! -f $state/austin-reload.pending ]]; then exit 0; fi
+fi
 if [[ $role == worker ]]; then
     dest="$HOME/.local/share/ornith"
     mkdir -p "$dest"
     mapfile -t modules < worker-modules.txt
     python3 -B -c 'import worker, routing, production, monitor, personal, secretary, lorry, providers, agents'
+    if [[ $refresh_austin == true ]]; then
+        # Leave a retry marker until the restarted worker passes its check.
+        touch "$state/austin-reload.pending"
+        install -D -m 644 ornith-austin-ssh.conf "$override"
+    fi
+    if [[ -f $state/austin-reload.pending ]]; then
+        systemctl --user daemon-reload
+    fi
     backup=$(mktemp -d "$state/previous.XXXXXX")
     for file in "${modules[@]}"; do
         if [[ -f $dest/$file ]]; then cp "$dest/$file" "$backup/"; fi
@@ -43,6 +62,7 @@ if [[ $role == worker ]]; then
         activate "$backup"
         exit 1
     fi
+    rm -f "$state/austin-reload.pending"
 else
     docker compose config --quiet
     previous=$(docker compose ps -q relay)

@@ -15,6 +15,7 @@ mapfile -t modules < worker-modules.txt
 systemctl --user stop ornith.service
 install -m 600 "${modules[@]}" "$dest/"
 install -m 644 ornith-agent@.service "$units/"
+install -D -m 644 ornith-austin-ssh.conf "$units/ornith-agent@Austin.service.d/20-ornith-ssh.conf"
 if ! "$python" "$dest/agents.py" migrate; then
     if [[ ! -e $dest/agents && ! -e $units/ornith.service.d/zz-agents.conf ]]; then
         echo "Migration failed before cutover. Starting the original worker." >&2

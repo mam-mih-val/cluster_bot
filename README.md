@@ -215,7 +215,8 @@ are required. The original single worker remains the default until migration.
 4. For diagnostics use `journalctl --user -u ornith-agent@Lorry.service -n 50`.
    Restart one idle specialist with `systemctl --user restart ornith-agent@Lorry.service`.
    Restarting ornith.service restarts the whole group. Normal worker updates
-   refresh Python modules together. Rerun enable-agents.sh for unit changes.
+   refresh Python modules together and install the Austin SSH override.
+   Rerun enable-agents.sh for other unit changes.
 
 ### Specialist diagnostics
 
@@ -1277,6 +1278,15 @@ Add these settings to `~/.config/ornith/worker.env`.
 CLUSTER_HOST=hpc
 CLUSTER_AUTH=key
 ```
+
+Austin uses the host temporary directories. In a systemd user service,
+`PrivateTmp=yes` can also create a user namespace where OpenSSH rejects
+root-owned system configuration. Jane and Lorry keep private temporary
+directories. Check Austin with
+`systemctl --user show ornith-agent@Austin.service -p PrivateTmp`.
+If it is still enabled after the first update, run
+`bash ~/cluster_bot/update.sh worker` once more. The new updater installs
+the instance override even if the old updater already recorded the revision.
 
 If you use an SSH agent, unlock the key. Run
 `systemctl --user import-environment SSH_AUTH_SOCK` from your desktop terminal.

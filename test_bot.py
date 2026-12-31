@@ -549,6 +549,15 @@ class TestBot(unittest.TestCase):
             )
 
     @patch.object(worker, "HOST", "hpc")
+    def test_service_ssh_config_error(self):
+        with patch.object(worker.subprocess, "run") as run:
+            run.return_value.returncode = 255
+            run.return_value.stderr = "Bad owner or permissions on /etc/ssh/ssh_config.d/private-name.conf"
+            reply = worker.cluster_read("cluster")
+            self.assertIn("PrivateTmp", reply)
+            self.assertNotIn("private-name", reply)
+
+    @patch.object(worker, "HOST", "hpc")
     def test_timeout_and_limit(self):
         with patch.object(worker.subprocess, "run") as run:
             run.return_value.returncode = 0

@@ -47,7 +47,7 @@ class UpdateTest(unittest.TestCase):
 
             remote.mkdir()
             run("git", "init", "-qb", "work")
-            for module in [*Path("worker-modules.txt").read_text().splitlines(), "worker-modules.txt", "update.sh"]:
+            for module in [*Path("worker-modules.txt").read_text().splitlines(), "worker-modules.txt", "update.sh", "ornith-austin-ssh.conf"]:
                 (remote / module).write_bytes(Path(module).read_bytes())
             (remote / ".gitignore").write_text(".env\n__pycache__/\n")
             commit()
@@ -65,6 +65,21 @@ class UpdateTest(unittest.TestCase):
                 return run("bash", "update.sh", role, cwd=repo, check=False)
 
             self.assertEqual(deploy("worker").returncode, 0)
+            units = base / ".config/systemd/user"
+            override = units / "ornith-agent@Austin.service.d/20-ornith-ssh.conf"
+            self.assertFalse(override.exists())
+            (units / "ornith.service.d").mkdir(parents=True)
+            (units / "ornith.service.d/zz-agents.conf").touch()
+            (base / "fail").touch()
+            self.assertNotEqual(deploy("worker").returncode, 0)
+            (base / "fail").unlink()
+            self.assertEqual(deploy("worker").returncode, 0)
+            self.assertIn("PrivateTmp=no", override.read_text())
+            self.assertIn("PrivateTmp=yes", Path("ornith-agent@.service").read_text())
+            log = (base / "services").read_text()
+            self.assertIn("--user daemon-reload\n--user restart ornith.service", log)
+            self.assertEqual(deploy("worker").returncode, 0)
+            self.assertEqual(log, (base / "services").read_text())
             dest = base / ".local/share/ornith/worker.py"
             old = dest.read_bytes()
             (remote / "extra.py").write_text("# new worker module")
