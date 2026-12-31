@@ -865,12 +865,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 def personal_model(system, data, structured, *, think=None, strict=False, stage=None):
     if strict:
         yield_to_foreground()
-        return model_request(system, data, structured, think=think, strict=True)
-    with foreground_model():
+        with diagnostics.inference():
+            return model_request(system, data, structured, think=think, strict=True)
+    with foreground_model(), diagnostics.inference(stage):
         return model_request(system, data, structured, think=think, stage=stage)
 
 
-@diagnostics.inference()
 def model_request(system, data, structured, *, think=None, strict=False, stage=None):
     def failure(reason, code="model_unavailable_or_invalid"):
         diagnostics.issue(code)
@@ -888,13 +888,13 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
     if stage == "route":
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=128)
     elif stage:
-        limit = 512 if stage == "select" else AGENT_MAX_TOKENS
+        limit = {"select": 512, "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=limit)
         data = reasoning.compact(system, data, AGENT_CONTEXT_SIZE - limit)
         if data is None:
             return failure("Specialist input too large.", "model_context_limit")
     # Stream privately so long thinking phases don't hit the old 90s whole-response timeout.
-    stream = stage == "answer"
+    stream = stage in ("answer", "brief")
     payload = {"model": MODEL, "stream": stream, "think": think, "options": options,
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}]}
@@ -904,9 +904,10 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
         request = urllib.request.Request(URL + "/api/chat", json.dumps(payload).encode(),
                                          {"Content-Type": "application/json"})
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with client.open(request, timeout=90 if think else 60) as response:
+        timeout = 30 if stage == "brief" else 90 if think else 60
+        deadline = time.monotonic() + (30 if stage == "brief" else 360)
+        with client.open(request, timeout=timeout) as response:
             if stream:
-                deadline = time.monotonic() + 360
                 chunks = []
                 for line in response:
                     if time.monotonic() >= deadline:
@@ -1031,11 +1032,10 @@ SPECIALIST_PROMPTS = {
              "An event's start time alone does not prove availability or attendance."),
     "Lorry": ("You are Lorry, a meticulous accountant with dry British wit. Be conversational and "
               "firm about overspending. Keep currencies separate and distinguish planned, paid "
-              "and estimated amounts. Use spending_overview for broad living costs and separate essentials "
-              "from all spending. One category cannot establish a total. For a payment discrepancy use "
-              "payment_matches with the owner's stated amount, even without a saved plan. A recollection "
-              "of past payments is not a budget instruction. Never identify a payee by amount alone. "
-              "Cite relevant IDs and flag unusually large charges for review."),
+              "and estimated amounts. Separate essentials from all spending. A recollection "
+              "of past payments is not a budget instruction. Never infer a payee, purpose or missed payment "
+              "from a category or amount alone. Give the period and currency, cite relevant IDs and flag "
+              "unusually large charges for review."),
 }
 
 
@@ -1145,14 +1145,16 @@ def lorry_tools(turn, con, job_id, reference):
         turn.tools[key] = (description, lambda c=cmd: personal.read_finance(con, c, job_id, personal_model))
     tools.finance(turn, con)
     investigation.add_tools(turn, con)
-    # During an outage, avoid forwarding unrelated charges and merchant labels.
-    turn.short_reports["category"] = lambda value: "\n".join(value.splitlines()[:2])
+    turn.selection_guidance = (
+        "Use spending_overview for broad living costs. One category cannot establish a total. "
+        "For a payment discrepancy use payment_matches with the owner's stated amount, "
+        "even without a saved plan."
+    )
     # Preserve exact filters as bound reads. No model-supplied strings enter a
     # command parser, even for less common merchant and period requests.
     if category := lorry.category_request(turn.question):
-        turn.tools["category"] = ("Requested category and period", lambda: lorry.category_report(
-            con, *category, datetime.now().strftime("%Y-%m")))
-        turn.initial.append("category")
+        turn.bind_read("category", "Requested category and period", lambda: lorry.category_report(
+            con, *category, datetime.now().strftime("%Y-%m"), concise=True))
     elif spending := lorry.spending_request(turn.question):
         month, currency, merchant = spending
         if month and currency and not merchant:
@@ -1160,13 +1162,11 @@ def lorry_tools(turn, con, job_id, reference):
             read = lambda: personal.summary(con, month, currency)
         else:
             read = lambda: lorry.spending_total(con, spending)
-        turn.tools["spending"] = ("Requested period, currency and merchant", read)
-        turn.initial.append("spending")
+        turn.bind_read("spending", "Requested period, currency and merchant", read)
     elif (plan := planning.parse(turn.question)) and plan.action == "show":
-        turn.tools["plan"] = ("Requested spending plan", lambda: planning.handle(con, plan))
-        if "plan" not in turn.initial:
-            turn.initial.append("plan")
+        turn.bind_read("plan", "Requested spending plan", lambda: planning.handle(con, plan))
     elif (intent := lorry.ledger_request(turn.question)) and intent[0] == "payments":
+        # A match by amount or label is only a lead. Keep the investigation open.
         turn.tools["payments"] = ("Requested payments across accounts", lambda: lorry.payment_report(con, *intent[1]))
         turn.initial.append("payments")
 

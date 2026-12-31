@@ -227,8 +227,9 @@ fewer since restart. Ornith reports mean time waiting for the specialist.
 That interval includes the specialist’s work and its local socket round trip.
 Do not add it to specialist elapsed time. Both services see the same relay
 queue wait. Model timing belongs to the process running the call.
-For the latest request, each completed routing, selection or answer call
-also shows Ollama's prompt tokens, requested context size and generated tokens.
+For the latest request, the Calls line gives the duration of each routing,
+selection, brief or answer call, including calls that timed out. Completed
+calls also show Ollama's prompt tokens, requested context size and generated tokens.
 Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
 Diagnostics contain counts and stage names without prompts or ledger rows.
@@ -433,7 +434,22 @@ sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately. The worker
 allows four reads per specialist, including additional pages. It can return
-one invalid read decision for correction.
+one invalid read decision for correction. The model can mark a lookup as
+the last one needed. If all required sources succeeded, the worker sends
+the evidence straight to the answer step. Repeating an identical lookup
+with no checks outstanding also ends selection on read-only turns.
+
+When a single category, spending or plan query already resolves the whole
+request, Lorry skips selection. One short call (shown as `brief`) sees the
+question and the verified report, with no tool menu or old dialogue. It
+uses up to 256 tokens with thinking off, a 30-second socket timeout and a
+30-second stream deadline. If it fails, Lorry returns the verified report.
+A category report compares the current month with up to six prior recorded
+months. If spending is unusually low, it can flag a larger charge seen in
+at least two prior months and a possible match within 10% elsewhere in
+the same currency. These leads never change a total or a classification.
+Questions about discrepancies and combined requests can still use the
+full investigation loop.
 
 Tool selection uses short structured replies with thinking disabled. For
 the final explanation, the selector can hand off to a separate plain-text
@@ -472,7 +488,8 @@ databases and synthetic service results. It sends no Telegram messages
 and requires no cluster or Google connection. It prints the answer,
 checks used, latency and pass criteria for each scenario. Review the
 answers alongside the scores. The finance cases include a broad spending
-question, a narrower follow-up and a disputed payment without a saved target.
+question, a single-call category lookup, a narrower follow-up and a disputed
+payment without a saved target.
 Text checks can miss a good paraphrase
 or accept a misleading answer. The regular unit tests supply simulated
 model decisions and run without Ollama.

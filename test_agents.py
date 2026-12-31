@@ -135,15 +135,17 @@ class Split(unittest.TestCase):
                                 answer = dict(tool="finish", summary="Checked my source.")
                             else:
                                 answer = dict(tool="tasks" if "tasks" in data["tools"] else "accounts", summary="")
-                        elif "category" in data["observations"]:
-                            answer = dict(tool="finish", summary=data["observations"]["category"])
                         elif "record_rent" in data["tools"]:
                             answer = dict(tool="record_rent", summary="")
                         elif data["observations"]:
                             answer = dict(tool="finish", summary="No matching debit in the imported months.")
                         else:
                             answer = dict(tool="rent_history", summary="")
-                    raw = json.dumps({"message": {"content": json.dumps(answer)}}).encode()
+                    content = json.dumps(answer)
+                    if payload.get("stream"):
+                        data = json.loads(payload["messages"][1]["content"])
+                        content = data["observations"]["category"]
+                    raw = json.dumps({"message": {"content": content}, "done": True}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))
                     raw = result.content

@@ -80,14 +80,13 @@ def add_tools(turn, con):
     category = {"type": "string", "enum": sorted(lorry.CATEGORIES), "required": True}
     def breakdown(category):
         # Keep the requested subset distinct from the cost of living as a whole.
-        return {"category_detail": lorry.category_report(con, category, None, cur, now),
+        return {"category_detail": lorry.category_report(con, category, None, cur, now, concise=True),
                 "whole_month": capabilities.spending_overview(con, cur, now)}
 
     def brief_category(value):
-        heading = value["category_detail"].splitlines()[0]
-        return heading + "\n" + capabilities.overview_summary(value["whole_month"])
+        return value["category_detail"] + "\n" + capabilities.overview_summary(value["whole_month"])
 
-    turn.register("category_summary", "One category's history and recent charges alongside monthly spending",
+    turn.register("category_summary", "One category's total and comparison with prior months alongside monthly spending",
                   breakdown, category=category)
     turn.short_reports["category_summary"] = brief_category
     turn.register("trace", "Compare labels and amounts across categories including transfers",

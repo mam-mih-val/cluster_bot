@@ -148,6 +148,8 @@ def detail(role, errors_only):
         if last:
             lines.append(f"Last #{last['id']} · queue {last['queue_s']}s · elapsed {last['ms']}ms"
                          f" · model {last['model_ms']}ms")
+            if last.get("stages"):
+                lines.append("Calls · " + " · ".join(f"{stage} {ms}ms" for stage, ms in last["stages"]))
             for stage, prompt, generated, window in last.get("generations", []):
                 lines.append(f"{stage} · prompt {prompt}/{window} · generated {generated}")
         if avg := state.get("averages"):

@@ -258,7 +258,7 @@ class RequestMetrics:
                 record["specialist_ms"] += round((time.monotonic()-start)*1000)
 
     @contextmanager
-    def inference(self):
+    def inference(self, stage=None):
         start = time.monotonic()
         try:
             yield
@@ -266,7 +266,10 @@ class RequestMetrics:
             record = self.active.get()
             if record is not None:
                 record["calls"] += 1
-                record["model_ms"] += round((time.monotonic()-start)*1000)
+                elapsed = round((time.monotonic()-start)*1000)
+                record["model_ms"] += elapsed
+                if stage:
+                    record.setdefault("stages", []).append((stage, elapsed))
 
     def snapshot(self):
         with self.lock:

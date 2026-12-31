@@ -847,7 +847,49 @@ def category_request(text):
         return category, filters[0], filters[1]
 
 
-def category_report(con, category, period, currency, now):
+def category_brief(con, category, currency, target, months, totals, counts, previous):
+    """Summarize posted amounts, keeping potential miscategorizations separate."""
+    amount = totals[target]
+    count = counts[target]
+    if count:
+        lines = [f"In {target}, {count} imported {'charge is' if count == 1 else 'charges are'} "
+                 f"tagged {category}, totaling {fmt(amount)} {currency}."]
+    else:
+        lines = [f"No imported {currency} charges are tagged {category} in {target}."]
+    if not months:
+        return lines[0]
+
+    n = len(months)
+    average = (sum(totals[m] for m in months) + n // 2) // n
+    if n == 1:
+        lines.append(f"In {months[0]} the recorded total was {fmt(average)} {currency}.")
+    else:
+        zero = sum(not counts[m] for m in months)
+        note = f" ({zero} with no matching charges)" if zero else ""
+        lines.append(f"The previous {n} recorded months{note} averaged {fmt(average)} {currency}.")
+
+    # Explain a shortfall using repeated amounts across distinct months, never
+    # identities inferred from labels. No candidate contributes to the total.
+    repeated = [cost for cost, seen in previous.items() if len(seen) >= 2 and cost > amount]
+    if amount < average and repeated:
+        cost = max(repeated, key=lambda c: (len(previous[c]), c))
+        seen = ", ".join(sorted(previous[cost]))
+        lines.append(f"A {fmt(cost)} {currency} charge was tagged {category} in {seen}, "
+                     f"but none of that amount appears in this category in {target}.")
+        margin = cost // 10
+        match = con.execute("""SELECT id,-cents,category FROM entries WHERE currency=?
+            AND substr(day,1,7)=? AND category!=? AND cents BETWEEN ? AND ?
+            ORDER BY abs(cents+?),day DESC,id DESC LIMIT 1""",
+            (currency, target, category, -cost-margin, -cost+margin, cost)).fetchone()
+        if match:
+            lines.append(f"Check #{match[0]} ({fmt(match[1])} {currency}, {match[2]}). "
+                         "The amount alone cannot confirm its purpose.")
+        else:
+            lines.append("A payment may be missing from the import or classified differently.")
+    return " ".join(lines)
+
+
+def category_report(con, category, period, currency, now, *, concise=False):
     available = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
     if not available:
         return "No statements loaded. Send /lorry to import one."
@@ -861,15 +903,23 @@ def category_report(con, category, period, currency, now):
         SELECT DISTINCT substr(day,1,7) AS m FROM entries WHERE currency=?
         AND category!='transfer' AND substr(day,1,7)<? ORDER BY m DESC LIMIT 6""", (currency, now))]
     target = period or now
-    totals = Counter()
+    totals, counts = Counter(), Counter()
+    previous = defaultdict(set)
     recent = []
     for entry, day, description, cents in con.execute("""
             SELECT id,day,description,cents FROM entries WHERE currency=? AND category=?
-            AND cents<0 ORDER BY day DESC,id DESC""", (currency, category)):
-        if day[:7] in months or day[:7] == target:
-            totals[day[:7]] -= cents
-            if len(recent) < 8:
-                recent.append(f"#{entry} · {day} · {label(description)} · {fmt(-cents)}")
+            AND cents<0 AND substr(day,1,7) BETWEEN ? AND ? ORDER BY day DESC,id DESC""",
+            (currency, category, months[-1] if months else target, target)):
+        month = day[:7]
+        totals[month] -= cents
+        counts[month] += 1
+        if concise:
+            if month != target:
+                previous[-cents].add(month)
+        elif len(recent) < 8:
+            recent.append(f"#{entry} · {day} · {label(description)} · {fmt(-cents)}")
+    if concise:
+        return category_brief(con, category, currency, target, months, totals, counts, previous)
     lines = [f"{category.title()} · {currency} · {target} · {fmt(totals[target])}"]
     if months:
         total = sum(totals[m] for m in months)

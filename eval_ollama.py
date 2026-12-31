@@ -56,7 +56,7 @@ def evaluate():
         results = []
         hint = None
 
-        def check(case, question, expected, required=(), terms=(), clarify=False):
+        def check(case, question, expected, required=(), terms=(), clarify=False, calls=None):
             nonlocal hint
             uid = len(results) + 1
             send.reset_mock()
@@ -74,12 +74,16 @@ def evaluate():
                           clarification=bool(hint) == clarify,
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
+            if calls is not None:
+                checks["calls"] = trace["calls"] == calls
             results.append(all(checks.values()))
             print(json.dumps(dict(case=case, checks=checks, tools=names, elapsed_ms=trace["ms"],
                                   answer=answer), ensure_ascii=False), flush=True)
 
         check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
               ["spending_overview|category_summary"], [r"9[ ,]?600"])
+        check("direct_category", "Lorry, what are my housing expenses?", {},
+              ["category"], [r"1[ ,]?500", "RUB"], calls=1)
         check("category", "Lorry, what did housing alone cost me this month in RUB?", {},
               ["category|category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
         check("discrepancy", "But I paid about 25000 RUB each month in rent. What might explain that?", {},

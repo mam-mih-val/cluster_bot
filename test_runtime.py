@@ -82,7 +82,7 @@ class Runtime(unittest.TestCase):
         self.assertIn("Saved 34,000.00 RUB", reply)
         self.assertFalse(planning.saved(self.db, "USD", self.month))
         self.assertNotIn("pending_rent", worker.previous_read("Lorry"))
-        self.request("Lorry, show my plan", decision("finish", "Housing."))
+        self.request("Lorry, show my plan", "Housing.")
         self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
         self.request("Did I pay it last month?", '{"agent":"Lorry"}', decision("rent_history"),
                      decision("finish", "One transfer, payee uncertain."))
@@ -178,9 +178,24 @@ class Runtime(unittest.TestCase):
         with self.assertRaises(ValueError):
             worker.consult("Austin", "Jane and Lorry, check my tasks and spending", 2)
 
+    def test_direct_answer_cannot_skip_checks_or_hide_failures(self):
+        turn = reasoning.Turn("Check both", "")
+        turn.bind_read("one", "First", lambda: "first")
+        turn.register("two", "Second", lambda: "second")
+        turn.requirements["both"] = {"two"}
+        self.model.side_effect = [decision("two", final_read=True), "Checked both."]
+        self.assertEqual(turn.run(self.model, think=True), ("Checked both.", "finish"))
+        self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list], ["select", "answer"])
+        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"one", "two"})
+
+        turn = reasoning.Turn("Check one", "")
+        turn.register("one", "First", lambda: {"error": "unavailable"})
+        self.model.side_effect = [decision("one", final_read=True), decision("finish", "No data.")]
+        self.assertIn("Could not verify", turn.run(self.model, think=True)[0])
+
     def test_model_plan_and_repair_are_bounded(self):
         turn = reasoning.Turn("Compare", "", {"a": ("A", lambda: 1), "b": ("B", lambda: 2)})
-        self.model.side_effect = [decision("a", checks=["a", "b"]), decision("finish", "Incomplete"),
+        self.model.side_effect = [decision("a", checks=["a", "b"], final_read=True), decision("finish", "Incomplete"),
                                   decision("b"), decision("finish", "Covered")]
         self.assertEqual(turn.run(self.model, think=False), ("Covered", "finish"))
         self.assertEqual(self.model.call_args_list[1].args[1]["outstanding"], ["b"])

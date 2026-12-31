@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import agents
 import capabilities
 import lorry
 import personal
@@ -98,6 +99,69 @@ class Answers(unittest.TestCase):
         self.assertEqual(evidence["months"][str(self.last)[:7]]["closest"][0]["id"], 5)
         self.assertEqual(planning.saved(self.db, "RUB", str(self.day)[:7]), {})
 
+    def test_complete_lookup_skips_selection_and_survives_timeout(self):
+        earlier = self.last.replace(day=1) - timedelta(days=1)
+        with self.db as db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                VALUES(?,'RUB','main','Private label',-2500000,'housing')""", (earlier.isoformat(),))
+        reply = self.process("Lorry, what are my housing expenses?", TimeoutError())
+        self.ollama.assert_called_once()
+        self.assertEqual(self.ollama.call_args.kwargs["timeout"], 30)
+        request, = self.requests
+        self.assertTrue(request["stream"])
+        self.assertFalse(request["think"])
+        self.assertEqual(request["options"]["num_predict"], 256)
+        self.assertNotIn("format", request)
+        self.assertNotIn("tools", self.inputs[0])
+        self.assertEqual(set(self.inputs[0]["observations"]), {"category"})
+        self.assertNotIn("Private label", str(request))
+        for fact in ("1,500.00 RUB", "25,000.00 RUB", str(earlier)[:7], str(self.last)[:7],
+                     "#4", "24,700.00 RUB", "transfer", "cannot confirm"):
+            self.assertIn(fact, reply)
+        for value in ("9,800", "9,600", "Private label", "incomplete", "missed", "rent"):
+            self.assertNotIn(value, reply)
+        state = diagnostics.snapshot()
+        self.assertEqual(state["last"]["issue"], "model_timeout")
+        self.assertEqual(state["last"]["stages"], [("brief", state["last"]["model_ms"])])
+        with patch.object(agents, "request", return_value=dict(state, storage="readable")):
+            health = agents.detail("Lorry", False)
+        self.assertIn("Calls · brief", health)
+        self.assertNotIn("1,500", health)
+
+    def test_brief_deadline_includes_startup_and_never_sends_late_text(self):
+        with patch.object(worker, "time", wraps=worker.time) as clock:
+            clock.monotonic.side_effect = [0, 29, 31]
+            self.ollama.return_value = final("late answer")
+            with diagnostics.trace("Lorry", 2):
+                result = worker.model_request("Report", {"context": {}, "observations": {}}, False,
+                                              think=False, stage="brief")
+        self.assertEqual(result, "")
+        self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
+
+    def test_distinct_months_and_currency_required_for_recurring_amount(self):
+        earlier = self.last.replace(day=1) - timedelta(days=1)
+        with self.db as db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                VALUES(?,?,'main','Private label',-2500000,'housing')""",
+                [(self.last.isoformat(), "RUB"), (earlier.isoformat(), "USD")])
+        reply = self.process("Lorry, what are my housing expenses in RUB?", TimeoutError())
+        self.assertIn("50,000.00 RUB", reply)
+        self.assertNotIn("#4", reply)
+        reply = self.process("Lorry, how much did I spend on housing last month in RUB?", TimeoutError())
+        self.assertIn("50,000.00 RUB", reply)
+        self.assertNotIn("1,500.00", reply)
+
+    def test_model_can_request_one_read_and_go_straight_to_reasoning(self):
+        decision = response({"message": {"content": json.dumps(
+            {"tool": "spending_overview", "final_read": True})}, "done": True})
+        reply = self.process("Lorry, what does everyday life cost me?", decision,
+                             final("Essential categories total 9,600 RUB."))
+        self.assertIn("9,600", reply)
+        self.assertEqual([r["think"] for r in self.requests], [False, True])
+        self.assertIn("final_read", self.requests[0]["format"]["properties"])
+        self.assertNotIn("tools", self.inputs[-1])
+        self.assertEqual(self.inputs[-1]["observations"]["spending_overview"]["total"], "9,800.00")
+
     def test_partial_category_is_distinct_from_household_total(self):
         reply = self.process("Lorry, how much does everyday life cost me?",
                              select("category_summary", category="groceries"), TimeoutError())
@@ -111,11 +175,11 @@ class Answers(unittest.TestCase):
 
     def test_repeated_read_can_finish_without_another_query(self):
         result = self.process("Lorry, compare my expenses", select("spending_overview"),
-                              select("spending_overview"), select("spending_overview"),
-                              final("Essential categories total 9,600 RUB."))
+                              select("spending_overview"), final("Essential categories total 9,600 RUB."))
         self.assertIn("9,600", result)
         self.assertNotIn("format", self.requests[-1])
         self.assertEqual(len(diagnostics.snapshot()["last"]["checks"]), 1)
+        self.assertEqual(len(self.requests), 3)
 
     def test_unavailable_does_not_publish_transaction_rows_or_lose_followup(self):
         reply = self.process("Lorry, please explain these outgoings", select("transactions"), TimeoutError())
@@ -137,7 +201,9 @@ class Answers(unittest.TestCase):
                                       "message": {"content": "private partial"}}), "model_output_limit"),
                            (final('{"rows":[{"label":"private partial"}]}'), "unsafe_answer"),
                            (final("I saved private partial"), "unsafe_answer")]:
-            reply = self.process("Lorry, what are my housing expenses?", select("finish"), bad)
+            reply = self.process("Lorry, what are my housing expenses?", bad)
+            self.assertEqual(len(self.requests), 1)
+            self.assertNotIn("incomplete", reply)
             self.assertIn("1,500.00", reply)
             self.assertNotIn("Private label", reply)
             self.assertNotIn("private partial", reply)

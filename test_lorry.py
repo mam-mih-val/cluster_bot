@@ -30,9 +30,12 @@ class Lorry(unittest.TestCase):
         question = "Lorry, what are my housing costs?"
         voice, prompt = worker.route_voice(question)
         self.assertEqual(voice, "Lorry")
-        with patch.object(worker, "personal_model", return_value='{"tool":"finish","summary":"Rent was 400."}') as model:
-            self.assertEqual(worker.agent_request(question, voice, prompt, 1), "Rent was 400.")
-            self.assertIn("400.00", model.call_args.args[1]["observations"]["category"])
+        reply = "Housing averaged 200.00 RUB in the previous two recorded months."
+        with patch.object(worker, "personal_model", return_value=reply) as model:
+            self.assertEqual(worker.agent_request(question, voice, prompt, 1), reply)
+            model.assert_called_once()
+            self.assertEqual(model.call_args.kwargs["stage"], "brief")
+            self.assertIn("200.00", model.call_args.args[1]["observations"]["category"])
         answer = self.chat(prompt)
         self.ask.assert_not_called()
         self.assertIn("Budget average · 200.00", answer)
