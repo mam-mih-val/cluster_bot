@@ -173,7 +173,8 @@ class Voices(IsolatedWorker):
                 worker.answer({"prompt":"hello", "voice":name}, {"think":False, "pairs":[]})
                 self.assertEqual(gen.call_args.args[0]["think"], True)
                 worker.agent_request(name + ", show me updates", name, "show me updates", 1)
-                self.assertEqual(json.loads(client.open.call_args.args[0].data)["think"], True)
+                # Tool selection is fast even when the final reply uses thinking.
+                self.assertFalse(json.loads(client.open.call_args.args[0].data)["think"])
 
 
 class AgentRouting(IsolatedWorker):

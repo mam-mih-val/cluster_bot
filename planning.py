@@ -245,4 +245,4 @@ def rent_history(con):
         target = saved(con, cur, month).get("housing")
         if target:
             plans.append(rent_check(con, Request("show", cur, "housing", target), save=False))
-    return "\n".join(plans) or "No current housing target. Ask for the amount and currency."
+    return "\n".join(plans) or "No saved housing target. Payments may still appear in the ledger."

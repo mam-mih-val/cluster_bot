@@ -213,6 +213,14 @@ class RequestMetrics:
         if record is not None:
             record.setdefault("checks", []).append((name, round((time.monotonic()-start)*1000), outcome))
 
+    def generation(self, stage, event, window):
+        record = self.active.get()
+        if record is not None:
+            # Never copy arbitrary fields, text, or thinking from the model.
+            counts = [event.get(k, 0) for k in ("prompt_eval_count", "eval_count")]
+            if all(type(n) is int for n in counts):
+                record.setdefault("generations", []).append((stage, *counts, window))
+
     def issue(self, code):
         record = self.active.get()
         if record is not None and not record["issue"]:

@@ -1,4 +1,5 @@
 """Typed, read-only views of the real data sources. All dates use the owner's local day."""
+from calendar import monthrange
 from datetime import date, datetime, timedelta
 from itertools import islice
 import re
@@ -65,7 +66,96 @@ def transactions(con, *, currency=None, start=None, end=None, merchant=None,
                    start=start or "all imported", end=last.isoformat())
 
 
+def spending_overview(con, currency=None, month=None):
+    """Actual debits grouped across categories, with no budget estimates mixed in."""
+    available = planning.currencies(con)
+    currency = currency or (available[0] if len(available) == 1 else None)
+    if currency not in available:
+        return {"needs": "currency or statement import", "available_currencies": available}
+    month = month or date.today().strftime("%Y-%m")
+    first = date.fromisoformat(month + "-01")
+    end = first.replace(day=monthrange(first.year, first.month)[1])
+    prefs = dict(con.execute("SELECT category,essential FROM needs"))
+    rows = con.execute("""SELECT category, -sum(cents), count(*) FROM entries
+        WHERE currency=? AND day BETWEEN ? AND ? AND cents<0 AND category!='transfer'
+        GROUP BY category ORDER BY -sum(cents) DESC""", (currency, first.isoformat(), end.isoformat()))
+    total = essential = 0
+    breakdown = {}
+    for category, cents, count in rows:
+        need = bool(lorry.essential_preference(prefs, category, category in lorry.DEFAULT_NEEDS))
+        total += cents
+        if need:
+            essential += cents
+        breakdown[category] = dict(amount=lorry.fmt(cents), charges=count, essential=need)
+    largest = con.execute("""SELECT id,category,-cents FROM entries WHERE currency=? AND day BETWEEN ? AND ?
+        AND cents<0 AND category!='transfer' ORDER BY cents,id LIMIT 1""",
+        (currency, first.isoformat(), end.isoformat())).fetchone()
+    return dict(source="monthly spending", month=month, currency=currency,
+                scope="Imported debits excluding transfers. Essentials use category preferences. Coverage may be partial.",
+                total=lorry.fmt(total), essentials=lorry.fmt(essential), categories=breakdown,
+                largest=dict(id=largest[0], category=largest[1], amount=lorry.fmt(largest[2])) if largest else None)
+
+
+def payment_matches(con, amount, currency=None, tolerance_percent=10):
+    """Compare a stated amount with debits across all accounts, independent of any plan."""
+    available = planning.currencies(con)
+    currency = currency or (available[0] if len(available) == 1 else None)
+    if currency not in available:
+        return {"needs": "currency or statement import", "available_currencies": available}
+    today = date.today()
+    start = today.replace(day=1)
+    months = [start.isoformat()[:7]]
+    for _ in range(6):
+        start = (start - timedelta(days=1)).replace(day=1)
+        months.append(start.isoformat()[:7])
+    cents = amount * 100
+    margin = amount * tolerance_percent
+    # Rank within each month. One busy month must not displace the others.
+    rows = con.execute("""SELECT id, day, category, -cents FROM entries
+        WHERE currency=? AND day BETWEEN ? AND ? AND cents BETWEEN ? AND ?
+        ORDER BY abs(cents+?), day DESC, id DESC""",
+        (currency, start.isoformat(), today.isoformat(), -cents-margin, -cents+margin, cents))
+    candidates = {month: {"count": 0, "closest": []} for month in months}
+    for entry, day, category, cost in rows:
+        group = candidates[day[:7]]
+        group["count"] += 1
+        if len(group["closest"]) < 2:
+            group["closest"].append(dict(id=entry, day=day, category=category, amount=lorry.fmt(cost)))
+    return dict(source="payment candidates", currency=currency, amount=lorry.fmt(cents),
+                tolerance_percent=tolerance_percent, months=candidates,
+                scope="All imported debits including transfers. A match cannot prove purpose. Missing imports are possible.")
+
+
+def overview_summary(data):
+    if "needs" in data:
+        return "Please specify the currency or import a statement."
+    if not data["categories"]:
+        return f"No matching imported spending for {data['month']} in {data['currency']}."
+    return (f"{data['month']} · {data['currency']} · imported spending {data['total']} excluding transfers. "
+            f"Essential categories total {data['essentials']}. Coverage may be incomplete.")
+
+
+def matches_summary(data):
+    if "needs" in data:
+        return "Please specify the currency or import a statement."
+    months = [key for key, group in data["months"].items() if group["count"]]
+    return (f"Debits within {data['tolerance_percent']}% of {data['amount']} {data['currency']} "
+            f"including transfers in {len(months)} of {len(data['months'])} months. "
+            "The amount alone cannot confirm the purpose.")
+
+
 def finance(turn, con, *, proposals=True):
+    turn.register("spending_overview",
+                  "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
+                  lambda **args: spending_overview(con, **args), currency=CURRENCY,
+                  month={"type": "string", "pattern": r"[0-9]{4}-(?:0[1-9]|1[0-2])"})
+    turn.register("payment_matches",
+                  "Check recurring payments across categories and transfers, no saved plan needed. "
+                  "Use amount in whole currency units, not cents. Default ±10%, current and six prior months.",
+                  lambda **args: payment_matches(con, **args), currency=CURRENCY,
+                  amount={"type": "integer", "required": True, "minimum": 1, "maximum": 10**12},
+                  tolerance_percent={"type": "integer", "minimum": 0, "maximum": 20})
+    turn.short_reports.update(spending_overview=overview_summary, payment_matches=matches_summary)
     turn.register("transactions",
                   "Search all accounts. Inclusive ISO dates, exact amount_cents or merchant substring. "
                   "Default spending excludes transfers. debits includes transfers. all includes credits. "

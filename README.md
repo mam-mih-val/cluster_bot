@@ -227,6 +227,11 @@ fewer since restart. Ornith reports mean time waiting for the specialist.
 That interval includes the specialist’s work and its local socket round trip.
 Do not add it to specialist elapsed time. Both services see the same relay
 queue wait. Model timing belongs to the process running the call.
+For the latest request, each completed routing, selection or answer call
+also shows Ollama's prompt tokens, requested context size and generated tokens.
+Zero can mean the server omitted a count. `/errors lorry` distinguishes
+timeouts, empty replies, incomplete streams and context or output limits.
+Diagnostics contain counts and stage names without prompts or ledger rows.
 
 High queue times can reflect the one-second polling interval, a busy
 specialist or a request awaiting routing. When model time dominates,
@@ -428,8 +433,16 @@ sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately. The worker
 allows four reads per specialist, including additional pages. It can return
-one invalid read decision for correction. A failed or incomplete analysis
-can still show the evidence the worker obtained.
+one invalid read decision for correction.
+
+Tool selection uses short structured replies with thinking disabled. For
+the final explanation, the selector can hand off to a separate plain-text
+call with thinking enabled. That call has no tool controls or command parser.
+The worker reads its stream privately and sends the completed reply to
+Telegram. A failed analysis can show a short report from checked sources.
+Structured transaction pages stay out of fallback messages. With history
+enabled, the specialist keeps an incomplete question and the names of its
+checks in short-lived context for follow-ups. It rechecks the source for facts.
 
 - “Austin, which of my array jobs are waiting for resources?” Austin can
   page through the queue and inspect a specific array task by ID.
@@ -458,7 +471,9 @@ From the checkout with the worker environment loaded, run
 databases and synthetic service results. It sends no Telegram messages
 and requires no cluster or Google connection. It prints the answer,
 checks used, latency and pass criteria for each scenario. Review the
-answers alongside the scores. Text checks can miss a good paraphrase
+answers alongside the scores. The finance cases include a broad spending
+question, a narrower follow-up and a disputed payment without a saved target.
+Text checks can miss a good paraphrase
 or accept a misleading answer. The regular unit tests supply simulated
 model decisions and run without Ollama.
 
@@ -778,6 +793,18 @@ a vendor disagree, he stops applying that inference. Individual corrections
 stay in place.
 
 ### Investigate spending
+
+For broad questions about living costs, Lorry can retrieve monthly totals
+across all categories, a subtotal using essential category preferences,
+and the largest debit. These are imported expenses excluding transfers.
+The current month is the default. Specify a currency if you keep several.
+
+When a payment seems missing, give the approximate amount. Lorry can
+check the current and six prior months across all accounts, including
+transfers, without a saved plan. The comparison uses whole currency units
+and defaults to a 10% tolerance. It shows the two closest candidates per
+month and the count of matches. Matching amounts alone cannot confirm
+a payment's purpose. A past payment estimate does not authorize a plan edit.
 
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
 or “Lorry, why is my spending unusually high?” For a single category Lorry
@@ -1133,15 +1160,32 @@ include sensitive details from your calendar, finances or cluster. The
 worker does not store hidden model reasoning in conversation memory. Clearing general chat leaves finance history, saved rules,
 tasks, calendar entries and project settings intact.
 
-Specialist decisions use `AGENT_CONTEXT_SIZE=8192` by default to leave room for history and observations.
+For a 16K Qwen worker, check these specialist settings in
+`~/.config/ornith/worker.env`. Updates preserve existing values, including
+an older explicit 8192-token limit.
+
+```dotenv
+AGENT_CONTEXT_SIZE=16384
+AGENT_MAX_TOKENS=3072
+PERSONAL_THINKING=true
+AUSTIN_THINKING=true
+```
+
+Restart with `systemctl --user restart ornith.service` after editing.
+Check `/model` for the requested settings and `/ollama` for loaded context
+when the server provides it. AGENT_MAX_TOKENS covers thinking and the
+visible answer together. The worker estimates input size before each
+specialist decision and explanation. It drops older exchanges and trims
+large pages while preserving totals and marking omitted rows.
+
 General chat uses six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.
 Try `/mode fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
 Edit `~/.config/ornith/worker.env` and restart the worker.
 
-Austin, Jane and Lorry request Ollama thinking mode by default, including after a
-restart or `/mode fast`. Thinking may take longer. Use a model that supports it.
+Austin, Jane and Lorry request thinking for final explanations by default,
+including after a restart or `/mode fast`. Thinking may take longer.
 If your model cannot run in thinking mode, set `AUSTIN_THINKING=false` for Austin
 and `PERSONAL_THINKING=false` for Jane and Lorry in the worker environment and restart the worker.
 

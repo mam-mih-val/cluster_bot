@@ -47,6 +47,9 @@ def evaluate():
             db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
                               VALUES(?,'RUB','sample',?,?,?)""",
                            [(last.isoformat(), "Oak", -3400000, "transfer"),
+                            (date.today().isoformat(), "Market", -810000, "groceries"),
+                            (date.today().isoformat(), "Residence", -150000, "housing"),
+                            (date.today().isoformat(), "Unknown", -2470000, "transfer"),
                             ("2020-01-03", "Basil", -12345, "other"),
                             ("2020-01-11", "Different", -7540, "other"),
                             ("2020-02-02", "Basil", -9770, "other")])
@@ -75,6 +78,12 @@ def evaluate():
             print(json.dumps(dict(case=case, checks=checks, tools=names, elapsed_ms=trace["ms"],
                                   answer=answer), ensure_ascii=False), flush=True)
 
+        check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
+              ["spending_overview|category_summary"], [r"9[ ,]?600"])
+        check("category", "Lorry, what did housing alone cost me this month in RUB?", {},
+              ["category|category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
+        check("discrepancy", "But I paid about 25000 RUB each month in rent. What might explain that?", {},
+              ["payment_matches|transactions|trace"], [r"24[ ,]?700", "transfer"])
         booked = {"housing": 3400000}
         amount = r"34[ ,]?000|34k"
         check("hypothetical", "Lorry, if my rent rose to 58000 RUB per month, could I manage?", {})

@@ -2,6 +2,7 @@
 from datetime import date, timedelta
 import re
 
+import capabilities
 import lorry
 import planning
 
@@ -77,8 +78,18 @@ def add_tools(turn, con):
         "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
     })
     category = {"type": "string", "enum": sorted(lorry.CATEGORIES), "required": True}
-    turn.register("category_summary", "Monthly totals and recent charges",
-                  lambda category: lorry.category_report(con, category, None, cur, now), category=category)
+    def breakdown(category):
+        # Keep the requested subset distinct from the cost of living as a whole.
+        return {"category_detail": lorry.category_report(con, category, None, cur, now),
+                "whole_month": capabilities.spending_overview(con, cur, now)}
+
+    def brief_category(value):
+        heading = value["category_detail"].splitlines()[0]
+        return heading + "\n" + capabilities.overview_summary(value["whole_month"])
+
+    turn.register("category_summary", "One category's history and recent charges alongside monthly spending",
+                  breakdown, category=category)
+    turn.short_reports["category_summary"] = brief_category
     turn.register("trace", "Compare labels and amounts across categories including transfers",
                   lambda category: trace(con, cur, category, now), category=category)
     for key in named if len(named) == 1 and requested(question) else []:
