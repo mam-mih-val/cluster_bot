@@ -141,6 +141,22 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
                 return status
         self.fail(status)
 
+    def test_build_changes_tracked_script(self):
+        self.automation_setup()
+        with (self.root / "cmake").open("a") as script:
+            script.write('echo "# generated" >> batch/run_fill.sh\n')
+        self.automate("dirty")
+        status = self.tick_until("dirty", "failed")
+        self.assertIn("Tracked changes", status)
+        self.assertIn("batch/run_fill.sh", status)
+        self.assertFalse((self.root / "output/dirty").exists())
+
+    def test_preview_output_symlink(self):
+        self.automation_setup()
+        (self.root / "output").symlink_to(self.root / "batch")
+        with self.assertRaisesRegex(prod.PreflightError, "output directory is a symlink"):
+            self.request("/flo flo first auto")
+
     def test_auto(self):
         self.automation_setup()
         self.automate("first")

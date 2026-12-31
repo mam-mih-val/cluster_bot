@@ -230,6 +230,10 @@ class AgentRouting(IsolatedWorker):
             with patch.object(worker, "personal_model", return_value=raw):
                 self.assertIsNone(worker.choose_agent("anything due?"))
 
+    def test_flo_direct_preview(self):
+        self.assertEqual(worker.route_voice("Austin, run flo for ncx-flo jam2.md2.2026.12.31"),
+                         ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 auto"))
+
     def test_missing_run_and_reversed_project(self):
         import relay
         with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),

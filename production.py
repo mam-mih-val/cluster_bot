@@ -1253,10 +1253,16 @@ FLO_INPUTS = r"""
 set -euo pipefail
 root=$1 run=$2 stage=$3 lists=$4 model=$5 efficiency=$6 setup=$7 expected=$8 exclude=$9
 work=$root/output/$run
-cd -P -- "$root"
-[[ $PWD == "$root" && ! -L output && ! -L $work ]] || exit 11
-[[ -z $(git status --porcelain --untracked-files=no) ]] || exit 11
-revision=$(git rev-parse HEAD)
+cd -P -- "$root" || exit 22
+[[ $PWD == "$root" ]] || exit 23
+[[ ! -L output ]] || exit 24
+[[ ! -L $work ]] || exit 25
+dirty=$(git status --porcelain --untracked-files=no) || exit 26
+if [[ -n $dirty ]]; then
+    printf '%s\n' "$dirty"
+    exit 11
+fi
+revision=$(git rev-parse HEAD) || exit 27
 export LC_ALL=C
 shopt -s nullglob
 inputs=()
@@ -1467,6 +1473,24 @@ def submission_failure(raw, work, stage):
     return "\n".join(lines)
 
 
+def check_flo_project(result):
+    if result.returncode == 11:
+        raw = result.stdout
+        changes = clean_log(raw.encode() if isinstance(raw, str) else raw).strip()
+        detail = changes[:500] + ("…" if len(changes) > 500 else "")
+        raise PreflightError(f"Tracked changes detected. Review git status before retrying.\n{detail}")
+    errors = {
+        22: "Cannot enter the configured project directory. Check path and permissions.",
+        23: "Project path differs from its physical path. Check for symlinks.",
+        24: "The output directory is a symlink.",
+        25: "The run directory is a symlink.",
+        26: "git status failed. Cannot verify tracked changes.",
+        27: "Cannot resolve Git HEAD.",
+    }
+    if result.returncode in errors:
+        raise PreflightError(errors[result.returncode])
+
+
 def flo_handle(ssh, args, plan=None, chain=None):
     stages = {
         "fill": "sbatch run_fill.sh → fill",
@@ -1509,6 +1533,7 @@ def flo_handle(ssh, args, plan=None, chain=None):
         raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
     work = f"{root}/output/{run}"
     if result.returncode:
+        check_flo_project(result)
         if result.returncode == 21 and plan and stage in ("fill", "correlations"):
             raise PreflightError(submission_failure(result.stdout, work, stage))
         check = f"{work}/process.log" if stage == "report" else work
@@ -1520,7 +1545,6 @@ def flo_handle(ssh, args, plan=None, chain=None):
             raise PreflightError(f"{stage} input check failed before execution. "
                                  + (error[:420] or "Check site tools and input file permissions."))
         raise PreflightError({
-            11: "Check project path, symlinks and tracked changes.",
             12: "Check generated scripts, build, lists, model, geometry and efficiency.",
             13: "Output already exists. Refusing to overwrite.",
             14: "Run inputs or build changed. Check the run and preview again.",
@@ -1665,6 +1689,7 @@ def chain_request(ssh, args, approved=None):
         result = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, text=True, timeout=60)
     except (OSError, subprocess.TimeoutExpired):
         raise PreflightError("SSH inspection failed.")
+    check_flo_project(result)
     if result.returncode or not re.fullmatch(r"[1-9]\d* [a-f0-9]{64}", result.stdout.strip()):
         raise PreflightError("Check lists, model, efficiency, source files and unused output name.")
     count, inputs = result.stdout.split()

@@ -526,6 +526,9 @@ def route_voice(prompt):
         auto = re.fullmatch(rf"(?:(?:can|could|would) you )?(?:please )?(?:run|start|launch) "
                             rf"(?:the )?flo(?:_env)? auto(?: for| on)?(?: ({production.NAME}))?"
                             rf"(?: (?:as|with run name) ({production.NAME}))?", prompt.rstrip(".!?"), re.I)
+        if not auto:
+            auto = re.fullmatch(rf"(?:please )?(?:run|start|launch) flo for ({production.NAME}) "
+                                rf"({production.NAME})", prompt.rstrip(".!?"), re.I)
         if auto:
             project, run = auto.groups()
             return "Austin", f"/flo {project} {run} auto" if run else "/flo " + (project + " " if project else "") + "auto"
