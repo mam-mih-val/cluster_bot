@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import lorry
 import personal
 import planning
 import production
+import reasoning
 import worker
 
 
@@ -120,8 +121,7 @@ class Conversations(unittest.TestCase):
             self.process("Austin, show my jobs", choose("jobs"), choose("finish", "Partial queue."))
             read.assert_called_once()
             view = self.model.call_args.args[1]["observations"]["jobs"]
-            self.assertLessEqual(len(view), 1500)
-            self.assertIn("partial", view)
+            self.assertEqual(view.strip(), ("PENDING " * 500).strip())
 
     def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
@@ -132,3 +132,86 @@ class Conversations(unittest.TestCase):
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])
             self.assertIn("123_4", str(self.model.call_args_list[1].args[1]["observations"]["jobs"]))
+
+
+class EvidenceCoverage(unittest.TestCase):
+    def test_two_months_require_two_returned_scopes(self):
+        turn = reasoning.Turn("Compare January and February 2025 spending", "")
+        turn.register("spending_overview", "Monthly total", lambda month: {"month": month, "total": 0},
+                      month={"type": "string"})
+        ask = Mock(side_effect=[
+            json.dumps(dict(tool="spending_overview", arguments={"month": "2025-01"}, final_read=True)),
+            choose("finish", "Both checked."),
+            json.dumps(dict(tool="spending_overview", arguments={"month": "2025-02"})),
+            choose("finish", "Both zero.")])
+        self.assertEqual(turn.run(ask, think=True), ("Both zero.", "finish"))
+        second = ask.call_args_list[1]
+        self.assertNotIn("finish", second.args[2]["properties"]["tool"]["enum"])
+        self.assertEqual(second.args[1]["outstanding"], ["month 2025-02"])
+        self.assertEqual(turn.limit, 6)
+        self.assertTrue(all(call.kwargs["think"] for call in ask.call_args_list))
+
+    def test_failed_read_does_not_cover_required_source(self):
+        for error in ({"error": "timeout"}, {"needs": "currency"}, None, "", reasoning.Unavailable("Offline")):
+            with self.subTest(error=error):
+                turn = reasoning.Turn("Check jobs", "", requirements={"queue": {"jobs"}})
+                turn.register("jobs", "Queue", lambda: error)
+                turn.read("jobs")
+                self.assertEqual(turn.remaining(), ["queue"])
+                self.assertIn("jobs", turn.attempted)
+                self.assertFalse(turn.successful)
+
+    def test_optional_failure_is_partial(self):
+        turn = reasoning.Turn("Check jobs", "")
+        turn.register("jobs", "Queue", lambda: {"error": "timeout"})
+        ask = Mock(side_effect=[choose("jobs"), choose("finish", "Unknown.")])
+        self.assertEqual(turn.run(ask, think=True)[1], "partial")
+
+    def test_investigation_reviews_each_result_even_with_thinking_disabled(self):
+        turn = reasoning.Turn("Why did the jobs fail?", "")
+        turn.register("job", "Details", lambda job: str(job),
+                      job={"type": "integer", "minimum": 1, "maximum": 10})
+        ask = Mock(side_effect=[json.dumps(dict(tool="job", arguments={"job": i}, final_read=True))
+                                for i in range(1, 7)] + [choose("finish", "Inspected six.")])
+        self.assertEqual(turn.run(ask, think=False), ("Inspected six.", "finish"))
+        self.assertEqual(turn.limit, 10)
+        self.assertTrue(all(not call.kwargs["think"] for call in ask.call_args_list))
+        self.assertEqual(len(ask.call_args.args[1]["observations"]), 6)
+
+    def test_pagination_prompts_review(self):
+        turn = reasoning.Turn("List jobs", "")
+        turn.register("jobs", "Queue", lambda page=1: {"rows": [page], "next_page": 2 if page == 1 else None},
+                      page={"type": "integer", "minimum": 1, "maximum": 2})
+        ask = Mock(side_effect=['{"tool":"jobs","final_read":true}', '{"tool":"jobs","arguments":{"page":2}}',
+                                choose("finish", "Two jobs.")])
+        self.assertEqual(turn.run(ask, think=True), ("Two jobs.", "finish"))
+        self.assertEqual([call.kwargs["think"] for call in ask.call_args_list], [False, True, True])
+
+    def test_exhaustive_list_needs_next_page_with_matching_filters(self):
+        turn = reasoning.Turn("Show all jobs", "")
+        turn.register("jobs", "Queue", lambda state, page=1: {"page": page, "rows": [1],
+                      "next_page": 2 if page == 1 else None}, page={}, state={})
+        turn.read("jobs", {"state": "running"})
+        turn.read("jobs", {"state": "pending", "page": 2})
+        self.assertIn("jobs page 2 with the same filters", turn.remaining())
+        turn.read("jobs", {"state": "running", "page": 2})
+        self.assertNotIn("jobs page 2 with the same filters", turn.remaining())
+
+    def test_budget_exhaustion_preserves_outstanding_scope(self):
+        turn = reasoning.Turn("List all jobs", "", limit=1)
+        turn.register("jobs", "Jobs", lambda: {"page": 1, "rows": [1], "next_page": 2}, page={})
+        ask = Mock(return_value=choose("jobs"))
+        reply, status = turn.run(ask, think=True)
+        self.assertEqual(status, "partial")
+        self.assertIn("jobs page 2", reply)
+        ask.assert_called_once()
+
+    def test_large_reports_preserve_diagnostic_tail(self):
+        report = "Start " + "x" * 6000 + " Final error"
+        data = {"context": {}, "observations": {"log": report}}
+        self.assertEqual(reasoning.compact("system", data, 16384), data)
+        packed = reasoning.compact("system", data, 1400)["observations"]["log"]
+        self.assertTrue(packed.startswith("Start"))
+        self.assertTrue(packed.endswith("Final error"))
+        self.assertIn("[partial result]", packed)
+        self.assertGreater(len(packed), 1500)

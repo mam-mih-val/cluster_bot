@@ -142,7 +142,7 @@ class Split(unittest.TestCase):
                         else:
                             answer = dict(tool="rent_history", summary="")
                     content = json.dumps(answer)
-                    if payload.get("stream"):
+                    if payload.get("stream") and not payload.get("format"):
                         data = json.loads(payload["messages"][1]["content"])
                         content = data["observations"]["category"]
                     raw = json.dumps({"message": {"content": content}, "done": True}).encode()

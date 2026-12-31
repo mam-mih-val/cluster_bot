@@ -162,6 +162,20 @@ class Answers(unittest.TestCase):
         self.assertNotIn("tools", self.inputs[-1])
         self.assertEqual(self.inputs[-1]["observations"]["spending_overview"]["total"], "9,800.00")
 
+    def test_comparison_selector_streams_thinking_and_reviews_both_periods(self):
+        first = response({"message": {"thinking": "internal"}},
+                         {"message": {"content": json.dumps({"tool": "spending_overview", "final_read": True,
+                                                            "arguments": {"month": "2025-01"}})}, "done": True})
+        reply = self.process("Lorry, compare spending in January and February 2025", first,
+                             select("spending_overview", month="2025-02"), select("finish"),
+                             final("No imported spending in either month."))
+        self.assertIn("either month", reply)
+        self.assertEqual(self.inputs[1]["outstanding"], ["month 2025-02"])
+        self.assertEqual(self.inputs[2]["outstanding"], [])
+        self.assertTrue(all(r["stream"] and r["think"] for r in self.requests))
+        self.assertEqual(self.requests[0]["options"]["num_predict"], 2048)
+        self.assertNotIn("internal", str(self.inputs))
+
     def test_partial_category_is_distinct_from_household_total(self):
         reply = self.process("Lorry, how much does everyday life cost me?",
                              select("category_summary", category="groceries"), TimeoutError())

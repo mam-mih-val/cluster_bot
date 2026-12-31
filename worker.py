@@ -188,12 +188,12 @@ def ssh_args():
 
 def cluster_read(key, job_id=None, *, page=None):
     if not HOST:
-        return "Cluster disabled. Set CLUSTER_HOST on the laptop."
+        return reasoning.Unavailable("Cluster disabled. Set CLUSTER_HOST on the laptop.")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", HOST) or AUTH not in {
         "key",
         "password",
     }:
-        return "Check CLUSTER_HOST (SSH alias) and CLUSTER_AUTH on the laptop."
+        return reasoning.Unavailable("Check CLUSTER_HOST (SSH alias) and CLUSTER_AUTH on the laptop.")
     first, last = 1, 31
     if page is not None:
         if type(page) is not int or not 1 <= page <= 1000 or key not in {"jobs", "failed", "history"}:
@@ -203,7 +203,7 @@ def cluster_read(key, job_id=None, *, page=None):
     command = REMOTE[key][1]
     if key == "job":
         if not isinstance(job_id, str) or not re.fullmatch(JOB_ID, job_id):
-            return "Use /job 12345 or /job 12345_7."
+            return reasoning.Unavailable("Use /job 12345 or /job 12345_7.")
         live = REMOTE["jobs"][1] + " -r -j " + job_id
         parent = job_id.split("_")[0]
         command += parent
@@ -240,39 +240,41 @@ def cluster_read(key, job_id=None, *, page=None):
         else:
             result = run(command)
     except subprocess.TimeoutExpired:
-        return "Cluster query timed out."
+        return reasoning.Unavailable("Cluster query timed out.")
     except OSError:
-        return "Cannot start OpenSSH on the laptop."
+        return reasoning.Unavailable("Cannot start OpenSSH on the laptop.")
     if result.returncode == 255:
         if "Bad owner or permissions on /etc/ssh/" in (result.stderr or ""):
-            return ("OpenSSH rejected system SSH config ownership or permissions. "
-                    "Check Austin's PrivateTmp setting and the system SSH config from the service.")
+            return reasoning.Unavailable(
+                "OpenSSH rejected system SSH config ownership or permissions. "
+                "Check Austin's PrivateTmp setting and the system SSH config from the service.")
         if AUTH == "password":
-            return (
+            return reasoning.Unavailable(
                 "SSH unavailable. Start or renew the password connection on the laptop."
             )
-        return "SSH unavailable. Check the alias, host key and key access from the laptop service."
+        return reasoning.Unavailable("SSH unavailable. Check the alias, host key and key access from the laptop service.")
     if result.returncode:
         if key == "job":
-            return f"No live result for {job_id}. sacct failed (exit {result.returncode}). Job state unknown."
-        return f"{command.split()[0]} failed (exit {result.returncode}). Check login-node tools and permissions."
+            return reasoning.Unavailable(f"No live result for {job_id}. sacct failed (exit {result.returncode}). Job state unknown.")
+        return reasoning.Unavailable(f"{command.split()[0]} failed (exit {result.returncode}). Check login-node tools and permissions.")
     if page is not None and page > 1 and not result.stdout.strip():
         return "No more rows on this page."
     if key == "n_jobs":
         count = result.stdout.strip()
         if not re.fullmatch(r"[0-9]+", count):
-            return "Unexpected squeue response. Running count unknown."
+            return reasoning.Unavailable("Unexpected squeue response. Running count unknown.")
         return f"Running jobs on {HOST}: {count} (array tasks counted separately)"
     lines = result.stdout.strip().splitlines()
     if not lines:
         if key == "job":
             status = "Live lookup failed" if live_failed else "No active match"
-            return f"{status} for {job_id}. No accounting record returned."
+            message = f"{status} for {job_id}. No accounting record returned."
+            return reasoning.Unavailable(message) if live_failed else message
         if key in {"history", "failed"}:
             kind = "completed" if key == "history" else "unsuccessful"
             return f"sacct returned no {kind} jobs for the last 24 hours. Accounting coverage may be limited."
         if key == "quota":
-            return "quota -s returned no data. Your storage limit is unknown. Check the site's quota command."
+            return reasoning.Unavailable("quota -s returned no data. Your storage limit is unknown. Check the site's quota command.")
         return f"No records returned for /{key}."
     header = HEADERS.get(key, REMOTE[key][0])
     text = "\n".join([header, *lines[:30]])
@@ -338,7 +340,7 @@ def read_tool(name):
         AttributeError,
         HTTPException,
     ) as exc:
-        return f"{name} unavailable ({error(exc)})"
+        return reasoning.Unavailable(f"{name} unavailable ({error(exc)})")
 
 
 def validate_calls(calls):
@@ -895,13 +897,14 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
     if stage == "route":
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=128)
     elif stage:
-        limit = {"select": 512, "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
+        limit = {"select": min(2048, AGENT_MAX_TOKENS) if think else 512,
+                 "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=limit)
         data = reasoning.compact(system, data, AGENT_CONTEXT_SIZE - limit)
         if data is None:
             return failure("Specialist input too large.", "model_context_limit")
     # Stream privately so long thinking phases don't hit the old 90s whole-response timeout.
-    stream = stage in ("answer", "brief")
+    stream = stage in ("answer", "brief") or (stage == "select" and think)
     payload = {"model": MODEL, "stream": stream, "think": think, "options": options,
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}]}
@@ -1333,7 +1336,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if status == "chat" and (lookup_request(phrase) or turn.actions):
         return f"I couldn't match that to a lookup. Nothing was checked. Try /help {voice.lower()}."
     if memory is not None:
-        memory.update(question=turn.question, tools=sorted(turn.attempted))
+        memory.update(question=turn.question, tools=sorted(turn.successful))
     return answer
 
 

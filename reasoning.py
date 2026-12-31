@@ -1,6 +1,8 @@
 """Shared goal, evidence and validated decision loop for the local specialists."""
+import calendar
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 from http.client import HTTPException
 import json
@@ -9,6 +11,10 @@ import sqlite3
 import time
 
 from monitor import diagnostics
+
+
+class Unavailable(str):
+    """A user-facing tool error that must not satisfy an evidence requirement."""
 
 
 class InvalidDecision(ValueError):
@@ -43,10 +49,53 @@ def validate(arguments, fields):
             raise InvalidDecision(f"Invalid {name}. Check the tool description and retry.")
 
 
-def excerpt(value, limit=1500):
-    if isinstance(value, str):
-        return value if len(value) <= limit else value[:limit-20] + "\n[partial result]"
-    return value  # Structured tools bound each page and include coverage and next_page.
+def excerpt(value, limit):
+    if not isinstance(value, str) or len(value) <= limit:
+        return value
+    marker = "\n[partial result]\n"
+    tail = (limit - len(marker)) // 2
+    return value[:limit - len(marker) - tail] + marker + value[-tail:]
+
+
+INVESTIGATION = re.compile(
+    r"\b(?:why|investigate|diagnose|troubleshoot|discrepanc\w*|root cause|what went wrong|"
+    r"почему|расслед\w*|причин\w*)\b", re.I)
+EXHAUSTIVE = re.compile(r"\b(?:list|show|find|check|inspect)\s+(?:me\s+)?(?:all|every|each)\b", re.I)
+COMPARISON = re.compile(r"\b(?:compar\w*|versus|vs|difference|сравн\w*|разниц\w*)\b", re.I)
+
+
+def comparison_months(question):
+    """Explicit monthly comparisons only. Keep the year when specified."""
+    periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
+    for number in range(1, 13):
+        name = calendar.month_name[number]
+        for match in re.finditer(rf"\b(?:{name}|{name[:3]})\b(?:\s+(\d{{4}}))?", question, re.I):
+            periods.add((match[1] or "*") + f"-{number:02}")
+    years = {m[:4] for m in periods if not m.startswith("*")}
+    if len(years) == 1:
+        year = years.pop()
+        periods = {m.replace("*", year) for m in periods}
+    return periods if len(periods) > 1 else set()
+
+
+def observed_months(value):
+    """Use returned scope. A single combined total cannot establish two monthly totals."""
+    if not isinstance(value, dict):
+        return set()
+    periods = set()
+    if isinstance(value.get("month"), str):
+        periods.add(value["month"])
+    if isinstance(value.get("months"), dict):
+        periods.update(value["months"])
+    first, last = value.get("start", ""), value.get("end", "")
+    if isinstance(first, str) and isinstance(last, str) and first.endswith("-01") and first[:7] == last[:7]:
+        try:
+            start = date.fromisoformat(first)
+            if date.fromisoformat(last).day == calendar.monthrange(start.year, start.month)[1]:
+                periods.add(first[:7])
+        except ValueError:
+            pass
+    return {m for m in periods if isinstance(m, str) and re.fullmatch(r"\d{4}-\d{2}", m)}
 
 
 def visible(text):
@@ -93,11 +142,14 @@ def compact(system, data, capacity):
         page = pages[key]
         evidence[key] = dict(page, rows=page["rows"][:-1],
                              omitted_rows=page.get("omitted_rows", 0) + 1)
-    for key in sorted(evidence, key=lambda k: cost(evidence[k]), reverse=True):
-        if cost(data) <= budget:
+    while cost(data) > budget:
+        strings = [k for k, v in evidence.items() if isinstance(v, str) and len(v) > 400]
+        if not strings:
             break
-        if isinstance(evidence[key], str):
-            evidence[key] = excerpt(evidence[key], 400)
+        key = max(strings, key=lambda k: len(evidence[k]))
+        value = evidence[key]
+        excess = cost(data) - budget
+        evidence[key] = excerpt(value, max(400, len(value) - min(excess, len(value) // 2)))
     if recent and cost(data) > budget:
         recent.clear()
     return data if cost(data) <= budget else None
@@ -130,6 +182,12 @@ class Turn:
     parameters: dict = field(default_factory=dict)
     requirements: dict[str, set[str]] = field(default_factory=dict)
     stops: set = field(default_factory=set)
+    successful: set = field(default_factory=set)
+    required_months: set = field(default_factory=set)
+    covered_months: set = field(default_factory=set)
+    required_pages: set = field(default_factory=set)
+    covered_pages: set = field(default_factory=set)
+    review: bool = False
     attempted: set = field(default_factory=set)
     failures: list = field(default_factory=list)
     feedback: str = ""
@@ -153,7 +211,26 @@ class Turn:
         self.parameters[name] = fields
 
     def remaining(self):
-        return [goal for goal, keys in self.requirements.items() if not keys & self.attempted]
+        missing = [goal for goal, keys in self.requirements.items() if not keys & self.successful]
+        for key, _, page in sorted(self.required_pages - self.covered_pages):
+            missing.append(f"{key} page {page} with the same filters")
+        return missing + ["month " + m for m in sorted(self.required_months - self.covered_months)]
+
+    def configure(self):
+        if self.actions or not self.tools:
+            return
+        comparison = COMPARISON.search(self.question)
+        if comparison and any("month" in fields for fields in self.parameters.values()):
+            self.required_months.update(comparison_months(self.question))
+        investigate = INVESTIGATION.search(self.question)
+        if (investigate or comparison or EXHAUSTIVE.search(self.question)
+                or len(self.requirements) > 1 or len(self.initial) > 1):
+            self.enable_review(10 if investigate or len(self.required_months) > 6 else 6)
+
+    def enable_review(self, budget=6):
+        self.review = True
+        if self.limit in (4, 6):
+            self.limit = max(self.limit, budget)
 
     def decide(self, ask, think):
         available = {}
@@ -184,7 +261,7 @@ class Turn:
             choices.append("finish")
         if not self.receipt:
             choices.append("clarify")
-            if (not self.observations and not self.requirements and not self.actions
+            if (not self.observations and not self.remaining() and not self.actions
                     and not self.retry_tool and (not available or available.keys() - self.stops)):
                 choices.append("chat")
         properties = {"tool": {"type": "string", "enum": choices}, "summary": {"type": "string"}}
@@ -201,17 +278,22 @@ class Turn:
         schema = {"type": "object", "additionalProperties": False, "required": ["tool"],
                   "properties": properties}
         data = {"question": self.question, "tools": available,
-                "observations": {k: excerpt(v) for k, v in self.observations.items()},
+                "observations": dict(self.observations),
                 "context": self.context, "outstanding": self.remaining()}
         if self.feedback:
             data["correction"] = self.feedback
         if self.failures:
             data["failed_checks"] = self.failures
         guidance = [self.instructions, self.selection_guidance, POLICY]
-        if "final_read" in properties:
+        if self.review:
+            data["reads_left"] = max(0, self.limit - len(self.observations))
+            guidance.append("Inspect results before finishing. Check each requested scope, date and source. "
+                            "Follow relevant next_page links for missing detail. A total spanning all pages "
+                            "can answer a total-only question. Clarify missing inputs. Never infer omitted rows.")
+        elif "final_read" in properties:
             guidance.append("Set final_read=true when this lookup will supply the last evidence needed. "
                             "Omit it when the result determines what to check next.")
-        raw = ask(" ".join(filter(None, guidance)), data, schema, think=False, stage="select")
+        raw = ask(" ".join(filter(None, guidance)), data, schema, think=think and self.review, stage="select")
         if not raw:
             return "unavailable", "", {}, False
         try:
@@ -262,6 +344,8 @@ class Turn:
             raise InvalidDecision("Action proposals must have empty summary and no arguments.")
         for check in checks:
             self.requirements.setdefault(check, {check})
+        if len(set(checks) | {key}) > 1 and not self.actions:
+            self.enable_review()
         return key, text[:3200], args, final_read
 
     def compose(self, ask, think, *, brief=False):
@@ -269,7 +353,7 @@ class Turn:
         # menu of possible reads can only broaden its scope.
         context = {"now": self.context.get("now")} if brief else self.context
         evidence = {"question": self.question, "context": context,
-                    "observations": {k: excerpt(v) for k, v in self.observations.items()},
+                    "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
         text = ask(self.instructions + " " + (BRIEF if brief else ANSWER), evidence, False,
                    think=think, stage="brief" if brief else "answer")
@@ -292,11 +376,29 @@ class Turn:
             value = self.tools[key][1](**args)
         except (ValueError, OSError, RuntimeError, sqlite3.Error, HTTPException) as exc:
             # Do not leak credentials, server responses or exception details.
-            self.failures.append(key)
             value = {"error": type(exc).__name__, "status": "unavailable"}
-        if isinstance(value, dict) and "error" in value and key not in self.failures:
-            self.failures.append(key)
-        diagnostics.tool(key, start, "failed" if key in self.failures else "read")
+        failed = (value is None or isinstance(value, Unavailable) or isinstance(value, str) and not value.strip()
+                  or isinstance(value, dict) and ("error" in value or "needs" in value
+                                                 or value.get("status") == "unavailable"))
+        if not self.actions and (failed or isinstance(value, dict) and value.get("next_page")):
+            self.enable_review()
+        if failed:
+            if key not in self.failures:
+                self.failures.append(key)
+        else:
+            self.successful.add(key)
+            if (isinstance(value, dict) and "page" in self.parameters.get(key, {})
+                    and EXHAUSTIVE.search(self.question)):
+                # Bind continuation to the original filters. Another query's page
+                # two cannot satisfy this one. Keep filter values out of fallback text.
+                filters = tuple(sorted((k, v) for k, v in args.items() if k != "page"))
+                self.covered_pages.add((key, filters, value.get("page", args.get("page", 1))))
+                self.required_pages.add((key, filters, 1))
+                if value.get("next_page"):
+                    self.required_pages.add((key, filters, value["next_page"]))
+            for month in observed_months(value):
+                self.covered_months.update((month, "*" + month[4:]))
+        diagnostics.tool(key, start, "failed" if failed else "read")
         self.observations[label] = value
         self.attempted.add(key)
         if key in self.short_reports and key not in self.failures:
@@ -327,10 +429,11 @@ class Turn:
         return "\n".join(lines), status
 
     def run(self, ask, *, think):
+        self.configure()
         for key in dict.fromkeys(self.initial):
             if len(self.observations) < self.limit:
                 self.read(key)
-        if (self.resolved_read in self.observations
+        if (not self.review and self.resolved_read in self.observations
                 and len(self.observations) == 1 and not self.actions and not self.receipt
                 and not self.failures and not self.remaining() and not self.context.get("consultation")):
             text = self.compose(ask, False, brief=True)
@@ -343,6 +446,8 @@ class Turn:
 
         repaired = False
         while True:
+            if self.remaining() and len(self.observations) >= self.limit:
+                return self.incomplete("partial")
             try:
                 key, text, args, final_read = self.decide(ask, think)
                 if key == "unavailable":
@@ -352,6 +457,8 @@ class Turn:
                         text += "\nNo changes made."
                     if self.failures:
                         text += "\nCould not verify: " + ", ".join(self.failures)
+                    if key == "finish" and self.failures:
+                        key = "partial"
                     return text + ("\n" + self.receipt if self.receipt else ""), key
                 if key in self.actions:
                     start = time.monotonic()
@@ -364,8 +471,8 @@ class Turn:
                 else:
                     self.read(key, args)
                     if key in self.stops:
-                        return self.receipt, "finish"
-                    if final_read and not self.remaining() and not self.failures:
+                        return self.receipt, "partial" if self.failures else "finish"
+                    if final_read and not self.review and not self.remaining() and not self.failures:
                         text = self.compose(ask, think)
                         if text:
                             return text, "finish"

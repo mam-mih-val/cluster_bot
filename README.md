@@ -434,11 +434,19 @@ Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
 sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately. The worker
-allows four reads per specialist, including additional pages. It can return
+allows four reads for ordinary requests, six for comparisons and multi-source
+checks, and ten for investigations such as diagnosing a failure. Initial
+reads and extra pages count against these limits. An error or a request for
+missing inputs does not satisfy a required check. For monthly comparisons
+using English month names or YYYY-MM, Lorry tracks the periods reported
+by structured tools and keeps missing months outstanding. It can return
 one invalid read decision for correction. If a tool was selected with
 invalid arguments, the retry shows only that tool's fields and allows
 a clarification. The model can mark a lookup as
-the last one needed. If all required sources succeeded, the worker sends
+the last one needed. Investigations, comparisons and paginated results
+still go back to the selector for review. Explicit requests such as
+“list all jobs” require the next reported page with the same filters. For simple lookups where all
+required sources succeeded, the worker sends
 the evidence straight to the answer step. Repeating an identical lookup
 with no checks outstanding also ends selection on read-only turns.
 
@@ -454,7 +462,9 @@ the same currency. These leads never change a total or a classification.
 Questions about discrepancies and combined requests can still use the
 full investigation loop.
 
-Tool selection uses short structured replies with thinking disabled. For
+Ordinary tool selection uses up to 512 tokens with thinking disabled.
+When reviewing complex requests, the selector uses the specialist thinking
+setting and up to 2,048 tokens capped by AGENT_MAX_TOKENS. For
 the final explanation, the selector can hand off to a separate plain-text
 call with thinking enabled. That call has no tool controls or command parser.
 The worker reads its stream privately and sends the completed reply to
@@ -839,7 +849,7 @@ status unresolved.
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
 or “Lorry, why is my spending unusually high?” For a single category Lorry
 runs the monthly breakdown and cross-check together, then asks local
-Ollama to interpret them and choose any further checks within the four-lookup limit. These include
+Ollama to interpret them and choose any further checks within the adaptive read limit. These include
 saved plans, forecasts, recurring merchants and cross-category comparisons.
 
 The cross-check looks at this calendar month and the previous six across
@@ -1214,7 +1224,9 @@ Check `/model` for the requested settings and `/ollama` for loaded context
 when the server provides it. AGENT_MAX_TOKENS covers thinking and the
 visible answer together. The worker estimates input size before each
 specialist decision and explanation. It drops older exchanges and trims
-large pages while preserving totals and marking omitted rows.
+large pages while preserving totals and marking omitted rows. Text reports
+stay intact when they fit. Oversized reports retain their beginning and
+end with a marker for the omitted section.
 
 General chat uses six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.
