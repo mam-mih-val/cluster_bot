@@ -264,11 +264,10 @@ class Runtime(unittest.TestCase):
         rows = [f"{i}|PENDING|0|cpu|Priority" for i in range(1, 12)]
         with patch.object(worker, "cluster_read", side_effect=["\n".join(rows), "11_9|PENDING|0|cpu|Priority",
                                                                "11_9|RUNNING"]) as read:
-            self.request("Austin, show my jobs", decision("jobs", arguments={"page": 2}),
-                         decision("job", arguments={"job_id": "11_9"}), decision("finish", "11_9 started."),
-                         independent=True)
+            self.request("Austin, anything still waiting?", decision("jobs"), decision("jobs", arguments={"page": 2}),
+                         decision("job", arguments={"job_id": "11_9"}), decision("finish", "11_9 started."))
             read.assert_called_with("job", "11_9")
-            self.assertEqual(self.model.call_args_list[0].args[1]["observations"]["jobs"]["next_page"], 2)
+            self.assertEqual(self.model.call_args_list[1].args[1]["observations"]["jobs"]["next_page"], 2)
 
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
         review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))

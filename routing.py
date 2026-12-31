@@ -140,6 +140,8 @@ def flo_targets(text):
     targets = []
     words = re.findall(r"[\w'-][\w'.-]*", text)
     for i, word in enumerate(words):
+        if word == "jobs" and i and words[i - 1] in {"flo", "flo_env"}:
+            continue
         labelled = i and words[i - 1] in {"called", "named"}
         if word not in FLO_WORDS or labelled or (i and words[i-1] == "run" and word == "new"):
             targets.append(word)

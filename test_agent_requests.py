@@ -66,7 +66,7 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(job["chat_hint"], "Jane")
         worker.process(job)
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
-        self.assertIn("flo_status", self.model.call_args.args[1]["observations"])
+        self.model.assert_not_called()
         self.chat.assert_not_called()
 
     def test_paraphrases_and_true_followup(self):
@@ -76,7 +76,45 @@ class AgentRequests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertIn("demo/run42", self.process(text)["reply"])
         self.chat.assert_not_called()
-        self.assertEqual(self.model.call_count, 4)  # exact follow-up and slash command stay direct
+        self.model.assert_not_called()
+
+    def test_status_does_not_start_inference_when_queue_has_more_pages(self):
+        rows = ["12_1|RUNNING|02:15|cpu|None"] + [
+            f"{i}|PENDING|00:00|cpu|Priority" for i in range(20, 30)]
+        worker.cluster_read.return_value = "\n".join(rows)
+        reply = self.process("Austin, how are my jobs?")["reply"]
+        worker.cluster_read.assert_called_once_with("jobs", page=1)
+        for part in ("1 running", "9 pending", "12_1", "Priority", "More rows", "this page only"):
+            self.assertIn(part, reply)
+        self.assertNotIn("29 ·", reply)
+        self.assertNotIn("incomplete", reply)
+        self.model.assert_not_called()
+        self.assertFalse(worker.saved_investigation("Austin"))
+
+    def test_independent_status_is_direct_and_investigation_keeps_queue_on_limit(self):
+        worker.cluster_read.return_value = "42|PENDING|00:00|cpu|Priority"
+        worker.process({"id": 1, "lease": "fake", "independent": True, "prompt": "Austin, how are my jobs?"})
+        self.assertIn("1 pending", self.send.call_args.args[1]["reply"])
+        self.model.assert_not_called()
+        # The selector may still exhaust its generation limit during an investigation.
+        self.model.side_effect = ["", '{"tool":"jobs"}', ""]
+        reply = self.process("Austin, investigate the delay")["reply"]
+        self.assertIn("42 · PENDING", reply)
+        self.assertIn("Priority", reply)
+        self.assertNotIn("comparison", reply)
+        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal", "select", "select"])
+        self.assertFalse(self.model.call_args_list[1].kwargs["think"])
+
+    def test_plural_flo_jobs_preserves_explicit_targets(self):
+        self.record_run()
+        reply = self.process("Austin, what's the status of flo jobs?")["reply"]
+        self.assertIn("demo/run42", reply)
+        self.assertIn("demo/run42", self.process("Is it done?")["reply"])
+        for text in ("Austin, status of flo jobs for demo/run99?",
+                     "Austin, status of flo run called jobs?"):
+            self.assertIn("No recorded FLO run matching", self.process(text)["reply"])
+        self.model.assert_not_called()
+        worker.cluster_read.assert_not_called()
 
     def test_no_automation_does_not_substitute_total_jobs(self):
         self.assertIn("No automation recorded", self.process(FLO)["reply"])
@@ -139,7 +177,7 @@ class AgentRequests(unittest.TestCase):
         worker.process(asyncio.run(relay.poll("Bearer probe")))
         worker.cluster_read.assert_called_once_with("jobs", page=1)
         self.assertIn("fake queue", self.send.call_args.args[1]["reply"])
-        self.assertEqual(self.model.call_args.args[1]["observations"], {"jobs": "fake queue"})
+        self.model.assert_not_called()
 
     def test_account_prompt_does_not_swallow_other_requests(self):
         with closing(relay.db()) as db:
@@ -350,7 +388,7 @@ class AgentRequests(unittest.TestCase):
         worker.process({**read, "independent": True})
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
         self.assertFalse(worker.FILE.exists())
-        self.assertIn("flo_status", self.model.call_args.args[1]["observations"])
+        self.model.assert_not_called()
 
     def test_read_cannot_skip_queued_write(self):
         for text in ["/mail", "/schedule 1", "/jobs"]:

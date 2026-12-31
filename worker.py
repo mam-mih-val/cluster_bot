@@ -1110,6 +1110,7 @@ def austin_tools(turn, targets, reference):
     for key, (cmd, desc) in AGENT_READS["Austin"].items():
         if key in ("jobs", "failed", "history"):
             turn.register(key, desc, lambda page=1, k=key: listing(k, page), page=tools.PAGE)
+            turn.short_reports[key] = tools.queue_summary
         else:
             turn.tools[key] = (desc, lambda k=key, c=cmd: read(k, c))
     if not turn.context.get("consultation"):
@@ -1364,6 +1365,15 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
                             addressed=addressed == voice and text == routed, continuation=continuation)
         if turn is None:
             return None
+        # A fully resolved status read already has a displayable report. Pagination
+        # alone must not turn a snapshot into a multi-minute investigation.
+        if (voice == "Austin" and len(turn.initial) == 1
+                and turn.initial[0] in {"jobs", "failed", "history", "n_jobs", "flo_status"}
+                and "investigation" not in turn.context
+                and not reasoning.INVESTIGATION.search(text) and not reasoning.COMPARISON.search(text)):
+            key = turn.initial[0]
+            turn.read(key)
+            return turn.summaries.get(key) or reasoning.report(turn.observations[key])
         answer, status = turn.run(personal_model, think=AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING)
         if reference is not None:
             tools.agenda_order(turn, answer, reference)

@@ -555,6 +555,12 @@ model decisions and run without Ollama.
 | Lorry (`/lorry`) | A meticulous accountant who calls out overspending | “Lorry, show my spending for 2026-12 USD” |
 | Jane (`/jane`) | A cheerful secretary who helps you plan a busy day | “Jane, show my tasks” or “Jane, what’s on my calendar?” |
 
+“Austin, how are my jobs?” reads the first Slurm page directly without
+calling Ollama. Counts describe up to ten visible rows, and array tasks
+may share a row. Use `/jobs count` for the full running task count.
+“Austin, what’s the status of FLO jobs?” checks the focused FLO run
+directly. For a run literally named `jobs`, use `/flo PROJECT jobs status`.
+
 Ask “Oi Austin, what’s the progress?” or send `/flo status` for the active
 production run or recent results. During array jobs, Austin checks Slurm
 accounting and marks tasks without records as unreported. “Austin, what’s

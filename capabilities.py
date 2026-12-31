@@ -1,5 +1,6 @@
 """Typed, read-only views of the real data sources. All dates use the owner's local day."""
 from calendar import monthrange
+from collections import Counter
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from itertools import islice
@@ -309,3 +310,19 @@ def queue_page(report, page):
     if not rows:
         return report
     return page_of(rows, page, "Slurm", columns=report.splitlines()[0], snapshot="live at each query")
+
+
+def queue_summary(value):
+    """Report counts for visible Slurm rows only. Arrays may occupy one row."""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict) or value.get("source") != "Slurm":
+        return ""
+    rows = value["rows"]
+    states = Counter(row[1].strip().partition(" ")[0].lower() for row in rows)
+    counts = " · ".join(f"{count} {state}" for state, count in states.items())
+    lines = [f"Slurm page {value['page']} · {counts}"]
+    if value.get("next_page"):
+        lines.append("More rows available. Counts cover this page only.")
+    lines.extend(" · ".join(field.strip() for field in row if field.strip()) for row in rows)
+    return "\n".join(lines)

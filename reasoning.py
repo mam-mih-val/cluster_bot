@@ -320,7 +320,7 @@ class Turn:
         elif "final_read" in properties:
             guidance.append("Set final_read=true when this lookup will supply the last evidence needed. "
                             "Omit it when the result determines what to check next.")
-        raw = ask(" ".join(filter(None, guidance)), data, schema, think=think and self.review, stage="select")
+        raw = ask(" ".join(filter(None, guidance)), data, schema, think=think and self.review and not self.planning_failed, stage="select")
         if not raw:
             return "unavailable", "", {}, False
         try:

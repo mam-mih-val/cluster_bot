@@ -118,7 +118,7 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, show my jobs", choose("jobs"), choose("finish", "Partial queue."))
+            self.process("Austin, anything still waiting?", choose("jobs"), choose("finish", "Partial queue."))
             read.assert_called_once()
             view = self.model.call_args.args[1]["observations"]["jobs"]
             self.assertEqual(view.strip(), ("PENDING " * 500).strip())

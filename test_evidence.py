@@ -79,9 +79,10 @@ class InvestigationMemory(unittest.TestCase):
     def test_explicit_resume_survives_unrelated_read_without_polluting_new_task(self):
         self.run_turn(1, "Austin, investigate the delay")
         self.model.reset_mock()
-        self.model.side_effect = ['{"tool":"finish","summary":"Current queue."}']
+        self.model.side_effect = AssertionError("Queue snapshots must not call Ollama")
         worker.process(dict(id=2, prompt="Austin, show my jobs", lease="test"))
-        self.assertNotIn("investigation", self.model.call_args.args[1]["context"])
+        self.model.assert_not_called()
+        self.assertNotIn("active_investigation", worker.previous_read("Austin"))
         data = self.run_turn(3, "Austin, resume the investigation", "complete")
         self.assertEqual(data["context"]["investigation"]["request"], "investigate the delay")
 
