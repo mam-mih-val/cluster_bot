@@ -166,14 +166,22 @@ class Answers(unittest.TestCase):
         first = response({"message": {"thinking": "internal"}},
                          {"message": {"content": json.dumps({"tool": "spending_overview", "final_read": True,
                                                             "arguments": {"month": "2025-01"}})}, "done": True})
-        reply = self.process("Lorry, compare spending in January and February 2025", first,
-                             select("spending_overview", month="2025-02"), select("finish"),
+        plan = final(json.dumps({"goals": ["Check January", "Check February"]}))
+        verify = final(json.dumps({"verdict": "complete", "coverage": {"G1": ["R1"], "G2": ["R2"]},
+                                   "reason": "Both monthly totals checked."}))
+        reply = self.process("Lorry, compare spending in January and February 2025", plan, first,
+                             select("spending_overview", month="2025-02"), select("finish"), verify,
                              final("No imported spending in either month."))
         self.assertIn("either month", reply)
-        self.assertEqual(self.inputs[1]["outstanding"], ["month 2025-02"])
-        self.assertEqual(self.inputs[2]["outstanding"], [])
+        self.assertEqual(self.inputs[2]["outstanding"], ["month 2025-02"])
+        self.assertEqual(self.inputs[3]["outstanding"], [])
         self.assertTrue(all(r["stream"] and r["think"] for r in self.requests))
-        self.assertEqual(self.requests[0]["options"]["num_predict"], 2048)
+        self.assertEqual([r["options"]["num_predict"] for r in self.requests],
+                         [1536, 2048, 2048, 2048, 2048, 3072])
+        self.assertEqual(self.inputs[0]["observations"], {})
+        self.assertNotIn("propose_target", self.inputs[0]["sources"])
+        self.assertNotIn("tools", self.inputs[4])
+        self.assertEqual(diagnostics.snapshot()["last"]["verdicts"], ["complete"])
         self.assertNotIn("internal", str(self.inputs))
 
     def test_partial_category_is_distinct_from_household_total(self):
@@ -187,6 +195,7 @@ class Answers(unittest.TestCase):
         self.assertNotIn("Private label", reply)
         self.assertNotIn("category_detail", reply)
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_repeated_read_can_finish_without_another_query(self):
         result = self.process("Lorry, compare my expenses", select("spending_overview"),
                               select("spending_overview"), final("Essential categories total 9,600 RUB."))

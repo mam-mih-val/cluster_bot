@@ -213,6 +213,11 @@ class RequestMetrics:
         if record is not None:
             record.setdefault("checks", []).append((name, round((time.monotonic()-start)*1000), outcome))
 
+    def review(self, verdict):
+        record = self.active.get()
+        if record is not None:
+            record.setdefault("verdicts", []).append(verdict)
+
     def generation(self, stage, event, window):
         record = self.active.get()
         if record is not None:

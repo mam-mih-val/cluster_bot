@@ -9,6 +9,7 @@ providers.py
 agents.py
 planning.py
 reasoning.py
+supervisor.py
 investigation.py
 capabilities.py
 conversation.py

@@ -129,6 +129,7 @@ class Voices(IsolatedWorker):
             self.assertIn("live", send.call_args.args[1]["reply"])
             self.assertIn("failed", send.call_args.args[1]["reply"])
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_named_selection_is_scoped_and_validated(self):
         for bad in (decision("jobs"), decision("/approve x"), decision("mail_review"),
                     decision(["tasks"]), "not json", '{"tool":"tasks","summary":"","command":"x"}'):

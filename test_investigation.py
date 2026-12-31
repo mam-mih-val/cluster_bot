@@ -29,6 +29,7 @@ class Investigation(unittest.TestCase):
                             "prompt": "Lorry, my housing expenses look suspiciously low. Can you investigate?"})
             return send.call_args.args[1]["reply"]
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_focused_checks_in_one_call(self):
         def model(system, data, schema, **kwargs):
             results = data["observations"]
@@ -59,7 +60,7 @@ class Investigation(unittest.TestCase):
                 return send.call_args.args[1]["reply"]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
-            self.assertEqual(model.call_count, 1)
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["goal", "select"])
             model.reset_mock()
             self.assertIn("Nothing changed", run("4030 is a housing payment?"))
             self.assertIn("other → housing", run("4030 is a housing payment"))

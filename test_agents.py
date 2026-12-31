@@ -123,6 +123,12 @@ class Split(unittest.TestCase):
                     resume.wait(20)
                     answer = {"results": [dict(id=0, provider="sunflower", category="housing", confident=True)]}
                     payload = json.loads(body)
+                    properties = payload.get("format", {}).get("properties", {})
+                    if "goals" in properties:
+                        role = json.loads(payload["messages"][1]["content"])["specialist"]
+                        answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"])
+                    if "verdict" in properties:
+                        answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "agent" in payload.get("format", {}).get("properties", {}):
                         answer = dict(agent="team")
                     if "tool" in payload.get("format", {}).get("properties", {}):
@@ -144,7 +150,8 @@ class Split(unittest.TestCase):
                     content = json.dumps(answer)
                     if payload.get("stream") and not payload.get("format"):
                         data = json.loads(payload["messages"][1]["content"])
-                        content = data["observations"]["category"]
+                        content = ("Checked my source." if data.get("goals")
+                                   else data["observations"]["category"])
                     raw = json.dumps({"message": {"content": content}, "done": True}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))

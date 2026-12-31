@@ -62,6 +62,7 @@ FILE = Path.home() / ".local/share/ornith/history.json"
 LIMIT = max(0, int(os.getenv("HISTORY_MESSAGES", "10")) // 2)
 AUSTIN_THINKING = os.getenv("AUSTIN_THINKING", "true").lower() == "true"
 PERSONAL_THINKING = os.getenv("PERSONAL_THINKING", "true").lower() == "true"
+AGENT_SUPERVISION = os.getenv("AGENT_SUPERVISION", "true").lower() == "true"
 AGENT_CONTEXT_SIZE = int(os.getenv("AGENT_CONTEXT_SIZE", "16384"))
 AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "3072"))
 STREAM = os.getenv("STREAMING", "true").lower() == "true"
@@ -460,6 +461,7 @@ def command(prompt, data):
             f"{MODEL} · {status} · thinking {data['think']} · keep alive {KEEP}\n"
             + " · ".join(f"{k}={v}" for k, v in OPTIONS.items())
             + f"\nSpecialists · context {AGENT_CONTEXT_SIZE} · answer limit {AGENT_MAX_TOKENS}"
+            + f" · supervision {AGENT_SUPERVISION}"
             + f" · thinking Austin {AUSTIN_THINKING}, Jane/Lorry {PERSONAL_THINKING}"
         )
 
@@ -898,13 +900,15 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=128)
     elif stage:
         limit = {"select": min(2048, AGENT_MAX_TOKENS) if think else 512,
+                 "goal": min(1536 if think else 512, AGENT_MAX_TOKENS),
+                 "verify": min(2048 if think else 768, AGENT_MAX_TOKENS),
                  "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
         options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=limit)
         data = reasoning.compact(system, data, AGENT_CONTEXT_SIZE - limit)
         if data is None:
             return failure("Specialist input too large.", "model_context_limit")
     # Stream privately so long thinking phases don't hit the old 90s whole-response timeout.
-    stream = stage in ("answer", "brief") or (stage == "select" and think)
+    stream = stage in ("answer", "brief") or (stage in ("select", "goal", "verify") and think)
     payload = {"model": MODEL, "stream": stream, "think": think, "options": options,
                "messages": [{"role": "system", "content": system},
                             {"role": "user", "content": json.dumps(data, ensure_ascii=False, separators=(",", ":"))}]}
@@ -1195,7 +1199,7 @@ def lorry_tools(turn, con, job_id, reference):
 
 def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed, consultation=False, continuation=False):
     """Create one capability set from the original goal. No model text goes through routing."""
-    turn = reasoning.Turn(text, SPECIALIST_PROMPTS[voice])
+    turn = reasoning.Turn(text, SPECIALIST_PROMPTS[voice], supervisor_role=voice if AGENT_SUPERVISION else "")
     prior = {} if consultation else previous_read(voice)
     if consultation:
         turn.context["consultation"] = True
@@ -1259,6 +1263,8 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
     targets = {}
     parts = routing.parts(text)
     if voice == "Austin" and routing.phrase(text) in ("what's new", "what is new", "what's up"):
+        # This fixed greeting has no investigation to plan.
+        turn.supervisor_role = ""
         targets = {"flo_status": "", "n_jobs": text}
     elif routed in by_command:
         targets[by_command[routed]] = text

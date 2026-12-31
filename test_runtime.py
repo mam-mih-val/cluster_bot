@@ -214,6 +214,7 @@ class Runtime(unittest.TestCase):
             with self.assertRaises(reasoning.InvalidDecision):
                 reasoning.validate({"amount": amount}, {"amount": capabilities.AMOUNT})
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_filtered_ledger_totals_across_pages(self):
         with self.db as db:
             db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
@@ -230,6 +231,7 @@ class Runtime(unittest.TestCase):
         self.assertIsNone(second["next_page"])
         self.assertEqual(capabilities.transactions(self.db, merchant="' OR 1=1 --")["matched"], 0)
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_mail_and_calendar_require_both_and_preserve_event_order(self):
         events = [[("today-id", None, "2030-03-04", "Alpha", "2030-03-05")],
                   [("tomorrow-id", None, "2030-03-05", "Beta", "2030-03-06")]]
@@ -257,6 +259,7 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("private", str(data))
         self.assertIn("11:00", next(iter(data["observations"].values()))["rows"][0]["end"])
 
+    @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_queued_read_can_follow_an_array_job_on_second_page(self):
         rows = [f"{i}|PENDING|0|cpu|Priority" for i in range(1, 12)]
         with patch.object(worker, "cluster_read", side_effect=["\n".join(rows), "11_9|PENDING|0|cpu|Priority",
@@ -268,12 +271,20 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.model.call_args_list[0].args[1]["observations"]["jobs"]["next_page"], 2)
 
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
+        review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))
         self.request("Jane and Lorry, check my tasks and my spending", '{"agent":"team"}',
-                     decision("tasks"), decision("finish", "No tasks."),
-                     decision("accounts"), decision("finish", "One account."), decision("finish", "Both checked."))
+                     '{"goals":["Check tasks"]}', decision("tasks"), decision("finish"), review, "No tasks.",
+                     '{"goals":["Check spending"]}', decision("spending_overview"), decision("finish"),
+                     review, "One debit.", decision("finish", "Both checked."))
+        roles = []
         for call in self.model.call_args_list[1:-1]:
-            self.assertNotIn("propose_target", call.args[1]["tools"])
-            self.assertEqual(call.args[1]["context"]["recent_exchanges"], [])
+            data = call.args[1]
+            self.assertNotIn("propose_target", data.get("tools", {}))
+            self.assertEqual(data["context"]["recent_exchanges"], [])
+            if call.kwargs["stage"] == "verify":
+                roles.append(data["specialist"])
+                self.assertEqual(list(data["sources"].values()), ["tasks" if roles == ["Jane"] else "spending_overview"])
+        self.assertEqual(roles, ["Jane", "Lorry"])
         self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"Jane", "Lorry"})
         self.assertFalse(worker.previous_read(None))
         with self.assertRaises(ValueError):

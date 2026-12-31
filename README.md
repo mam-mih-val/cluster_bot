@@ -447,8 +447,40 @@ the last one needed. Investigations, comparisons and paginated results
 still go back to the selector for review. Explicit requests such as
 “list all jobs” require the next reported page with the same filters. For simple lookups where all
 required sources succeeded, the worker sends
-the evidence straight to the answer step. Repeating an identical lookup
-with no checks outstanding also ends selection on read-only turns.
+the evidence straight to the answer step. An identical lookup does not run
+twice. On supervised turns it triggers review when no required checks remain.
+
+#### Independent goal review
+
+Each specialist uses the same local model for two additional calls on complex
+read-only requests. The `goal` call derives up to five criteria from the
+original request, role, available sources and that role's context. It cannot
+see the current results. The `verify` call sees the request, criteria and
+fresh evidence, without the selector's proposed answer. It must cite at
+least one successful read for each criterion to approve completion. The
+worker validates citation IDs and enforces its own coverage checks. The
+model still judges whether the cited evidence actually supports the claim.
+
+For example, Austin may know a job failed from its queue entry. If the
+owner asked why, the reviewer can flag the missing cause. Austin selects
+the next read. A `continue` or `contradiction` verdict permits up to two
+corrective rounds within the existing read limit. Another review requires
+a new observation. The reviewer can also ask for clarification, mark a
+partial or blocked result, or approve completion. Invalid reviews fall
+back to checked reports. Goal review has no action or approval authority.
+
+Ordinary lookups, fixed greetings and pre-authorized action flows skip
+supervision. Each specialist in a joint consultation gets a separate review.
+Multi-source requests, comparisons, investigations and
+lookups that expand into review during selection can use it. The extra
+calls increase latency. With specialist thinking enabled the goal and
+verification limits are 1,536 and 2,048 tokens respectively, each capped
+by `AGENT_MAX_TOKENS`. Check `/health jane` in split mode for stage timing
+and verdicts. Set `AGENT_SUPERVISION=false` in the worker environment and
+restart the worker or specialist services to keep the adaptive selector
+without independent review.
+
+#### Specialist replies
 
 When a single category, spending or plan query already resolves the whole
 request, Lorry skips selection. One short call (shown as `brief`) sees the
@@ -1215,6 +1247,7 @@ an older explicit 8192-token limit.
 ```dotenv
 AGENT_CONTEXT_SIZE=16384
 AGENT_MAX_TOKENS=3072
+AGENT_SUPERVISION=true
 PERSONAL_THINKING=true
 AUSTIN_THINKING=true
 ```
