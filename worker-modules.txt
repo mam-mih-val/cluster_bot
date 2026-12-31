@@ -10,6 +10,7 @@ agents.py
 planning.py
 reasoning.py
 supervisor.py
+evidence.py
 investigation.py
 capabilities.py
 conversation.py

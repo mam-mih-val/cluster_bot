@@ -224,6 +224,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         with self.server.lock, diagnostics.trace(self.server.role, job["id"], job.get("queue_seconds", 0)):
             ref = worker.process(job, original_prompt=original)
+        if ref is not None:
+            # The specialist already persisted the accepted checkpoint locally.
+            ref.pop("investigation", None)
         self.respond({"reference": ref})
 
 

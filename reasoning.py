@@ -10,6 +10,7 @@ import re
 import sqlite3
 import time
 
+from evidence import current_context
 from monitor import diagnostics
 from supervisor import Supervisor
 
@@ -144,13 +145,22 @@ def compact(system, data, capacity):
         evidence[key] = dict(page, rows=page["rows"][:-1],
                              omitted_rows=page.get("omitted_rows", 0) + 1)
     while cost(data) > budget:
-        strings = [k for k, v in evidence.items() if isinstance(v, str) and len(v) > 400]
+        strings = {}
+        for key, value in evidence.items():
+            if isinstance(value, dict) and "sources" in value:
+                value = value.get("answer")
+            if isinstance(value, str) and len(value) > 400:
+                strings[key] = value
         if not strings:
             break
-        key = max(strings, key=lambda k: len(evidence[k]))
-        value = evidence[key]
+        key = max(strings, key=lambda k: len(strings[k]))
+        value = strings[key]
         excess = cost(data) - budget
-        evidence[key] = excerpt(value, max(400, len(value) - min(excess, len(value) // 2)))
+        shortened = excerpt(value, max(400, len(value) - min(excess, len(value) // 2)))
+        if isinstance(evidence[key], dict):
+            evidence[key] = dict(evidence[key], answer=shortened)
+        else:
+            evidence[key] = shortened
     if recent and cost(data) > budget:
         recent.clear()
     return data if cost(data) <= budget else None
@@ -224,11 +234,13 @@ class Turn:
     def configure(self):
         if self.actions or not self.tools:
             return
-        comparison = COMPARISON.search(self.question)
+        prior = self.context.get("investigation")
+        scope = prior["request"] if prior else self.question
+        comparison = COMPARISON.search(scope)
         if comparison and any("month" in fields for fields in self.parameters.values()):
-            self.required_months.update(comparison_months(self.question))
-        investigate = INVESTIGATION.search(self.question)
-        if (self.context.get("consultation") or investigate or comparison or EXHAUSTIVE.search(self.question)
+            self.required_months.update(comparison_months(scope))
+        investigate = INVESTIGATION.search(scope)
+        if (prior or self.context.get("consultation") or investigate or comparison or EXHAUSTIVE.search(self.question)
                 or len(self.requirements) > 1 or len(self.initial) > 1):
             self.enable_review(10 if investigate or len(self.required_months) > 6 else 6)
 
@@ -369,7 +381,7 @@ class Turn:
     def compose(self, ask, think, *, brief=False):
         # An exact query carries its own filters. Stale dialogue and a second
         # menu of possible reads can only broaden its scope.
-        context = {"now": self.context.get("now")} if brief else self.context
+        context = {"now": self.context.get("now")} if brief else current_context(self.context)
         evidence = {"question": self.question, "context": context,
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
@@ -411,7 +423,7 @@ class Turn:
             self.successful.add(key)
             self.usable.add(label)
             if (isinstance(value, dict) and "page" in self.parameters.get(key, {})
-                    and EXHAUSTIVE.search(self.question)):
+                    and EXHAUSTIVE.search(self.context.get("investigation", {}).get("request", self.question))):
                 # Bind continuation to the original filters. Another query's page
                 # two cannot satisfy this one. Keep filter values out of fallback text.
                 filters = tuple(sorted((k, v) for k, v in args.items() if k != "page"))
@@ -466,6 +478,7 @@ class Turn:
         review = self.supervisor
         verdict, reason = review.verify(ask, think, self.observations, self.usable, self.failures)
         if verdict == "clarify" and visible(reason) and reason.endswith(("?", "？")):
+            review.gap = reason
             return reason, "clarify"
         complete = verdict == "complete" and not self.failures and not self.remaining()
         if verdict == "complete" and self.failures:

@@ -285,7 +285,12 @@ class Runtime(unittest.TestCase):
                 roles.append(data["specialist"])
                 self.assertEqual(list(data["sources"].values()), ["tasks" if roles == ["Jane"] else "spending_overview"])
         self.assertEqual(roles, ["Jane", "Lorry"])
-        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"Jane", "Lorry"})
+        reports = self.model.call_args.args[1]["observations"]
+        self.assertEqual(set(reports), {"Jane", "Lorry"})
+        self.assertEqual(reports["Lorry"]["sources"]["R1"]["tool"], "spending_overview")
+        self.assertEqual(reports["Jane"]["coverage"], {"G1": ["R1"]})
+        self.assertEqual(reports["Jane"]["answer"], "No tasks.")
+        self.assertNotIn("recent_exchanges", str(reports))
         self.assertFalse(worker.previous_read(None))
         with self.assertRaises(ValueError):
             worker.consult("Austin", "Jane and Lorry, check my tasks and spending", 2)

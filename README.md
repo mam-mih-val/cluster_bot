@@ -516,8 +516,17 @@ checks in short-lived context for follow-ups. It rechecks the source for facts.
 - “Jane and Austin, check my calendar for tomorrow and my Slurm queue.”
   The router can request a joint read when you name multiple specialists
   or their data sources. Each receives the original question without chat
-  history and returns a short report. Ornith combines the reports into one
-  reply. A busy or unavailable service can leave a partial answer.
+  history and returns an answer with structured evidence. Each source ID
+  belongs to one specialist. The report links goals to successful reads
+  and includes the review verdict, time, failures and outstanding checks.
+  Depending on the source, it can also include date ranges, currencies,
+  totals, page counts and Slurm states. The evidence fields exclude raw
+  rows, event handles, filter arguments, mail bodies and log text.
+  Specialists' answers and goal descriptions may contain personal details.
+  Ornith checks the references before combining reports. When a report
+  is incomplete, inconsistent or unavailable, each role gets space in the
+  reply and Ornith skips synthesis. Joint consultations do not create or
+  replace a specialist's private investigation.
 
 The worker validates each call against the selected tool's fields. It
 keeps SQL, shell commands and approval tokens out of model control.
@@ -585,6 +594,29 @@ accepts the response. They survive a worker restart. Jane keeps event
 references in presentation order when the model supplies event handles
 or quotes the titles. Send `/clear` to remove this state. Set
 `HISTORY_MESSAGES=0` to disable it.
+
+#### Resume an investigation
+
+After delivery, the worker keeps one investigation per specialist in
+`history.state.db` for 30 minutes, including across restarts. An ordinary
+lookup can change the current topic without replacing that investigation
+or extending its expiry. The next investigation for that role replaces it.
+
+- After “Austin, investigate why my jobs failed”, try “What about the other
+  jobs?” or “Does that explain all of them?”
+- After switching topics, name the specialist explicitly, for example
+  “Lorry, resume the investigation” or “Jane, continue”.
+
+The saved record includes the original request (up to 1,200 characters),
+up to three recent follow-ups, goals, source summaries, unresolved checks
+and the latest review outcome. These records can contain sensitive details
+and financial totals. The specialist uses the record to plan fresh checks.
+Previous citations cannot satisfy a new review. Resuming does not grant
+permission to write or open Gmail. Mention mail explicitly in a new request
+when needed. Use `/clear` to remove these records or `HISTORY_MESSAGES=0`
+to disable investigation memory. The database updates automatically.
+
+#### Reply to a pending question
 
 The relay remembers one delivered question per agent for 30 minutes, even
 after a restart. Answer the latest question directly. If you switch topics,
