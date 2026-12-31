@@ -204,6 +204,7 @@ HELP_TOPICS = {
 /flo PROJECT RUN auto only SOURCE_RUN · correlations and merge, skip PDF
 /flo PROJECT RUN status · check progress
 /flo PROJECT RUN stop · stop automation
+/flo PROJECT RUN resume · preview remaining stages after failure
 
 Single stages
 /flo PROJECT RUN fill|calibrate|correlations|merge|report
@@ -303,7 +304,7 @@ def continue_question(agent, kind, text):
         if kind == "/flo" and re.fullmatch(rf"{name} {name}", text):
             return kind + " " + text
         if re.fullmatch(rf"/flo {name} {name}", kind) and text.lower() in (
-                "status", "auto", "fill", "calibrate", "correlations", "merge", "report"):
+                "status", "resume", "auto", "fill", "calibrate", "correlations", "merge", "report"):
             return kind + " " + text.lower()
 
 

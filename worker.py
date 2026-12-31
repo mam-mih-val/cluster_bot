@@ -178,6 +178,8 @@ def ssh_args():
         "-oForwardX11=no",
         "-oClearAllForwardings=yes",
         "-oConnectTimeout=8",
+        "-oServerAliveInterval=15",
+        "-oServerAliveCountMax=3",
         "-oControlMaster=no",
     ]
     if AUTH == "password":
@@ -524,6 +526,9 @@ def route_voice(prompt):
         return direct
 
     if voice in (None, "Austin"):
+        resume = re.fullmatch(rf"(?:please )?resume flo ({production.NAME}) ({production.NAME})", prompt, re.I)
+        if resume:
+            return "Austin", f"/flo {resume[1]} {resume[2]} resume"
         if routing.flo_request(phrase) or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
                                            and re.search(r"\b(status|done|progress|finished)\b", phrase)
                                            and not routing.NEGATIVE.search(phrase)):
@@ -1411,7 +1416,7 @@ def clarification(voice, prompt):
             if match and match[1] == match[2]:
                 project, run = match[2], match[3]
                 status = production.chain_status([*ssh_args(), HOST], project, run)
-                return (f"{status}\nNo action taken. Specify a stage with /flo {project} {run} STAGE. "
+                return (f"{status}\nNo action taken. For failed automation use /flo {project} {run} resume. "
                         "A manual stage does not resume automation."), ""
             return "No action taken. Send /flo PROJECT RUN status or specify one stage explicitly.", ""
         cmd = {"build": "/build", "rebuild": "/build", "pull": "/pull",
@@ -1445,7 +1450,7 @@ def clarification(voice, prompt):
         if cmd == "/flo":
             return "Which project and run? Send PROJECT RUN, for example ncx-flo run42.", cmd
         if re.fullmatch(rf"/flo {production.NAME} {production.NAME}", cmd):
-            return "Which stage? Send status, auto, fill, calibrate, correlations, merge or report.", cmd
+            return "Which stage? Send status, resume, auto, fill, calibrate, correlations, merge or report.", cmd
     if voice == "Jane":
         if prompt.lower() in ("/schedule", "schedule a meeting", "schedule it"):
             return "Which task? Send its ID from /tasks. I’ll show the calendar command first.", "/schedule"

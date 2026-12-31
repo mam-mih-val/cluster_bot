@@ -26,6 +26,13 @@ class PreflightError(ValueError):
     """Safe diagnostic for the owner."""
 
 
+class SSHInterrupted(PreflightError):
+    """Only transport failures and an outstanding remote stage are retryable."""
+
+
+SSH_BACKOFF = (15, 60)
+
+
 MONITOR = "https://bmn.jinr.int/cluster_inspector/api/v1/run_list/listbad"
 NODE = r"ncx[0-9]{3}"
 ACTIONS.add("/unhealthy")
@@ -141,7 +148,11 @@ def unhealthy(ssh):
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
+        if isinstance(exc, (TimeoutError, subprocess.TimeoutExpired)):
+            raise SSHInterrupted("SSH or monitor request timed out.") from exc
         raise PreflightError("SSH or monitor request unavailable.") from exc
+    if response.returncode == 255:
+        raise SSHInterrupted("SSH connection lost during NCX check.")
     if response.returncode or len(response.stdout) > 2097152:
         raise PreflightError(
             f"NCX monitor fetch failed (exit {response.returncode}). Check SSH and curl access on the login node."
@@ -232,6 +243,11 @@ CHECK = SCAN_BUILD + r"""
 set -euo pipefail
 export GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0
 cd -- "$1" || exit 19
+if [[ -n ${8:-} ]]; then
+    exec 9<.
+    command -v flock >/dev/null || exit 76
+    flock -n 9 || exit 75
+fi
 command -v git >/dev/null || exit 20
 top=$(git rev-parse --show-toplevel) || exit 21
 [[ "$top" -ef . ]] || exit 10
@@ -259,6 +275,10 @@ if [[ $3 == pull ]]; then
     }
     target=${target%%$'\t'*}
     snapshot="$branch $head $target"
+    if [[ ${8:-} == recover && $head == "$target" && $5 == "$branch "* && $5 == *" $target" ]]; then
+        echo "$target"
+        exit
+    fi
 elif [[ $3 == build ]]; then
     [[ ! -L build && -f build/CMakeCache.txt && -r build/CMakeCache.txt && ! -L build/CMakeCache.txt ]] || exit 16
     grep -Fxq "CMAKE_HOME_DIRECTORY:INTERNAL=$PWD" build/CMakeCache.txt || exit 28
@@ -497,7 +517,7 @@ def git_remote_error(command, stderr):
     return f"git {command} failed on the cluster. {reason}"
 
 
-def query(ssh, p, action, out, snapshot="", exclude=""):
+def query(ssh, p, action, out, snapshot="", exclude="", *, automation=""):
     args = [
         "bash",
         "-c",
@@ -509,7 +529,7 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
         out,
         snapshot,
         exclude,
-        p.get("setup", "") if action == "build" else "",
+        p.get("setup", "") if action == "build" else "", automation,
     ]
     try:
         run = subprocess.run(
@@ -519,11 +539,13 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
             timeout=540 if action == "build" and snapshot else 45,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
+    except (TimeoutError, subprocess.TimeoutExpired) as exc:
+        if automation:
+            raise SSHInterrupted(f"{action} SSH timeout") from exc
         if not snapshot:
             raise PreflightError(f"{action} preview timed out after 45 seconds. Check SSH and cluster access.") from exc
         if action == "build" and snapshot:
-            log = (exc.stdout or b"").decode(errors="replace").strip()
+            log = (getattr(exc, "stdout", None) or b"").decode(errors="replace").strip()
             if re.fullmatch("build/" + BUILD_LOG, log):
                 remember_build(ssh, p["directory"], log, "Build timed out")
                 return (f"Build timed out. Status unknown. Log: {p['directory']}/{log}\n"
@@ -533,6 +555,10 @@ def query(ssh, p, action, out, snapshot="", exclude=""):
         if not snapshot:
             raise PreflightError(f"Cannot start SSH for the {action} preview on the worker.") from exc
         return None
+    if automation and run.returncode in (75, 255):
+        raise SSHInterrupted("Remote stage still locked" if run.returncode == 75 else "SSH connection lost")
+    if automation and run.returncode == 76:
+        raise PreflightError("Install flock on the cluster for safe automation retries.")
     if run.returncode in (27, 31):
         command = "ls-remote" if run.returncode == 27 else "fetch"
         raise PreflightError(git_remote_error(command, run.stderr))
@@ -830,6 +856,8 @@ def handle(prompt, host, ssh):
             )
         if action == "reject":
             return "Rejected. Nothing executed.", None
+        if "resume" in plan:
+            return resume_chain(ssh, *plan["resume"], approved=plan)
         if "chain" in plan:
             return chain_request(ssh, plan["chain"], plan)
         if "flo" in plan:
@@ -842,6 +870,8 @@ def handle(prompt, host, ssh):
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
     elif action == "flo":
+        if len(words) == 4 and words[3] == "resume":
+            return resume_chain(ssh, *words[1:3])
         if len(words) > 3 and words[3] in ("auto", "status", "stop"):
             return chain_request(ssh, words[1:])
         return flo_handle(ssh, words[1:])
@@ -1310,6 +1340,14 @@ if [[ $stage == inspect || -n ${10:-} ]]; then
 fi
 """
 FLO = FLO_INPUTS + r"""
+recover=${15:-}
+if [[ -n ${10:-} ]]; then
+    # A local SSH timeout does not imply the remote process has stopped.
+    exec 9<.
+    command -v flock >/dev/null || exit 76
+    flock -n 9 || exit 75
+fi
+reuse=""
 [[ -x build/flo && -x process && -s $efficiency && -s $model && -s calib/geometry/full_geometry.root ]] || exit 12
 base=$(
     {
@@ -1320,17 +1358,41 @@ base=$(
         printf '%s\0' "${inputs[@]}" | xargs -0 sha256sum
     } | sha256sum | cut -d' ' -f1
 )
-if [[ $stage == fill || $stage == seed ]]; then
-    [[ ! -e $work ]] || exit 13
+if [[ ( $stage == fill || $stage == seed ) && ! -e $work ]]; then
+    :
 else
-    [[ $(cat "$work/.flo") == "$base" ]] || exit 14
+    [[ $stage != fill && $stage != seed || $recover == recover ]] || exit 13
+    [[ -f $work/.flo && ! -L $work/.flo && $(cat "$work/.flo") == "$base" ]] || exit 14
 fi
 files=()
 case $stage in
+    seed)
+        if [[ -e $work ]]; then
+            if [[ $mode == from-fill ]]; then
+                [[ ! -L $work/fill ]] || exit 15
+                for ((i=1;i<=n;i++)); do
+                    d=$work/fill/$i
+                    [[ ! -L $d && -f $d/.done && ! -L $d/calib.root ]] || exit 15
+                    cmp -s "$prior/fill/$i/calib.root" "$d/calib.root" || exit 15
+                done
+            else
+                [[ ! -L $work/CnSn.h16.root ]] && cmp -s "$calibration" "$work/CnSn.h16.root" || exit 15
+            fi
+            reuse=seed
+        fi ;;
     fill|correlations)
         dest=$work/$stage
         script=batch/run_$stage.sh
-        [[ ! -L $script && ! -e $dest && ! -L $dest ]] || exit 13
+        [[ ! -L $script && ! -L $dest ]] || exit 13
+        if [[ -e $dest ]]; then
+            [[ $recover == recover ]] || exit 13
+            receipt=$dest/.ornith-job
+            [[ -f $receipt && ! -L $receipt ]] || exit 77
+            job=$(cat "$receipt")
+            [[ $job =~ ^[0-9]+$ ]] || exit 77
+            product=$receipt
+            reuse=job
+        fi
         grep -Fxq "project='$root'" "$script" || exit 12
         if [[ $stage == correlations ]]; then files+=("$work/CnSn.h16.root"); fi ;;
     calibrate|merge)
@@ -1338,7 +1400,12 @@ case $stage in
         if [[ $stage == merge ]]; then src=correlations file=correlations.root; fi
         dest=$work/CnSn.h16.root
         if [[ $stage == merge ]]; then dest=$work/$run.root; fi
-        [[ ! -e $dest && ! -L $dest && ! -L $work/$src ]] || exit 13
+        [[ ! -L $dest && ! -L $work/$src ]] || exit 13
+        if [[ -e $dest ]]; then
+            [[ $recover == recover ]] || exit 13
+            product=$dest
+            reuse=root
+        fi
         for ((i=1;i<=n;i++)); do
             # Only automation supplies task IDs with confirmed terminal failures.
             [[ ,${14:-}, == *",$i,"* ]] && continue
@@ -1350,23 +1417,39 @@ case $stage in
     resend)
         files+=("$work/report.$run.pdf") ;;
     report)
-        [[ ! -e $work/report && ! -L $work/report ]] || exit 13
         published=$work/report.$run.pdf
-        [[ ! -e $published && ! -L $published ]] || exit 13
+        [[ ! -L $published && ! -L $work/report ]] || exit 13
+        if [[ -e $published ]]; then
+            [[ $recover == recover ]] || exit 13
+            product=$published
+            reuse=pdf
+        else
+            [[ ! -e $work/report ]] || exit 13
+        fi
         files+=("$work/$run.root") ;;
 esac
 # Bash before 4.4 treats an empty array expansion as unbound under set -u.
 # Fill and seed have no previous stage files to validate or fingerprint.
-if [[ $stage != fill && $stage != seed ]]; then
+if [[ $stage != seed && $stage != fill ]]; then
     for f in "${files[@]}"; do [[ -f $f && ! -L $f && -s $f ]] || exit 15; done
 fi
-snapshot=$(
-    { echo "$base"; if [[ $stage != fill && $stage != seed ]]; then
+inputs_hash=$(
+    { echo "$base"; if [[ $stage != seed && $stage != fill ]]; then
         printf '%s\0' "${files[@]}" | xargs -0 stat -c '%n %i %s %y %z'
     fi; } | sha256sum | cut -d' ' -f1
 )
-if [[ -z $expected ]]; then echo "$n $snapshot $revision"; exit; fi
+snapshot=$inputs_hash
+if [[ -n $reuse ]]; then
+    if [[ $reuse != seed ]]; then
+        [[ -f $product && ! -L $product && -s $product ]] || exit 15
+        snapshot=$({ echo "$inputs_hash"; stat -c '%n %i %s %y %z' "$product"; } | sha256sum | cut -d' ' -f1)
+    fi
+fi
+if [[ -z $expected ]]; then echo "$n $snapshot $revision${reuse:+ $reuse $inputs_hash}"; exit; fi
 [[ $snapshot == "$expected" ]] || exit 14
+if [[ $reuse == job ]]; then echo "$job"; exit; fi
+if [[ $reuse == seed ]]; then exit 0; fi
+if [[ $reuse == pdf ]]; then head -c 20971521 "$published"; exit; fi
 if [[ $stage == resend ]]; then
     head -c 20971521 "$work/report.$run.pdf"
     exit
@@ -1376,7 +1459,7 @@ if [[ -n $setup ]]; then
     # script. Keep Slurm arguments and validated paths outside their scope.
     load_flo_setup() {
         local root run stage lists model efficiency expected exclude work dest script
-        local base n mode prior calibration files published
+        local base n mode prior calibration files published reuse product
         source "$setup" >&2
     }
     trap 'exit 18' EXIT
@@ -1389,6 +1472,12 @@ if [[ -n $setup ]]; then
 fi
 export FLO_LIST_DIR="$lists" FLO_CALIB_FILE="$work/CnSn.h16.root" FLO_EFFICIENCY_FILE="$efficiency"
 export LD_LIBRARY_PATH="$root/build:$root/build/_deps/qntools-build/src/base:$root/build/_deps/qntools-build/src/correction:${LD_LIBRARY_PATH:-}"
+if [[ $reuse == root ]]; then
+    # A published name alone is insufficient after an interrupted merge.
+    rootls "$dest" >/dev/null 2>&1 || exit 78
+    echo "$dest"
+    exit
+fi
 opts=(--parsable)
 if [[ -n $exclude ]]; then opts+=("--exclude=$exclude"); fi
 case $stage in
@@ -1420,6 +1509,11 @@ case $stage in
         printf '\ntouch -- "$out/.done"\n' >> "$copy" || exit 20
         log=$(mktemp "$dest/ornith-submit.XXXXXXXX") || exit 20
         if job=$(sbatch "${opts[@]}" --array=1-"$n" "$copy" "$run/$stage" 2>"$log"); then
+            if [[ -n ${10:-} ]]; then
+                [[ $job =~ ^[0-9]+(;[A-Za-z0-9_.-]+)?$ ]] || exit 77
+                printf '%s\n' "${job%%;*}" > "$dest/.job.tmp"
+                mv -T "$dest/.job.tmp" "$dest/.ornith-job"
+            fi
             printf '%s\n' "$job"
         else
             rc=$?
@@ -1491,7 +1585,7 @@ def check_flo_project(result):
         raise PreflightError(errors[result.returncode])
 
 
-def flo_handle(ssh, args, plan=None, chain=None):
+def flo_handle(ssh, args, plan=None, chain=None, *, inspect_only=False):
     stages = {
         "fill": "sbatch run_fill.sh → fill",
         "calibrate": "SSH hadd -j 32 fill/*/calib.root → CnSn.h16.root",
@@ -1525,15 +1619,23 @@ def flo_handle(ssh, args, plan=None, chain=None):
         source_stage = {"calibrate": "fill", "merge": "correlations"}.get(stage)
         skipped = chain.get("skipped", {}).get(source_stage, [])
         command.extend([chain["target"], chain["inputs"], chain["mode"], chain["source"],
-                        ",".join(map(str, skipped))])
+                        ",".join(map(str, skipped)), "recover" if chain.get("recover") else ""])
     try:
         result = subprocess.run([*ssh, shlex.join(command)], capture_output=True,
                                 timeout=1800 if plan and merging else 360 if plan and stage == "report" else 60)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        if chain and isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
+            if plan:
+                chain["recover"] = True
+            raise SSHInterrupted("SSH timeout") from exc
         raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
     work = f"{root}/output/{run}"
     if result.returncode:
         check_flo_project(result)
+        if chain and result.returncode in (75, 255):
+            if plan:
+                chain["recover"] = True
+            raise SSHInterrupted("Remote stage still locked" if result.returncode == 75 else "SSH connection lost")
         if result.returncode == 21 and plan and stage in ("fill", "correlations"):
             raise PreflightError(submission_failure(result.stdout, work, stage))
         check = f"{work}/process.log" if stage == "report" else work
@@ -1545,6 +1647,9 @@ def flo_handle(ssh, args, plan=None, chain=None):
             raise PreflightError(f"{stage} input check failed before execution. "
                                  + (error[:420] or "Check site tools and input file permissions."))
         raise PreflightError({
+            76: "Install flock on the cluster for safe automation retries.",
+            77: "Submission uncertain. Missing or invalid saved job ID. Check Slurm before retrying.",
+            78: "Cannot validate the existing ROOT file with rootls. Check ROOT setup and the file.",
             12: "Check generated scripts, build, lists, model, geometry and efficiency.",
             13: "Output already exists. Refusing to overwrite.",
             14: "Run inputs or build changed. Check the run and preview again.",
@@ -1575,10 +1680,20 @@ def flo_handle(ssh, args, plan=None, chain=None):
         if chain:
             return value.split(";")[0], None
         return f"Submitted {stage} job {value}. Track with /monitor {value.split(';')[0]}", None
-    if not re.fullmatch(r"[1-9]\d* [a-f0-9]{64} [a-f0-9]{40,64}", value):
+    if not re.fullmatch(r"[1-9]\d* [a-f0-9]{64} [a-f0-9]{40,64}(?: (?:job|seed|root|pdf) [a-f0-9]{64})?", value):
         raise PreflightError("Unexpected flo_env preview.")
-    n, snapshot, head = value.split()
+    n, snapshot, head, *reuse = value.split()
     if chain:
+        if inspect_only:
+            return snapshot, reuse[0] if reuse else ""
+        inputs_hash = reuse[1] if reuse else snapshot
+        if (chain.get("resume_snapshot", snapshot) != snapshot
+                or chain.get("retry_inputs", inputs_hash) != inputs_hash):
+            raise PreflightError("Stage inputs changed since preview. Check the run before resuming.")
+        chain["retry_inputs"] = inputs_hash
+        # A previously absent product may appear if SSH drops after publication.
+        if not reuse:
+            chain.pop("resume_snapshot", None)
         return flo_handle(ssh, args, {"snapshot": snapshot, "spec": spec}, chain)
     notice = SUBMIT_LOG_NOTICE + "\n" if stage in ("fill", "correlations") else ""
     preview = (f"{host} · {work}\nHEAD {head}\n{stages[stage].format(run=run)}\n{notice}"
@@ -1700,6 +1815,64 @@ def chain_status(ssh, name, run):
     state, detail, delivery, body = row
     return (f"{name}/{run} · {state} · {delivery_detail(detail, delivery)}"
             + calibration_status(ssh, name, run, body, state, detail))
+
+
+def resume_chain(ssh, name, run, approved=None):
+    """Resume only the exact failed checkpoint reviewed by the owner."""
+    if not all(re.fullmatch(NAME, part) for part in (name, run)):
+        raise PreflightError("Use /flo PROJECT RUN resume")
+    with closing(chain_db()) as con:
+        row = con.execute("SELECT body,detail FROM chains WHERE project=? AND run=? AND state='failed'",
+                          (name, run)).fetchone()
+        if not row:
+            raise PreflightError("No failed automation for this project and run. Check status.")
+        if con.execute("SELECT 1 FROM chains WHERE state IN ('ready','running','waiting')").fetchone():
+            raise PreflightError("Another automation is active.")
+    body, detail = row
+    data = json.loads(body)
+    steps = data.get("steps")
+    if not steps or data.get("chain", [])[:2] != [name, run]:
+        raise PreflightError("No matching saved stages. Check the run manually.")
+    step = steps[0]
+    config = flo_config(ssh, name, "fill" if step in ("pull", "build") else step)
+    if (config[:-1] != data["config"][:-1]
+            or step in ("pull", "build", "fill", "correlations") and config != data["config"]):
+        raise PreflightError("Project configuration changed. Check the failed run.")
+    data.pop("ssh_retries", None)
+    data.pop("resume_snapshot", None)
+    data.pop("retry_inputs", None)
+    data["recover"] = True
+    preview = {"resume": [name, run], "body": body, "detail": detail}
+    operation = f"Retry {step} after rechecking the approved inputs."
+    if step not in ("pull", "build"):
+        snapshot, reuse = flo_handle(ssh, [name, run, step], chain=data, inspect_only=True)
+        preview["snapshot"] = data["resume_snapshot"] = snapshot
+        if reuse:
+            operation = {
+                "root": "Validate the published ROOT file with rootls and reuse it. Do not repeat hadd.",
+                "job": "Reconnect to the saved Slurm job. Do not submit another array.",
+                "pdf": "Validate and queue the published PDF. Do not repeat processing.",
+                "seed": "Reuse the verified copied inputs.",
+            }[reuse]
+    if approved is None:
+        token = secrets.token_hex(16)
+        pending(token, preview)
+        return (f"Resume {name}/{run} on {ssh[-1]}?\nRemaining · {' → '.join(steps)}\n"
+                f"{operation}\nApproved revision · {data['target']}\n"
+                "Approve these remaining stages within 10 minutes?"), token
+    if approved != preview:
+        raise PreflightError("Run or inputs changed. Preview resume again.")
+    with closing(chain_db()) as con, con:
+        try:
+            changed = con.execute("""UPDATE chains SET state='ready',body=?,detail=?
+                WHERE project=? AND run=? AND state='failed' AND body=? AND detail=?""",
+                (json.dumps(data), f"Resuming {step}", name, run, body, detail))
+        except sqlite3.IntegrityError as exc:
+            raise PreflightError("Another automation is active.") from exc
+        if not changed.rowcount:
+            raise PreflightError("Run changed. Preview resume again.")
+        con.execute("INSERT OR REPLACE INTO flo_focus VALUES(1,?,?)", (name, run))
+    return f"Resuming {name}/{run} at {step}. Check /flo {name} {run} status", None
 
 
 def chain_request(ssh, args, approved=None):
@@ -1904,14 +2077,15 @@ def advance_chain(ssh, data, waiting):
             data.setdefault("skipped", {})[step] = failed
     elif step in ("pull", "build"):
         profile = data["profile"]
+        mode = "recover" if data.get("recover") else "execute"
         if flo_config(ssh, name, "fill") != data["config"]:
             raise PreflightError("Project settings or exclusions changed.")
         if step == "pull":
-            if query(ssh, profile, "pull", "", data["pull"]) != data["target"]:
+            if query(ssh, profile, "pull", "", data["pull"], automation=mode) != data["target"]:
                 raise PreflightError("Git update failed or target changed.")
         else:
             branch, _, digest = data["build"].split()
-            result = query(ssh, profile, "build", "", f"{branch} {data['target']} {digest}")
+            result = query(ssh, profile, "build", "", f"{branch} {data['target']} {digest}", automation=mode)
             if not result or not result.startswith("Build succeeded"):
                 raise PreflightError(result or "Build unconfirmed. Check build/ornith-build.*")
             data["build_log"] = result.rsplit("/", 1)[-1]
@@ -1927,6 +2101,8 @@ def advance_chain(ssh, data, waiting):
 
 
 def save_chain(con, name, run, data, state, detail):
+    if state == "failed":
+        detail += f"\nReview recovery with /flo {name} {run} resume"
     if state == "failed" and data.get("build_log"):
         detail += f"\nBuild succeeded. Log · /buildlog {name} {data['build_log']}"
     if data.get("verified_outputs"):
@@ -1939,7 +2115,7 @@ def save_chain(con, name, run, data, state, detail):
     con.execute("UPDATE chains SET body=?,state=?,detail=? WHERE project=? AND run=? AND state != 'stopped'",
                 (json.dumps(data), state, detail, name, run))
     if con.execute("SELECT changes()").fetchone()[0] and (
-            state in ("failed", "waiting", "complete") or (state == "ready" and skipped)):
+            state in ("failed", "waiting", "complete") or (state == "ready" and (skipped or data.get("ssh_retries")))):
         con.execute("INSERT INTO chain_notices VALUES(?,?)",
                     (secrets.token_hex(16), f"{name}/{run} · {state} · {detail}"[:3900]))
     con.commit()
@@ -1964,6 +2140,21 @@ def chain_tick(ssh):
                 return 1
         try:
             next_state, detail = advance_chain(ssh, data, state == "waiting")
+            for key in ("ssh_retries", "recover", "resume_snapshot", "retry_inputs"):
+                data.pop(key, None)
+        except (SSHInterrupted, subprocess.TimeoutExpired, TimeoutError) as exc:
+            step = data["steps"][0]
+            if step in ("pull", "build"):
+                data["recover"] = True
+            attempt = data.get("ssh_retries", 0)
+            reason = str(exc) if isinstance(exc, SSHInterrupted) else "SSH timeout"
+            if attempt < len(SSH_BACKOFF):
+                delay = SSH_BACKOFF[attempt]
+                data["ssh_retries"] = attempt + 1
+                save_chain(con, name, run, data, "ready",
+                           f"{step} · {reason}. Retry {attempt+1}/{len(SSH_BACKOFF)} in {delay}s.")
+                return delay
+            next_state, detail = "failed", f"{step} · {reason}. SSH retries exhausted."
         except Exception as exc:
             message = str(exc) if isinstance(exc, PreflightError) else type(exc).__name__
             next_state, detail = "failed", f"{data['steps'][0]} · {message}"

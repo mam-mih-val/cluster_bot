@@ -402,3 +402,118 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
             run.return_value.stdout += "\n123_4|FAILED|1:0"
             with self.assertRaisesRegex(prod.PreflightError, "3/4"):
                 prod.array_failures(self.ssh, "123", 4)
+
+    def ready_at(self, stage):
+        self.automation_setup()
+        self.automate("first")
+        for _ in range(12):
+            row = prod.focused_run()
+            if row[2] == "ready" and json.loads(row[4])["steps"][0] == stage:
+                return
+            prod.chain_tick(self.ssh)
+        self.fail(row[3])
+
+    def lose_reply(self, stage, timeout=True):
+        """Let the remote command succeed but lose its stdout on the way back."""
+        real = subprocess.run
+        def lost(command, **kwargs):
+            result = real(command, **kwargs)
+            if kwargs.get("timeout") == 1800 or (stage in ("fill", "correlations") and result.stdout == b"123\n"):
+                self.assertEqual(result.returncode, 0)
+                if timeout:
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                return subprocess.CompletedProcess(command, 255, b"", b"")
+            return result
+        with patch.object(prod.subprocess, "run", side_effect=lost):
+            self.assertEqual(prod.chain_tick(self.ssh), 15)
+        self.assertIn("Retry 1/2", prod.focused_run()[3])
+
+    def fake_rootls(self, code=0):
+        path = self.root / "rootls"
+        path.write_text(f'#!/bin/bash\ntest -s "$1" || exit 1\nexit {code}\n')
+        path.chmod(0o700)
+
+    def test_resume_legacy_published_calibration(self):
+        self.ready_at("calibrate")
+        self.lose_reply("calibrate")
+        work = self.root / "output/first"
+        calibration = work / "CnSn.h16.root"
+        original = calibration.stat().st_ino
+        data = json.loads(prod.focused_run()[4])
+        data.pop("recover")
+        data.pop("ssh_retries")
+        with prod.closing(prod.chain_db()) as con:
+            con.execute("UPDATE chains SET state='failed',body=?,detail='calibrate · SSH connection lost.'",
+                        (json.dumps(data),))
+        self.fake_rootls()
+        preview, token = self.request("/flo flo first resume")
+        self.assertIn("rootls", preview)
+        self.assertIn("calibrate → correlations → merge → report", preview)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertIn("Resuming", self.request("/approve " + token)[0])
+        self.assertIn("already handled", self.request("/approve " + token)[0])
+        self.tick_until("first", "complete")
+        self.assertEqual(calibration.stat().st_ino, original)
+        self.assertEqual(len(list(work.glob("calibrate.*.log"))), 1)
+
+    def test_retry_lost_submission_uses_job_receipt(self):
+        self.ready_at("fill")
+        self.lose_reply("fill", timeout=False)
+        (self.root / "sbatch").write_text("#!/bin/bash\nexit 99\n")
+        self.assertEqual(prod.chain_tick(self.ssh), 60)
+        self.assertEqual(prod.focused_run()[2], "waiting")
+        self.assertEqual(json.loads(prod.focused_run()[4])["job"], "123")
+
+    def test_missing_submission_receipt_stops(self):
+        self.ready_at("correlations")
+        self.lose_reply("correlations")
+        (self.root / "output/first/correlations/.ornith-job").unlink()
+        prod.chain_tick(self.ssh)
+        self.assertIn("Submission uncertain", prod.focused_run()[3])
+        self.assertEqual(prod.focused_run()[2], "failed")
+
+    def test_retry_published_root_requires_validation(self):
+        self.ready_at("calibrate")
+        self.lose_reply("calibrate")
+        self.fake_rootls(1)
+        prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertIn("rootls", prod.focused_run()[3])
+        self.assertFalse((self.root / "output/first/correlations").exists())
+
+    def test_retry_budget_and_explicit_resume(self):
+        self.ready_at("calibrate")
+        with patch.object(prod.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 60)):
+            self.assertEqual(prod.chain_tick(self.ssh), 15)
+            self.assertEqual(prod.chain_tick(self.ssh), 60)
+            prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertIn("retries exhausted", prod.focused_run()[3])
+        _, token = self.request("/flo flo first resume")
+        self.request("/approve " + token)
+        self.tick_until("first", "complete")
+
+    def test_resume_rejects_changed_input_before_approval(self):
+        self.ready_at("calibrate")
+        with patch.object(prod, "flo_handle", side_effect=prod.PreflightError("Merge failed")):
+            prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        _, token = self.request("/flo flo first resume")
+        (self.root / "output/first/fill/1/calib.root").write_text("changed data")
+        with self.assertRaisesRegex(prod.PreflightError, "changed"):
+            self.request("/approve " + token)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertFalse((self.root / "output/first/CnSn.h16.root").exists())
+
+    def test_locked_checkout_cannot_overlap_retry(self):
+        import fcntl
+        self.ready_at("build")
+        fd = os.open(self.root, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self.assertEqual(prod.chain_tick(self.ssh), 15)
+            self.assertFalse((self.root / "rebuilt").exists())
+        finally:
+            os.close(fd)
+        prod.chain_tick(self.ssh)
+        self.assertTrue((self.root / "rebuilt").exists())

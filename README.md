@@ -1669,6 +1669,35 @@ array wait, it resumes checking the saved job ID. If it restarts during a
 write, it marks the run as interrupted. Check the files and job status before
 starting another run. The PDF delivery queue retries failed uploads separately.
 
+### Resume a failed FLO automation
+
+Send `/flo PROJECT RUN resume` or “Austin, resume flo PROJECT RUN”.
+Austin reads the saved failed stage, checks the project configuration
+and previews the remaining stages. Review the run, revision and proposed
+recovery, then approve within ten minutes. The worker checks the checkpoint
+again and continues in the same run directory. Completed, stopped and
+active runs are ineligible. Only one automation can run at a time.
+
+For an existing calibration or merged ROOT file, the preview should offer
+to reuse it. Austin runs `rootls` after loading the project's environment
+before advancing. An unreadable file or missing `rootls` stops recovery.
+This checks readability only. Check the merge log and data quality as well.
+Without a published file, the preview offers to retry the interrupted
+stage. For runs started before this update, confirm that no old SSH
+process is still working before approving a retry.
+
+Automated SSH timeouts and lost connections get two additional attempts
+after 15 and 60 seconds. Repeated failures leave a failed checkpoint.
+The cluster needs `flock` and a checkout that supports filesystem locking.
+A retry encountering a running stage's lock waits within this same budget.
+Austin rechecks the approved inputs and can reuse a published PDF, completed
+seed copy or a saved Slurm submission. It saves the job ID in
+`fill/.ornith-job` or `correlations/.ornith-job` after submission. A stage
+directory without a valid receipt blocks resubmission. Check Slurm and
+the submission logs before further action. Reconnecting to an existing job
+does not requeue failed tasks. Ordinary build, merge and task failures do
+not trigger automatic retries. Accounting waits continue polling as before.
+
 ### Check a lost calibration connection
 
 Calibration runs `hadd` on the SSH host. An empty Slurm queue cannot

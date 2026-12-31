@@ -231,6 +231,10 @@ class AgentRouting(IsolatedWorker):
             with patch.object(worker, "personal_model", return_value=raw):
                 self.assertIsNone(worker.choose_agent("anything due?"))
 
+    def test_resume_flo_direct_preview(self):
+        self.assertEqual(worker.route_voice("Austin, resume flo ncx-flo jam2.md2.2026.12.31"),
+                         ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 resume"))
+
     def test_flo_direct_preview(self):
         self.assertEqual(worker.route_voice("Austin, run flo for ncx-flo jam2.md2.2026.12.31"),
                          ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 auto"))
