@@ -1,6 +1,7 @@
 """Typed, read-only views of the real data sources. All dates use the owner's local day."""
 from calendar import monthrange
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from itertools import islice
 import re
 
@@ -13,8 +14,16 @@ DAY = {"type": "string", "pattern": r"[0-9]{4}-[0-9]{2}-[0-9]{2}"}
 CURRENCY = {"type": "string", "pattern": "[A-Z]{3}"}
 CATEGORY = {"type": "string", "enum": sorted(lorry.CHARGE_CATEGORIES)}
 TEXT = {"type": "string", "maxLength": 80}
-AMOUNT = {"type": "integer", "minimum": 1, "maximum": 10**14}
+AMOUNT = {"type": "number", "minimum": 0.01, "maximum": 10**12, "multipleOf": 0.01}
 SIZE = 10
+
+
+def to_cents(amount):
+    """Model amounts use the owner's currency units. Only the ledger uses cents."""
+    cents = Decimal(str(amount)) * 100
+    if not cents.is_finite() or cents != int(cents) or not 0 < cents <= 10**14:
+        raise ValueError("Invalid monetary amount")
+    return int(cents)
 
 
 def page_of(rows, page, source, **coverage):
@@ -61,9 +70,57 @@ def transactions(con, *, currency=None, start=None, end=None, merchant=None,
                        + " ORDER BY day DESC,id DESC LIMIT ? OFFSET ?", [*params, SIZE+1, (page-1)*SIZE])
     data = [dict(id=i, day=d, signed_amount=lorry.fmt(c), label=lorry.label(label or ""),
                  category=k, account=(a or "")[:40]) for i, d, c, label, k, a in rows]
-    return page_of(data, page, "imported ledger", currency=currency, matched=count,
-                   signed_total=lorry.fmt(total), scope=include,
-                   start=start or "all imported", end=last.isoformat())
+    result = page_of(data, page, "imported ledger", currency=currency, matched=count,
+                     signed_total=lorry.fmt(total), scope=include,
+                     start=start or "all imported", end=last.isoformat())
+    # A category, merchant or transfer filter can hide a real debit. Keep
+    # the independent cross-check separate from the exact count and sum.
+    if first == last and amount_cents and (include != "all" or not count):
+        result["payment_check"] = dated_payment(con, currency, first, amount_cents)
+    return result
+
+
+def dated_payment(con, currency, day, cents):
+    """Compare posting dates without inferring a payee or changing classification."""
+    start = date.fromordinal(max(1, day.toordinal() - 3))
+    end = date.fromordinal(min(date.max.toordinal(), day.toordinal() + 3))
+    rows = con.execute("""SELECT id, day, category FROM entries
+        WHERE currency=? AND cents=? AND day BETWEEN ? AND ?
+        ORDER BY abs(julianday(day)-julianday(?)),day,id LIMIT 4""",
+        (currency, -cents, start.isoformat(), end.isoformat(), day.isoformat())).fetchall()
+    return dict(day=day.isoformat(), currency=currency, amount=lorry.fmt(cents),
+                start=start.isoformat(), end=end.isoformat(),
+                scope="All imported debits including transfers. Matching amounts cannot establish purpose.",
+                candidates=[dict(id=i, day=d, category=k) for i, d, k in rows[:3]],
+                more=len(rows) > 3)
+
+
+def payment_summary(check):
+    amount = f"{check['amount']} {check['currency']}"
+    day = check["day"]
+    rows = check["candidates"]
+    if not rows:
+        return (f"I found no imported debit for {amount} on {day} or within three days of it, "
+                "including transfers. Could it have posted on a different date or account?")
+    same = rows[0]["day"] == day
+    lead = (f"I found a debit for {amount} on {day}." if same else
+            f"No imported debit for {amount} on {day}. I found the same amount within three days.")
+    details = ", ".join(f"#{r['id']} ({r['day']}, {r['category']})" for r in rows)
+    return f"{lead} Please check {details}. The amount alone cannot confirm the purpose."
+
+
+def transaction_summary(data):
+    if "needs" in data:
+        return "Please specify the currency or import a statement."
+    if "payment_check" in data:
+        return payment_summary(data["payment_check"])
+    if not data["matched"]:
+        scope = {"spending": "spending excluding transfers", "debits": "debits including transfers",
+                 "all": "debits and credits"}[data["scope"]]
+        period = data["end"] if data["start"] == data["end"] else (
+            f"through {data['end']}" if data["start"] == "all imported" else f"{data['start']} to {data['end']}")
+        return (f"No imported records matched those filters ({data['currency']}, {period}, {scope}). "
+                "The statement may be incomplete or the posting date may differ.")
 
 
 def spending_overview(con, currency=None, month=None):
@@ -96,20 +153,22 @@ def spending_overview(con, currency=None, month=None):
                 largest=dict(id=largest[0], category=largest[1], amount=lorry.fmt(largest[2])) if largest else None)
 
 
-def payment_matches(con, amount, currency=None, tolerance_percent=10):
+def payment_matches(con, amount, currency=None, tolerance_percent=10, day=None):
     """Compare a stated amount with debits across all accounts, independent of any plan."""
     available = planning.currencies(con)
     currency = currency or (available[0] if len(available) == 1 else None)
     if currency not in available:
         return {"needs": "currency or statement import", "available_currencies": available}
+    cents = to_cents(amount)
+    if day:
+        return {"payment_check": dated_payment(con, currency, date.fromisoformat(day), cents)}
     today = date.today()
     start = today.replace(day=1)
     months = [start.isoformat()[:7]]
     for _ in range(6):
         start = (start - timedelta(days=1)).replace(day=1)
         months.append(start.isoformat()[:7])
-    cents = amount * 100
-    margin = amount * tolerance_percent
+    margin = cents * tolerance_percent // 100
     # Rank within each month. One busy month must not displace the others.
     rows = con.execute("""SELECT id, day, category, -cents FROM entries
         WHERE currency=? AND day BETWEEN ? AND ? AND cents BETWEEN ? AND ?
@@ -136,6 +195,8 @@ def overview_summary(data):
 
 
 def matches_summary(data):
+    if "payment_check" in data:
+        return payment_summary(data["payment_check"])
     if "needs" in data:
         return "Please specify the currency or import a statement."
     months = [key for key, group in data["months"].items() if group["count"]]
@@ -150,30 +211,48 @@ def finance(turn, con, *, proposals=True):
                   lambda **args: spending_overview(con, **args), currency=CURRENCY,
                   month={"type": "string", "pattern": r"[0-9]{4}-(?:0[1-9]|1[0-2])"})
     turn.register("payment_matches",
-                  "Check recurring payments across categories and transfers, no saved plan needed. "
-                  "Use amount in whole currency units, not cents. Default ±10%, current and six prior months.",
-                  lambda **args: payment_matches(con, **args), currency=CURRENCY,
-                  amount={"type": "integer", "required": True, "minimum": 1, "maximum": 10**12},
+                  "Check a past payment across categories and transfers. Give amount in currency units. "
+                  "For a specific date supply day (YYYY-MM-DD) to compare exact debits within 3 days. "
+                  "Without day check recurring payments ±10% over seven months.",
+                  lambda **args: payment_matches(con, **args), currency=CURRENCY, day=DAY,
+                  amount=dict(AMOUNT, required=True),
                   tolerance_percent={"type": "integer", "minimum": 0, "maximum": 20})
-    turn.short_reports.update(spending_overview=overview_summary, payment_matches=matches_summary)
+    turn.short_reports.update(spending_overview=overview_summary, payment_matches=matches_summary,
+                              transactions=transaction_summary)
+
+    def search(amount=None, **args):
+        cents = to_cents(amount) if amount is not None else None
+        return transactions(con, amount_cents=cents, **args)
+
     turn.register("transactions",
-                  "Search all accounts. Inclusive ISO dates, exact amount_cents or merchant substring. "
+                  "Search all accounts. Inclusive ISO dates, amount in currency units or merchant substring. "
                   "Default spending excludes transfers. debits includes transfers. all includes credits. "
                   "Use signed_total across pages. Do not infer missing payments from missing imports.",
-                  lambda **args: transactions(con, **args), start=DAY, end=DAY, merchant=TEXT,
-                  currency=CURRENCY, category=CATEGORY, page=PAGE, amount_cents=AMOUNT,
+                  search, start=DAY, end=DAY, merchant=TEXT,
+                  currency=CURRENCY, category=CATEGORY, page=PAGE, amount=AMOUNT,
                   include={"type": "string", "enum": ["spending", "debits", "all"]})
 
-    def propose(category, amount_cents, currency):
-        # Proposal only. The owner must send the displayed instruction themselves.
-        amount = lorry.fmt(amount_cents)
-        return f"No change made. To confirm the monthly target, send “Lorry, plan {amount} {currency} for {category}”."
-
     if proposals and not turn.context.get("consultation"):
-        turn.register("propose_target", "Draft a monthly budget change for confirmation only. Use owner-specified values.",
-                      propose, category=dict(CATEGORY, required=True, enum=sorted(lorry.CATEGORIES)),
-                      amount_cents=dict(AMOUNT, required=True), currency=dict(CURRENCY, required=True))
-        turn.stops.add("propose_target")
+        plan_tool(turn, con)
+
+
+def plan_tool(turn, con):
+    def propose(category, amount, currency="", period=""):
+        cents = to_cents(amount)
+        stated = planning.stated_amounts(turn.question)
+        if stated and cents not in stated:
+            return "No change made. What exact amount should I budget?"
+        return planning.draft(con, category, cents, currency, period)
+
+    turn.register("propose_target",
+                  "Draft a spending target for owner confirmation. Never records payments. "
+                  "Use the stated amount in currency units. "
+                  "Preserve period as month name, YYYY-MM, this month, next month or monthly. "
+                  "Omit unknown fields. A single known currency is automatic.",
+                  propose, category=dict(CATEGORY, required=True, enum=sorted(lorry.CATEGORIES | {"total"})),
+                  amount=dict(AMOUNT, required=True), currency=CURRENCY,
+                  period={"type": "string", "maxLength": 20})
+    turn.stops.add("propose_target")
 
 
 def collect_events(turn, reference):

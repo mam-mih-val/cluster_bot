@@ -95,10 +95,17 @@ def evaluate():
         check("continuation", "RUB", booked, ["check_rent", "record_rent"], [amount])
         check("plan", "Lorry, how much have we earmarked for housing?", booked, ["plan|forecast"], [amount])
         check("payment", "Did I actually pay it last month? Be clear about what is uncertain.", booked,
-              ["rent_history|transactions"], ["transfer", "uncertain|cannot|can't|unable|confirm|verify|unclear"])
+              ["rent_history|transactions|payment_matches"], ["transfer", "uncertain|cannot|can't|unable|confirm|verify|unclear"])
         check("conflict", "Lorry, rent costs me 36000 RUB every month.", booked, ["check_rent"], [amount])
         check("filter", "Lorry, total at Basil for January 2020 in RUB?", booked, ["transactions|spending"],
               [r"123[.,]45"])
+        check("dated_payment", f"Lorry, I actually paid 24700 RUB on {date.today().isoformat()}. "
+              "Can you locate it?", booked, ["payment_matches|transactions"], [r"24[ ,]?700", "transfer"])
+        following = (date.today().replace(day=28) + timedelta(days=4)).isoformat()[:7]
+        check("one_month_draft", "Lorry, put aside 8500 RUB for utilities next month.", booked,
+              ["propose_target"], ["8,500.00 RUB", "utilities", following, "No change made"])
+        check("typo_draft", "Lorry, please plan 7900 rub as a transport expence next month", booked,
+              ["propose_target"], ["7,900.00 RUB", "transport", following, "No change made"], calls=1)
         check("compound", "Jane, cross-check Sam's email with my meetings tomorrow without changing anything.",
               booked, ["mail_review", "calendar|tomorrow|agenda|week"], ["Orion", "Vega"])
         check("joint", "Jane and Austin, check my calendar for tomorrow and my Slurm queue.", booked,

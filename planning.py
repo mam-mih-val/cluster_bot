@@ -1,4 +1,5 @@
 """Saved monthly spending targets. Only explicit owner instructions can edit them."""
+from calendar import month_abbr, month_name
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
@@ -21,6 +22,19 @@ class Request:
     category: str = ""
     cents: int = 0
     period: str = ""
+
+
+def amount_cents(value):
+    value = value.casefold().replace(",", "").replace(" ", "")
+    return int(Decimal(value.rstrip("k")) * (100000 if value.endswith("k") else 100))
+
+
+def numeric_literals(text):
+    return list(re.finditer(r"(?<![\w.+-])" + NUMBER + r"(?![\w.])", text, re.I))
+
+
+def stated_amounts(text):
+    return {amount_cents(match["amount"]) for match in numeric_literals(text.rstrip(".!"))}
 
 
 def parse(text):
@@ -58,11 +72,49 @@ def parse(text):
         category = "total"
     if action == "remove":
         return Request(action, (match[2] or "").upper(), category, period=period)
-    amount = match["amount"].replace(",", "").replace(" ", "")
-    cents = int(Decimal(amount.rstrip("k")) * (100000 if amount.endswith("k") else 100))
+    cents = amount_cents(match["amount"])
     if not 0 < cents <= 10**14:
         return Request("help")
     return Request(action, (match["cur"] or "").upper().replace("₽", "RUB"), category, cents, period)
+
+
+def draft_period(period, today):
+    """Resolve the month shown to the owner. A bare month means its next occurrence."""
+    value = period.strip().casefold()
+    if value == "monthly":
+        return value
+    if value == "this month":
+        return today.isoformat()[:7]
+    if value == "next month":
+        return (today.replace(day=28) + timedelta(days=4)).isoformat()[:7]
+    if len(value) == 7:
+        try:
+            return date.fromisoformat(value + "-01").isoformat()[:7]
+        except ValueError:
+            pass
+    names = {label.lower(): n for n in range(1, 13) for label in (month_name[n], month_abbr[n])}
+    if value in names:
+        month = names[value]
+        return f"{today.year + (month < today.month):04d}-{month:02d}"
+
+
+def draft(con, category, cents, currency="", period="", today=None):
+    """Return a copyable owner instruction. Model interpretations never edit a plan."""
+    available = currencies(con)
+    currency = currency or (available[0] if len(available) == 1 else "")
+    if not currency or (available and currency not in available):
+        choices = " (" + ", ".join(available) + ")" if available else ""
+        return f"No change made. Which currency should I use for {lorry.fmt(cents)}{choices}?"
+    scope = draft_period(period, today or date.today())
+    amount = f"{lorry.fmt(cents)} {currency}"
+    if not scope:
+        return f"No change made. Should I budget {amount} for {category} every month or for one specific month?"
+    command = f"plan {amount} for {category} {scope}"
+    # The displayed instruction must round-trip through the literal owner parser.
+    if parse(command) != Request("set", currency, category, cents, scope):
+        return "No change made. What amount, category, currency and month should I use?"
+    label = "every month" if scope == "monthly" else f"{scope} only"
+    return f"No change made. To confirm {amount} for {category} ({label}), send the following message.\nLorry, {command}"
 
 
 def currencies(con):
@@ -156,7 +208,7 @@ def rent_declaration(text):
     Other statements can still produce a proposal requiring owner confirmation.
     """
     q = " ".join(text.strip().rstrip(".!").split())
-    amounts = list(re.finditer(r"(?<![\w.+-])" + NUMBER + r"(?![\w.])", q, re.I))
+    amounts = numeric_literals(q)
     if len(amounts) != 1:
         return None
     amount = amounts[0]

@@ -422,7 +422,8 @@ def command(prompt, data):
         return "The single worker is active. Enable specialist services for this command."
     if prompt in ("/fast", "/think"):
         data["think"] = prompt == "/think"
-        return "Thinking mode enabled." if data["think"] else "Fast mode enabled."
+        mode = "Thinking" if data["think"] else "Fast"
+        return f"{mode} mode enabled for general chat. Specialist settings are unchanged. See /model."
     if prompt == "/clear":
         data["pairs"] = []
         data["chats"] = {}
@@ -1137,6 +1138,17 @@ def jane_tools(turn, con, job_id, reference):
 
 
 def lorry_tools(turn, con, job_id, reference):
+    turn.context["available_currencies"] = planning.currencies(con)
+    plan = planning.parse(turn.question)
+    if plan and plan.action == "help" and not turn.context.get("consultation"):
+        # The literal command parser could not safely bind a write. Let the
+        # model interpret the original words, with only a draft capability.
+        tools.plan_tool(turn, con)
+        turn.selection_guidance = (
+            "Interpret the owner's proposed budget, allowing typos. Use propose_target to draft "
+            "a new target. Preserve the intended period from the conversation. Ask about missing "
+            "details with clarify. Never draft a removal as a new target.")
+        return
     for key, (cmd, description) in AGENT_READS["Lorry"].items():
         if key == "rent_history" and not any(
                 planning.saved(con, cur, datetime.now().strftime("%Y-%m")).get("housing")
@@ -1147,8 +1159,9 @@ def lorry_tools(turn, con, job_id, reference):
     investigation.add_tools(turn, con)
     turn.selection_guidance = (
         "Use spending_overview for broad living costs. One category cannot establish a total. "
-        "For a payment discrepancy use payment_matches with the owner's stated amount, "
-        "even without a saved plan."
+        "For a past payment use payment_matches with the stated amount and day if known, even "
+        "without a saved plan. For a future allocation use propose_target with its period. "
+        "A budget draft requires confirmation."
     )
     # Preserve exact filters as bound reads. No model-supplied strings enter a
     # command parser, even for less common merchant and period requests.
@@ -1163,7 +1176,7 @@ def lorry_tools(turn, con, job_id, reference):
         else:
             read = lambda: lorry.spending_total(con, spending)
         turn.bind_read("spending", "Requested period, currency and merchant", read)
-    elif (plan := planning.parse(turn.question)) and plan.action == "show":
+    elif plan and plan.action == "show":
         turn.bind_read("plan", "Requested spending plan", lambda: planning.handle(con, plan))
     elif (intent := lorry.ledger_request(turn.question)) and intent[0] == "payments":
         # A match by amount or label is only a lead. Keep the investigation open.
@@ -1287,7 +1300,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if voice == "Lorry":
         intent = lorry.ledger_request(routed)
         plan = planning.parse(routed)
-        if (intent and intent[0] != "payments") or (plan and plan.action != "show"):
+        if (intent and intent[0] != "payments") or (plan and plan.action in ("set", "remove")):
             return None
         if re.search(r"\b(?:graphs?|charts?|plot|flexible|essential|forget)\b", phrase):
             return None

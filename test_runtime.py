@@ -109,9 +109,110 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("saved", reply)
         reply = self.request("Lorry, could we reserve 55k RUB for housing?",
                              decision("propose_target", arguments=dict(category="housing",
-                                                                       amount_cents=5500000, currency="RUB")))
+                                                                       amount=55000, currency="RUB")))
         self.assertIn("No change made", reply)
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
+
+    def test_conversational_draft_then_literal_confirmation(self):
+        with patch.object(planning, "date", wraps=date) as clock:
+            clock.today.return_value = date(2026, 12, 31)
+            proposal = decision("propose_target", final_read=True, arguments=dict(
+                amount=47000, category="housing", period="January"))
+            reply = self.request("Okay, put aside 47000 for my place in January", '{"agent":"Lorry"}', proposal)
+            self.assertIn("2027-01 only", reply)
+            self.assertIn("47,000.00 RUB", reply)
+            self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
+            self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
+            again = self.request("Lorry, please plan 47000 rub as a housing expence", proposal)
+            self.assertEqual(again, reply)
+            request = self.model.call_args.args[1]
+            self.assertIn("January", str(request["context"]["recent_exchanges"]))
+            self.assertEqual(set(request["tools"]), {"propose_target"})
+            self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
+            receipt = self.request(again.splitlines()[-1])
+            self.assertIn("Saved 47,000.00 RUB", receipt)
+            self.assertEqual(planning.saved(self.db, "RUB", "2027-01"), {"housing": 4700000})
+            for month in ("2026-12", "2027-02"):
+                self.assertEqual(planning.saved(self.db, "RUB", month), {})
+
+    def test_invalid_arguments_get_a_focused_repair(self):
+        args = dict(category="utilities", amount=675.50)
+        reply = self.request("Lorry, reserve 675.50 for the bills next month",
+                             decision("propose_target", arguments=dict(args, day="2027-01-01")),
+                             decision("propose_target", arguments=dict(args, period="next month")))
+        repair = self.model.call_args.args[1]
+        self.assertIn("correction", repair)
+        self.assertEqual(set(repair["tools"]), {"propose_target"})
+        schema = self.model.call_args.args[2]["properties"]
+        self.assertNotIn("day", schema["arguments"]["properties"])
+        self.assertNotIn("chat", schema["tool"]["enum"])
+        self.assertIn("675.50 RUB", reply)
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
+    def test_draft_clarifies_missing_scope_currency_and_inconsistent_value(self):
+        question = "Lorry, plan 72.35 towards my medicine"
+        args = dict(category="health", amount=72.35)
+        reply = self.request(question, decision("propose_target", arguments=args))
+        self.assertIn("72.35 RUB", reply)
+        self.assertIn("specific month?", reply)
+        self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
+        mismatch = self.request(question, decision("propose_target", arguments=dict(args, amount=7235)))
+        self.assertNotIn("Lorry, plan", mismatch)
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+        reply = self.request(question, decision("propose_target", arguments=dict(args, period="monthly")))
+        self.assertIn("Which currency", reply)
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
+    def test_dated_lookup_keeps_exact_totals_and_separates_possible_transfers(self):
+        day = self.last.isoformat()
+        question = "Lorry, actually I paid 34000 on " + day
+        lookup = decision("transactions", arguments=dict(start=day, end=day, category="housing", amount=34000))
+        reply = self.request(question, lookup, "")
+        result = next(iter(self.model.call_args.args[1]["observations"].values()))
+        self.assertEqual(result["matched"], 0)
+        self.assertEqual(result["signed_total"], "0.00")
+        self.assertIn("#1", reply)
+        self.assertIn("transfer", reply)
+        self.assertIn("cannot confirm", reply)
+        self.assertNotIn("Oak", reply)
+        self.assertNotIn("incomplete", reply)
+        self.assertEqual(self.db.execute("SELECT category FROM entries").fetchone()[0], "transfer")
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
+    def test_empty_search_without_an_amount_discloses_its_scope(self):
+        day = self.last.isoformat()
+        reply = self.request("Lorry, did anything post on " + day + "?",
+                             decision("transactions", arguments=dict(start=day, end=day)), "")
+        self.assertIn("No imported records matched those filters", reply)
+        self.assertIn("excluding transfers", reply)
+        self.assertIn(day, reply)
+        self.assertNotIn("0 matching records", reply)
+
+    def test_payment_candidates_are_bounded_and_use_currency_units(self):
+        day = self.last + timedelta(days=2)
+        with self.db as db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                VALUES(?,?,'private','Private label',?,'other')""", [
+                (day.isoformat(), "RUB", 7181), (day.isoformat(), "USD", -7181),
+                ((day - timedelta(days=4)).isoformat(), "RUB", -7181),
+                (self.last.isoformat(), "RUB", -7181)])
+        args = dict(amount=71.81, day=day.isoformat(), currency="RUB")
+        reply = self.request("Lorry, I paid 71.81 RUB that day", decision("payment_matches", arguments=args), "")
+        self.assertIn("71.81 RUB", reply)
+        self.assertIn("within three days", reply)
+        self.assertIn("#5", reply)
+        for text in ("#2", "#3", "#4", "Private", "incomplete"):
+            self.assertNotIn(text, reply)
+        reply = self.request("Lorry, I paid 72 RUB that day", decision(
+            "payment_matches", arguments=dict(args, amount=72)), "")
+        self.assertIn("no imported debit", reply)
+        self.assertIn("including transfers", reply)
+        self.assertIn("different date or account?", reply)
+        self.assertNotIn("0 matching records", reply)
+        for amount in (True, 0, -2, 1.001, float("nan"), float("inf"), "2"):
+            with self.assertRaises(reasoning.InvalidDecision):
+                reasoning.validate({"amount": amount}, {"amount": capabilities.AMOUNT})
 
     def test_filtered_ledger_totals_across_pages(self):
         with self.db as db:

@@ -1,6 +1,7 @@
 """Shared goal, evidence and validated decision loop for the local specialists."""
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import Decimal
 from http.client import HTTPException
 import json
 import re
@@ -30,6 +31,9 @@ def validate(arguments, fields):
         value = arguments[name]
         if spec["type"] == "integer":
             valid = type(value) is int and spec["minimum"] <= value <= spec["maximum"]
+        elif spec["type"] == "number":
+            valid = (type(value) in (int, float) and spec["minimum"] <= value <= spec["maximum"]
+                     and Decimal(str(value)) % Decimal(str(spec["multipleOf"])) == 0)
         else:
             valid = (type(value) is str and 0 < len(value) <= spec.get("maxLength", 100)
                      and value.strip() == value and value.isprintable()
@@ -129,6 +133,7 @@ class Turn:
     attempted: set = field(default_factory=set)
     failures: list = field(default_factory=list)
     feedback: str = ""
+    retry_tool: str = ""
     events: dict = field(default_factory=dict)
     event_order: list = field(default_factory=list)
     short_reports: dict[str, Callable] = field(default_factory=dict)
@@ -156,6 +161,8 @@ class Turn:
         if not self.receipt:
             if len(self.observations) < self.limit:
                 for name, (desc, _) in self.tools.items():
+                    if self.retry_tool and self.retry_tool != name:
+                        continue
                     if name in self.parameters:
                         params = self.parameters[name]
                         available[name] = {"description": desc, "arguments": params}
@@ -177,12 +184,13 @@ class Turn:
             choices.append("finish")
         if not self.receipt:
             choices.append("clarify")
-            if not self.observations and not self.requirements and not self.actions:
+            if (not self.observations and not self.requirements and not self.actions
+                    and not self.retry_tool and (not available or available.keys() - self.stops)):
                 choices.append("chat")
         properties = {"tool": {"type": "string", "enum": choices}, "summary": {"type": "string"}}
         if fields:
             properties["arguments"] = {"type": "object", "properties": fields, "additionalProperties": False}
-        reads = [k for k in available if k in self.tools and k not in self.stops]
+        reads = [k for k in available if k in self.tools]
         if reads:
             if not self.actions:
                 properties["final_read"] = {"type": "boolean"}
@@ -215,11 +223,23 @@ class Turn:
             raise InvalidDecision("Choose a listed tool. Check outstanding goals before finishing.")
         key, text = reply["tool"], reply.get("summary", "").strip()
         args = reply.get("arguments", {})
-        validate(args, self.parameters.get(key, {}))
+        try:
+            validate(args, self.parameters.get(key, {}))
+        except InvalidDecision:
+            # The merged schema can admit fields belonging to another tool.
+            # Use the existing repair attempt to show only the chosen schema.
+            if key in self.parameters:
+                self.retry_tool = key
+            raise
+        self.retry_tool = ""
         checks = reply.get("checks", [])
         if (not isinstance(checks, list) or len(checks) > self.limit or any(k not in reads for k in checks)
                 or checks and key not in reads):
             raise InvalidDecision("List only relevant read tools in checks, and only on a read.")
+        if any(k in self.stops and k != key for k in checks):
+            raise InvalidDecision("A proposal cannot be a required evidence source.")
+        if key in self.stops and (self.remaining() or any(k != key for k in checks)):
+            raise InvalidDecision("Complete the outstanding checks before offering a draft.")
         final_read = reply.get("final_read", False)
         if type(final_read) is not bool or (final_read and key not in reads):
             raise InvalidDecision("Only mark a read as final.")
@@ -280,7 +300,9 @@ class Turn:
         self.observations[label] = value
         self.attempted.add(key)
         if key in self.short_reports and key not in self.failures:
-            self.summaries[label] = self.short_reports[key](value)
+            summary = self.short_reports[key](value)
+            if summary:
+                self.summaries[label] = summary
         if key in self.stops:
             self.receipt = report(value)
 
@@ -293,6 +315,10 @@ class Turn:
         if not self.observations:
             return "", status
         missing = ", ".join(self.remaining())
+        if len(self.observations) == 1 and self.summaries and not missing and not self.failures and not self.actions:
+            # A verified, human-readable summary is sufficient for a single
+            # lookup. Keep the failed model stage in diagnostics and memory.
+            return next(iter(self.summaries.values())), status
         lines = ["Model analysis incomplete." + (" Still unchecked: " + missing if missing else "")]
         for label, value in self.observations.items():
             summary = self.summaries.get(label, report(value))

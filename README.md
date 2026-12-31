@@ -434,7 +434,9 @@ sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately. The worker
 allows four reads per specialist, including additional pages. It can return
-one invalid read decision for correction. The model can mark a lookup as
+one invalid read decision for correction. If a tool was selected with
+invalid arguments, the retry shows only that tool's fields and allows
+a clarification. The model can mark a lookup as
 the last one needed. If all required sources succeeded, the worker sends
 the evidence straight to the answer step. Repeating an identical lookup
 with no checks outstanding also ends selection on read-only turns.
@@ -489,7 +491,8 @@ and requires no cluster or Google connection. It prints the answer,
 checks used, latency and pass criteria for each scenario. Review the
 answers alongside the scores. The finance cases include a broad spending
 question, a single-call category lookup, a narrower follow-up and a disputed
-payment without a saved target.
+payment without a saved target. They also test a dated transfer, a
+month-specific budget draft and a misspelled planning request.
 Text checks can miss a good paraphrase
 or accept a misleading answer. The regular unit tests supply simulated
 model decisions and run without Ollama.
@@ -818,10 +821,19 @@ The current month is the default. Specify a currency if you keep several.
 
 When a payment seems missing, give the approximate amount. Lorry can
 check the current and six prior months across all accounts, including
-transfers, without a saved plan. The comparison uses whole currency units
-and defaults to a 10% tolerance. It shows the two closest candidates per
+transfers, without a saved plan. All model tools take amounts in currency
+units with up to two decimal places. The recurring comparison defaults
+to a 10% tolerance. It shows the two closest candidates per
 month and the count of matches. Matching amounts alone cannot confirm
 a payment's purpose. A past payment estimate does not authorize a plan edit.
+
+For a specific payment, give the amount and date. Lorry can compare
+exact debits on that date and within three days on either side across
+all accounts, including transfers. The comparison stays in one currency
+and never changes the requested category total. If the explanation fails,
+the payment check can still report candidate IDs, dates and categories
+without forwarding bank descriptions. A missing match leaves payment
+status unresolved.
 
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
 or “Lorry, why is my spending unusually high?” For a single category Lorry
@@ -899,6 +911,14 @@ override restores the recurring amount. Omit the month to remove the
 recurring target. Use “Lorry, show my plan” to compare saved amounts with
 recorded spending. Forecasts reserve the unspent part of each target
 in place of that category’s historical estimate. Plans never create charges.
+
+For less structured phrasing, Lorry can draft a target for confirmation.
+For example, “Lorry, put aside 8500 RUB for utilities in January” can
+produce a one-month draft. A month name without a year resolves to the
+current or next occurrence. Check the displayed year, amount and category
+before sending the suggested message to save it. If the draft lacks a
+period, Lorry asks whether you mean one month or every month. A draft
+alone never changes the plan.
 
 | Names or transaction details | Category | Default |
 | --- | --- | --- |
