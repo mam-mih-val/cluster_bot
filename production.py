@@ -1554,7 +1554,9 @@ def flo_handle(ssh, args, plan=None, chain=None):
             18: f"Environment setup failed before {stage}. Check {setup} in non-interactive Bash.",
             19: "sbatch is missing from PATH after setup. No jobs submitted.",
             20: f"Could not prepare {work}/{stage} or batch/log. Check permissions and quota. No jobs submitted.",
-            255: "SSH connection lost. Check /jobs and the output directory before retrying.",
+            255: (f"SSH connection lost during {stage} {phase}. Check /flo {name} {run} status "
+                  f"and {work}/{stage}.*.log before retrying." if merging else
+                  "SSH connection lost. Check /jobs and the output directory before retrying."),
         }.get(result.returncode, f"{stage} {phase} failed (exit {result.returncode}). Check /jobs and {check}."))
     token = secrets.token_hex(16)
     if plan and stage in ("report", "resend"):
@@ -1646,11 +1648,67 @@ def focused_run():
         return row
 
 
+CALIBRATION_CHECK = r"""
+work=$1/output/$2
+[[ -d $work && -r $work && -x $work && ! -L $work && ! -L $1/output ]] || exit 1
+dest=$work/CnSn.h16.root
+if [[ -L $dest ]]; then echo unsafe
+elif [[ -f $dest && -s $dest ]]; then echo present
+elif [[ -e $dest ]]; then echo invalid
+elif compgen -G "$work/.calibrate.*" >/dev/null; then echo temporary
+else echo absent
+fi
+"""
+
+
+def calibration_status(ssh, name, run, body, state, detail):
+    """Check publication after a lost SSH session without replaying hadd."""
+    if state != "failed" or not detail.startswith(("calibrate ·", "Interrupted during calibrate")):
+        return ""
+    work = f"output/{run}"
+    hint = f"\nCalibration runs over SSH outside Slurm. Check {work}/calibrate.*.log."
+    try:
+        data = json.loads(body)
+        root = settings(profiles(), name, ssh[-1], "")["directory"]
+        if (not re.fullmatch(NAME, run) or data.get("config", [])[:2] != [ssh[-1], root]):
+            return hint + " Cannot confirm the original host and directory."
+        cmd = shlex.join(["bash", "-c", CALIBRATION_CHECK, "ornith", root, run])
+        check = subprocess.run([*ssh, cmd], capture_output=True, text=True, timeout=15)
+        outcome = check.stdout.strip() if not check.returncode else ""
+    except (PreflightError, OSError, subprocess.TimeoutExpired, ValueError, TypeError, AttributeError):
+        outcome = ""
+    if outcome == "present":
+        return hint + " CnSn.h16.root is nonempty. Verify it before correlations. Do not repeat calibration."
+    if outcome == "temporary":
+        return hint + " CnSn.h16.root is absent. Temporary files remain. Check for a running hadd before retrying."
+    if outcome == "absent":
+        if data.get("skipped", {}).get("fill"):
+            return hint + " CnSn.h16.root is absent. Review excluded fill tasks before any manual merge."
+        return (hint + " CnSn.h16.root is absent. After confirming hadd has stopped, preview "
+                f"/flo {name} {run} calibrate")
+    if outcome in ("invalid", "unsafe"):
+        return hint + " Unexpected or empty CnSn.h16.root. Inspect it before continuing."
+    return hint + " Could not verify CnSn.h16.root. Check the run directory before retrying."
+
+
+def chain_status(ssh, name, run):
+    with closing(chain_db()) as con:
+        row = con.execute("""SELECT state,detail,status,body FROM chains
+            LEFT JOIN flo_delivery USING(project,run) WHERE project=? AND run=?""", (name, run)).fetchone()
+    if not row:
+        return "No automation recorded."
+    state, detail, delivery, body = row
+    return (f"{name}/{run} · {state} · {delivery_detail(detail, delivery)}"
+            + calibration_status(ssh, name, run, body, state, detail))
+
+
 def chain_request(ssh, args, approved=None):
     usage = "Use /flo PROJECT NEW_RUN auto [from|from-fill|only SOURCE_RUN] or /flo PROJECT RUN status"
     if len(args) not in (3, 5) or not all(re.fullmatch(NAME, a) for a in args):
         raise PreflightError(usage)
     name, run, action = args[:3]
+    if args[2:] == ["status"]:
+        return chain_status(ssh, name, run), None
     with closing(chain_db()) as con:
         if args[2:] == ["stop"]:
             changed = con.execute("""UPDATE chains SET state='stopped'
@@ -1659,12 +1717,6 @@ def chain_request(ssh, args, approved=None):
             if changed:
                 return "Stopped future stages. Submitted Slurm jobs will continue.", None
             return "No queued or waiting run. Check status and retry after the current action.", None
-        if args[2:] == ["status"]:
-            row = con.execute("""SELECT state,detail,status FROM chains
-                LEFT JOIN flo_delivery USING(project,run) WHERE project=? AND run=?""", (name, run)).fetchone()
-            if not row:
-                return "No automation recorded.", None
-            return f"{name}/{run} · {row[0]} · {delivery_detail(row[1], row[2])}", None
         active = con.execute("SELECT project,run FROM chains WHERE state IN ('ready','running','waiting')").fetchone()
         if active:
             raise PreflightError(f"Automation active. Use /flo {active[0]} {active[1]} status")
@@ -2026,6 +2078,8 @@ def flo_status(text, reference, host, auth, ssh_args):
         reference["flo"] = row[:2]
     project, run, state, detail, body, delivery = row
     lines = [f"{project}/{run} · {state} · {delivery_detail(detail, delivery)}"]
+    if state == "failed" and host and auth in ("key", "password"):
+        lines[0] += calibration_status([*ssh_args(), host], project, run, body, state, detail)
     if state == "waiting":
         lines.append(array_progress(body, host, auth, ssh_args))
     steps = json.loads(body).get("steps", [])

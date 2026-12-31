@@ -204,6 +204,7 @@ class RequestMetrics:
         self.started = time.monotonic()
         self.count = 0
         self.last = None
+        self.inflight = {}
         self.errors = deque(maxlen=5)
         self.recent = deque(maxlen=50)
 
@@ -236,6 +237,8 @@ class RequestMetrics:
         start = time.monotonic()
         record = dict(agent=role, id=job_id, queue_s=int(queue_seconds), model_ms=0, calls=0, specialist_ms=0, issue="")
         token = self.active.set(record)
+        with self.lock:
+            self.inflight[id(record)] = (job_id, start, None, start)
         try:
             yield
         except Exception:
@@ -245,6 +248,7 @@ class RequestMetrics:
             self.active.reset(token)
             record.update(ms=round((time.monotonic()-start)*1000), time=int(time.time()))
             with self.lock:
+                self.inflight.pop(id(record), None)
                 self.count += 1
                 self.last = record
                 self.recent.append(record)
@@ -265,11 +269,17 @@ class RequestMetrics:
     @contextmanager
     def inference(self, stage=None):
         start = time.monotonic()
+        record = self.active.get()
+        if record is not None:
+            with self.lock:
+                prior = self.inflight[id(record)]
+                self.inflight[id(record)] = (*prior[:2], stage or "model", start)
         try:
             yield
         finally:
-            record = self.active.get()
             if record is not None:
+                with self.lock:
+                    self.inflight[id(record)] = prior
                 record["calls"] += 1
                 elapsed = round((time.monotonic()-start)*1000)
                 record["model_ms"] += elapsed
@@ -281,7 +291,11 @@ class RequestMetrics:
             n = len(self.recent)
             averages = {key: round(sum(r[key] for r in self.recent)/n, 1)
                         for key in ("queue_s", "ms", "model_ms", "calls", "specialist_ms")} if n else {}
-            return dict(samples=n, averages=averages, uptime=int(time.monotonic()-self.started), count=self.count, last=self.last,
+            now = time.monotonic()
+            active = [dict(id=uid, elapsed_s=int(now-start), stage=stage, stage_s=int(now-since))
+                      for uid, start, stage, since in self.inflight.values()]
+            return dict(samples=n, averages=averages, uptime=int(now-self.started), count=self.count,
+                        last=self.last, active=active,
                         errors=list(reversed(self.errors)))
 
 

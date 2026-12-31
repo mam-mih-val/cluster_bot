@@ -235,6 +235,13 @@ Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
 Diagnostics contain counts and stage names without prompts or ledger rows.
 
+In split mode, `/health Austin` shows the current request ID, elapsed time
+and active model stage separately from the last completed request. The
+aliases `/austin health` and `/austin errors` also work for Jane and Lorry
+with their corresponding names. Update the relay as well as the PC to
+let the aliases bypass a busy specialist. The canonical `/health Austin`
+already supports that route.
+
 High queue times can reflect the one-second polling interval, a busy
 specialist or a request awaiting routing. When model time dominates,
 check the call count. Jane can make 20 sequential model calls for 100
@@ -1661,6 +1668,22 @@ future stages. Submitted jobs continue. If the worker restarts during an
 array wait, it resumes checking the saved job ID. If it restarts during a
 write, it marks the run as interrupted. Check the files and job status before
 starting another run. The PDF delivery queue retries failed uploads separately.
+
+### Check a lost calibration connection
+
+Calibration runs `hadd` on the SSH host. An empty Slurm queue cannot
+establish whether that process finished. After a failed calibration,
+send `/flo PROJECT RUN status`. If the registered host and project root
+still match the run, Austin checks for the published `CnSn.h16.root`
+and temporary merge directories over SSH. This read leaves the recorded
+failure and the files unchanged.
+
+Check `output/RUN/calibrate.*.log` and verify the output before proceeding.
+A nonempty file alone cannot establish that the ROOT data is valid. If
+the output is absent, confirm that the original merge has stopped before
+requesting a new calibration preview. Review any skipped fill tasks first.
+A manual stage runs only that stage. A message mixing prose with an
+embedded `/flo` command cannot restart the automation.
 
 ### Run the five stages manually
 

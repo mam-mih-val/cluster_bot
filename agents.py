@@ -144,6 +144,11 @@ def detail(role, errors_only):
         lines = [f"{role} · {status_text} · uptime {state['uptime']}s · {state['count']} requests"]
         if role != "Ornith":
             lines.append("Database · " + state["storage"])
+        for item in state.get("active", []):
+            line = f"Current #{item['id']} · elapsed {item['elapsed_s']}s"
+            if item["stage"]:
+                line += f" · {item['stage']} {item['stage_s']}s"
+            lines.append(line)
         last = state["last"]
         if last:
             lines.append(f"Last #{last['id']} · queue {last['queue_s']}s · elapsed {last['ms']}ms"

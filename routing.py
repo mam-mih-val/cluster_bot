@@ -149,6 +149,9 @@ def flo_targets(text):
 
 
 def diagnostics_request(text):
+    alias = re.fullmatch(r"/(austin|jane|lorry)\s+(health|errors)", text.strip(), re.I)
+    if alias:
+        return "/" + alias[2].lower(), alias[1].title()
     parts = text.split()
     if not parts or parts[0] not in ("/health", "/errors"):
         return None

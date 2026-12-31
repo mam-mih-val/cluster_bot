@@ -60,6 +60,35 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         _, token = self.request("/flo flo run " + action)
         return self.request("/approve " + token)[0]
 
+    def test_failed_calibration_status_only_inspects_files(self):
+        self.stage("fill")
+        work = self.root / "output/run"
+        body = json.dumps({"config": ["test", str(self.root)]})
+        with prod.chain_db() as con:
+            con.execute("INSERT INTO chains VALUES('flo','run',?,'failed','calibrate · SSH connection lost.')",
+                        (body,))
+        def status():
+            text, token = self.request("/flo flo run status")
+            self.assertIsNone(token)
+            self.assertIn("failed", text)
+            return text
+        self.assertIn("/flo flo run calibrate", status())
+        self.assertFalse(list(work.glob("calibrate.*.log")))
+        (work / ".calibrate.temp").mkdir()
+        self.assertIn("Temporary files", status())
+        output = work / "CnSn.h16.root"
+        output.touch()
+        self.assertIn("empty", status())
+        output.write_text("original")
+        self.assertIn("Do not repeat calibration", status())
+        self.assertEqual(output.read_text(), "original")
+        with patch.object(prod.subprocess, "run", return_value=subprocess.CompletedProcess([], 255)):
+            self.assertIn("Could not verify", status())
+        with prod.chain_db() as con:
+            con.execute("UPDATE chains SET body='{}'")
+        with patch.object(prod.subprocess, "run", side_effect=AssertionError):
+            self.assertIn("Cannot confirm", status())
+
     def test_missing_paths(self):
         config = json.loads(prod.CONFIG.read_text())
         del config["flo"]["model"]

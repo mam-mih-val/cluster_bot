@@ -500,6 +500,8 @@ INTRO = {
 def route_voice(prompt):
     """Choose a single assistant and route recognized requests to existing handlers."""
     prompt = prompt.strip()
+    if routing.diagnostics_request(prompt):
+        return None, prompt
     if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
         return "Lorry", prompt[1:]
     voice, prompt = routing.address(prompt)
@@ -1400,6 +1402,18 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
 def clarification(voice, prompt):
     """Ask for missing inputs before running a tool. Return a narrowly scoped continuation."""
     if voice == "Austin":
+        # An embedded command is never executed. Only use an unambiguous pair
+        # of owner-supplied identifiers to look up the existing chain.
+        if re.search(r"(?:^|\s)/flo(?:\s|$)", prompt, re.I) and not prompt.startswith("/"):
+            match = re.fullmatch(
+                rf"(?:run|start|resume|restart) ({production.NAME}) (?:in|into|for) (?:the )?"
+                rf"/flo ({production.NAME}) ({production.NAME})", prompt.strip(), re.I)
+            if match and match[1] == match[2]:
+                project, run = match[2], match[3]
+                status = production.chain_status([*ssh_args(), HOST], project, run)
+                return (f"{status}\nNo action taken. Specify a stage with /flo {project} {run} STAGE. "
+                        "A manual stage does not resume automation."), ""
+            return "No action taken. Send /flo PROJECT RUN status or specify one stage explicitly.", ""
         cmd = {"build": "/build", "rebuild": "/build", "pull": "/pull",
                 "show the build log": "/buildlog", "check git status": "/gitstatus",
                 "check a job": "/job"}.get(prompt.lower().rstrip(".!?"), prompt)

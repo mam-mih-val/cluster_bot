@@ -58,6 +58,22 @@ class AgentRequests(unittest.TestCase):
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','run42','{}','ready','waiting to start')")
 
+    def test_mixed_flo_request_is_status_only(self):
+        with closing(production.chain_db()) as db, db:
+            db.execute("""INSERT INTO chains VALUES('ncx-flo','jam2.md2.2026.12.31','{}','failed',
+                         'calibrate · SSH connection lost.')""")
+        with patch.object(production, "execute_action", side_effect=AssertionError):
+            result = self.process("Austin, run ncx-flo into the /flo ncx-flo jam2.md2.2026.12.31")
+            self.assertIn("calibrate · SSH connection lost", result["reply"])
+            self.assertIn("No action taken", result["reply"])
+            self.assertFalse(result.get("approval"))
+            self.assertNotIn("follow", result)
+            mismatch = self.process("Austin, run other into the /flo ncx-flo jam2.md2.2026.12.31")
+            self.assertNotIn("SSH", mismatch["reply"])
+            self.assertIn("single worker", self.process("/austin health")["reply"])
+        self.model.assert_not_called()
+        self.chat.assert_not_called()
+
     def test_plain_flo_during_jane_chat(self):
         self.record_run()
         self.pending("Jane", "chat")

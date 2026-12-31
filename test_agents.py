@@ -83,6 +83,22 @@ class Split(unittest.TestCase):
         args["busy"].append("Jane")
         self.assertEqual(self.client.post("/poll-next", json=args).json(), {})
 
+    def test_health_alias_and_inflight_request(self):
+        metrics = RequestMetrics()
+        with metrics.trace("Austin", 41):
+            pass
+        with metrics.trace("Austin", 42), metrics.inference("answer"):
+            state = dict(metrics.snapshot(), storage="readable", busy=True)
+            with patch.object(agents, "request", return_value=state), patch.object(agents.worker, "relay") as send:
+                agents.run({"prompt": "/austin health", "id": 43, "lease": "test"}, {})
+                report = send.call_args.args[1]["reply"]
+                for phrase in ("Austin · busy", "Current #42", "answer", "Last #41"):
+                    self.assertIn(phrase, report)
+        self.assertFalse(metrics.snapshot()["active"])
+        self.assertEqual(relay.parallel_target("/austin health"), "Ornith")
+        self.assertEqual(agents.routing.diagnostics_request("/Jane errors"), ("/errors", "Jane"))
+        self.assertIsNone(agents.routing.diagnostics_request("/austin health extra"))
+
     def test_health_rollup(self):
         metrics = RequestMetrics()
         with metrics.trace("Ornith", 1, 4):
