@@ -1362,6 +1362,8 @@ class Turn:
                 and len(self.observations) == self.limit and (more_pages or month_progress)):
             self.limit += 1
         self.attempted.add(key)
+        if self.department:
+            self.department.checks.append(key)
         if key in self.short_reports and key not in self.failures:
             summary = self.short_reports[key](value)
             if summary:
@@ -1554,7 +1556,7 @@ class Turn:
                     data = dict(specialist=self.supervisor_role, question=self.question, draft=draft,
                                 goals={"G1": "General conversation only. Reject claims about private records."},
                                 observations={}, sources={}, required=[])
-                    if delegation.audit(ask, data, [], think)[0] == "approve":
+                    if delegation.audit(ask, data, [], think).ruling == "approve":
                         return draft, "chat"
                 return f"I couldn't match that to a lookup. Nothing was checked. Try /help {self.supervisor_role.lower()}.", "chat"
             if intent == "clarify":
@@ -1771,7 +1773,7 @@ class Turn:
             problem = self.department.store.claim_gap(text) or claim_gap(text, sources)
             if problem:
                 diagnostics.issue("unsupported_answer")
-                ruling, reason = "revise", problem
+                decision = delegation.Decision("revise", problem)
             else:
                 data = dict(specialist=review.role, question=self.question, context=delegation.intent(self.context),
                             goals=review.goals, draft=text, required=required, sources=review.sources,
@@ -1779,7 +1781,15 @@ class Turn:
                             **self.department.facts)
                 if self.refreshed:
                     data["observed_at_ns"] = {ref: self.read_times[k] for ref, k in review.sources.items()}
-                ruling, reason = delegation.audit(ask, data, required, think)
+                data["execution"] = dict(
+                    checks=[dict(id=t.id, tool=t.source, after=t.after,
+                                 evidence=self.department.reports.get(t.id, {}).get("citations", []))
+                            for t in self.department.assignments.values()],
+                    coverage=review.coverage, previous=list(self.department.decisions))
+                decision = delegation.audit(ask, data, required, think)
+            ruling, reason = decision.ruling, decision.reason
+            self.department.score = decision.score
+            self.department.decisions.append(ruling)
             if ruling == "approve":
                 self.department.approved = text
                 return text, "finish"
@@ -1800,8 +1810,10 @@ class Turn:
                     draft=text, required=list(refs), sources=refs,
                     observations={ref: sources[label] for ref, label in refs.items()},
                     checked_facts=checked_facts(sources))
-        ruling, _ = delegation.audit(ask, data, list(refs), False)
-        if ruling == "approve":
+        decision = delegation.audit(ask, data, list(refs), False)
+        self.department.score = decision.score
+        self.department.decisions.append(decision.ruling)
+        if decision.ruling == "approve":
             self.department.approved = text
 
     def run(self, ask, *, think):

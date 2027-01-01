@@ -24,12 +24,17 @@ stamp="$state/$role.revision"
 # installing its unit change. Reconcile the Austin drop-in even in that case.
 units="$HOME/.config/systemd/user"
 override="$units/ornith-agent@Austin.service.d/20-ornith-ssh.conf"
+group="$units/ornith.service.d/zz-agents.conf"
+refresh_group=false
+if [[ $role == worker && -f $group ]] && ! cmp -s ornith-agents.conf "$group"; then
+    refresh_group=true
+fi
 refresh_austin=false
 if [[ $role == worker && -f $units/ornith.service.d/zz-agents.conf ]] &&
         ! cmp -s ornith-austin-ssh.conf "$override"; then
     refresh_austin=true
 fi
-if [[ $refresh_austin == false && -f $stamp && $(cat "$stamp") == "$target" ]]; then
+if [[ $refresh_group == false && $refresh_austin == false && -f $stamp && $(cat "$stamp") == "$target" ]]; then
     if [[ $role != worker || ! -f $state/austin-reload.pending ]]; then exit 0; fi
 fi
 if [[ $role == worker ]]; then
@@ -42,20 +47,30 @@ if [[ $role == worker ]]; then
         touch "$state/austin-reload.pending"
         install -D -m 644 ornith-austin-ssh.conf "$override"
     fi
-    if [[ -f $state/austin-reload.pending ]]; then
-        systemctl --user daemon-reload
-    fi
     backup=$(mktemp -d "$state/previous.XXXXXX")
     for file in "${modules[@]}"; do
         if [[ -f $dest/$file ]]; then cp "$dest/$file" "$backup/"; fi
     done
+    if [[ $refresh_group == true ]]; then
+        cp "$group" "$backup/ornith-agents.conf"
+    fi
     activate() {
         for file in "${modules[@]}"; do
             [[ -f $1/$file ]] || continue
             install -m 600 "$1/$file" "$dest/$file.new" || return 1
             mv "$dest/$file.new" "$dest/$file" || return 1
         done
-        systemctl --user restart ornith.service && sleep 4 && systemctl --user is-active --quiet ornith.service
+        if [[ $refresh_group == true ]]; then
+            install -m 644 "$1/ornith-agents.conf" "$group" || return 1
+        fi
+        if [[ $refresh_group == true || -f $state/austin-reload.pending ]]; then
+            systemctl --user daemon-reload || return 1
+        fi
+        systemctl --user restart ornith.service && sleep 4 &&
+            systemctl --user is-active --quiet ornith.service || return 1
+        if [[ -f $group ]] && grep -q 'ornith-agent@Luv.service' "$group"; then
+            systemctl --user is-active --quiet ornith-agent@Luv.service
+        fi
     }
     if ! activate "$PWD"; then
         echo "Worker startup failed. Restoring previous modules."

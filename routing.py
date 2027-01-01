@@ -9,7 +9,21 @@ ROLES = {
     "Jane": "Gmail, calendar and tasks",
     "Lorry": "statements, spending and budgets",
 }
-TEAM = "Ornith assistants · " + " · ".join(f"{k} handles {v}" for k, v in ROLES.items())
+TEAM = ("Ornith assistants · Luv coordinates the team and reviews answers · "
+        + " · ".join(f"{k} handles {v}" for k, v in ROLES.items()))
+
+
+# The coordinator is never a specialist or an alias for an executable command.
+LUV_ADDRESS = re.compile(
+    r"^(?:/luv|(?:(?:hi|hello|hey|oi)[,!:.\s]+)?luv)(?=$|[\s,:!?.—])[,!:?.—\s]*", re.I)
+RATINGS = {"👍": 80, "❤": 100, "👎": 20, "🤡": 0}
+
+
+def luv_text(text):
+    text = text.strip()
+    match = LUV_ADDRESS.match(text)
+    if match:
+        return text[match.end():].strip()
 
 
 # Resolve only owner text. The model never selects executable commands.
@@ -202,6 +216,8 @@ def team_answer(text):
                     r"(?:list|show|name)(?: me)? (?:all )?(?:your |the )?(?:agents|assistants|team)|"
                     r"who (?:can i (?:ask|talk to)|do you work with)|what (?:agents|assistants) do you have)", q):
         return TEAM
+    if q in ("who is luv", "who's luv", "what does luv do"):
+        return TEAM + ". Try /help luv."
     match = re.fullmatch(r"(?:who(?:'s| is)|tell me about|do you know|is there (?:an? )?|"
                          r"what (?:does|can)|where(?:'s| is)|can i (?:talk|speak) to|is|does) ?(austin|jane|lorry)"
                          r"(?: do| help with| exist| (?:here|available|there|real)| (?:an? |your )?assistant)?", q)
@@ -219,7 +235,7 @@ def diagnostics_request(text):
         return None
     if len(parts) == 1:
         return parts[0], None
-    if len(parts) == 2 and parts[1].title() in (*ROLES, "Ornith"):
+    if len(parts) == 2 and parts[1].title() in (*ROLES, "Luv", "Ornith"):
         return parts[0], parts[1].title()
     return None
 

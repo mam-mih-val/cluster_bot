@@ -18,7 +18,9 @@ import threading
 import time
 
 from monitor import diagnostics
+import delegation
 import personal
+import supervisor
 import production
 import reasoning
 import teamwork
@@ -136,8 +138,9 @@ def storage_status(role):
 
 def detail(role, errors_only):
     try:
-        if role == "Ornith":
+        if role in ("Ornith", "Luv"):
             state = diagnostics.snapshot()
+            state["busy"] = bool(state["active"])
         else:
             state = request(role, detailed=True)
         if errors_only:
@@ -148,7 +151,7 @@ def detail(role, errors_only):
             return "\n".join(lines) if len(lines) > 1 else role + " · No recorded request issues since startup."
         status_text = "busy" if state.get("busy") else "ready"
         lines = [f"{role} · {status_text} · uptime {state['uptime']}s · {state['count']} requests"]
-        if role != "Ornith":
+        if role not in ("Ornith", "Luv"):
             lines.append("Database · " + state["storage"])
         for item in state.get("active", []):
             line = f"Current #{item['id']} · elapsed {item['elapsed_s']}s"
@@ -195,7 +198,7 @@ def detail(role, errors_only):
         if avg := state.get("averages"):
             lines.append(f"Mean of {state['samples']} · queue {avg['queue_s']}s · elapsed {avg['ms']}ms"
                          f" · model {avg['model_ms']}ms in {avg['calls']} calls"
-                         + (f" · specialist wait {avg['specialist_ms']}ms" if role == "Ornith" else ""))
+                         + (f" · specialist wait {avg['specialist_ms']}ms" if role in ("Ornith", "Luv") else ""))
         if state["errors"]:
             lines.append("Latest issue · " + state["errors"][0]["issue"])
         return "\n".join(lines)
@@ -204,12 +207,31 @@ def detail(role, errors_only):
 
 
 def report(command, role):
-    roles = [role] if role else ["Ornith", *routing.ROLES]
+    roles = [role] if role else ["Luv", *routing.ROLES]
     with ThreadPoolExecutor(max_workers=len(roles)) as pool:
         return "\n\n".join(pool.map(lambda name: detail(name, command == "/errors"), roles))
 
 
-class Handler(BaseHTTPRequestHandler):
+def request_review(data, think):
+    """Send just the final evidence packet. Keep the caller's deadline and call budget."""
+    try:
+        timeout = min(worker.AGENT_TURN_SECONDS, reasoning.seconds_left())
+        payload = {"data": data, "think": think, "deadline": time.monotonic() + timeout}
+        with closing(LocalConnection("luv", timeout=timeout)) as conn:
+            conn.request("POST", "/v1/review", json.dumps(payload, ensure_ascii=False).encode())
+            response = conn.getresponse()
+            if response.status == 200:
+                result = json.load(response)
+                if result.get("limit"):
+                    raise worker.ThinkingLimit
+                return result["decision"]
+    except (OSError, http.client.HTTPException, KeyError, ValueError):
+        pass
+    diagnostics.issue("review_unavailable")
+    return ""  # A missing coordinator cannot authorize publication of the draft.
+
+
+class LocalHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
@@ -221,6 +243,38 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+
+class ReviewHandler(LocalHandler):
+    """Only Luv serves this socket. Callers cannot supply prompts, schemas or tools."""
+    def do_POST(self):
+        try:
+            if self.path != "/v1/review" or not 0 < int(self.headers["Content-Length"]) <= 1048576:
+                return self.send_error(400)
+            packet = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            data, end, think = packet["data"], packet["deadline"], packet["think"]
+            role, required = data["specialist"], data["required"]
+            if (role not in routing.ROLES or type(think) is not bool or type(end) not in (int, float)
+                    or not time.monotonic() < end < math.inf or not isinstance(required, list)
+                    or not all(isinstance(ref, str) and ref in data["sources"] for ref in required)
+                    or not isinstance(data["draft"], str)):
+                return self.send_error(400)
+        except (TypeError, ValueError, KeyError):
+            return self.send_error(400)
+        token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
+        try:
+            system = delegation.FINAL + " " + supervisor.ROLE_RULES.get(role, "")
+            raw = worker.personal_model(system, data, delegation.audit_schema(required), think=think, stage="final")
+            result = {"decision": raw}
+        except worker.ThinkingLimit:
+            result = {"limit": True}
+        except reasoning.BudgetExpired:
+            return self.send_error(408)
+        finally:
+            reasoning.deadline.reset(token)
+        self.respond(result)
+
+
+class Handler(LocalHandler):
     def do_GET(self):
         if self.path == "/diagnostics":
             return self.respond(dict(diagnostics.snapshot(), busy=self.server.lock.locked(),
@@ -283,11 +337,12 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.lock = threading.Lock()
         path = RUN / (role.lower() + ".sock")
         path.unlink(missing_ok=True)
-        super().__init__(str(path), Handler)
+        super().__init__(str(path), ReviewHandler if role == "Luv" else Handler)
         path.chmod(0o600)
 
 
 def serve(role):
+    worker.REVIEWER = request_review
     if role in ("Jane", "Lorry"):
         personal.DATABASE_ROLE = role
         personal.DB = ROOT / "agents" / (role.lower() + ".db")
@@ -312,7 +367,7 @@ def serve(role):
 
 
 def status():
-    lines = ["Ornith · online"]
+    lines = ["Luv · online"]
     for role in routing.ROLES:
         try:
             state = "busy" if request(role)["busy"] else "ready"
@@ -345,8 +400,8 @@ def run(job, busy):
         reply = status() if prompt == "/agents" else briefing()
         worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
     else:
-        with diagnostics.trace("Ornith", job["id"], job.get("queue_seconds", 0)):
-            worker.process(job, dispatch=dispatch, read_specialist=read_specialist)
+        with diagnostics.trace("Luv", job["id"], job.get("queue_seconds", 0)):
+            worker.process(job, dispatch=dispatch, read_specialist=read_specialist, health=report)
 
 
 def coordinate():
@@ -380,20 +435,31 @@ def coordinate():
             print("Coordinator retry", type(exc).__name__, flush=True)
             stop.wait(4)
         stop.wait(1)
+    # Keep the review socket alive while existing requests finish on shutdown.
+    for thread, _ in workers.values():
+        thread.join()
 
 
 if __name__ == "__main__":
     os.umask(0o077)
     parser = argparse.ArgumentParser()
-    parser.add_argument("role", choices=["migrate", "Ornith", *routing.ROLES])
+    parser.add_argument("role", choices=["migrate", "Ornith", "Luv", *routing.ROLES])
     role = parser.parse_args().role
+    if role == "Ornith":  # The previous split unit shares the coordinator lock.
+        role = "Luv"
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     worker.INFERENCE_GATE = RUN / "foreground.lock"
-    with (RUN / (role + ".lock")).open("a") as lock:
+    lock_name = "Ornith" if role == "Luv" else role
+    with (RUN / (lock_name + ".lock")).open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if role == "migrate":
             migrate(ROOT)
-        elif role == "Ornith":
-            coordinate()
+        elif role == "Luv":
+            with Server(role) as server:
+                threading.Thread(target=server.serve_forever, daemon=True).start()
+                try:
+                    coordinate()
+                finally:
+                    server.shutdown()
         else:
             serve(role)

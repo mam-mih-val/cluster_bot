@@ -26,6 +26,9 @@ if ! grep -Eq '^WORKER_TOKEN=.{32,}$' "$config" ||
 fi
 install -m 600 "${modules[@]}" "$dest/"
 install -m 644 ornith.service "$units/"
+if [[ -f $units/ornith.service.d/zz-agents.conf ]]; then
+    install -m 644 ornith-agents.conf "$units/ornith.service.d/zz-agents.conf"
+fi
 systemctl --user daemon-reload
 systemctl --user enable ornith.service
 systemctl --user restart ornith.service

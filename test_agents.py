@@ -155,11 +155,11 @@ class Split(unittest.TestCase):
                         answer = dict(finding="Checked.", uncertainty="", citations=["R1"])
                     if "ruling" in properties:
                         data = json.loads(payload["messages"][1]["content"])
-                        answer = dict(ruling="approve", citations=data["required"], reason="Checked.")
+                        answer = dict(ruling="approve", score=90, citations=data["required"], reason="Checked.")
                     if "verdict" in properties:
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "agent" in payload.get("format", {}).get("properties", {}):
-                        answer = dict(agent="team")
+                        answer = dict(agent="team" if "team" in properties["agent"]["enum"] else "Lorry")
                     if "decision" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
@@ -206,9 +206,12 @@ class Split(unittest.TestCase):
         def finish(proc):
             proc.terminate()
             proc.wait(timeout=8)
-        for role in ("Jane", "Austin", "Lorry", "Ornith"):
+        def start(role):
             proc = subprocess.Popen([sys.executable, "agents.py", role], env=env)
             self.addCleanup(finish, proc)
+            return proc
+        specialists = [start(role) for role in ("Jane", "Austin", "Lorry")]
+        coordinator = start("Luv")
         self.addCleanup(resume.set)
         def reply(uid):
             for _ in range(100):
@@ -241,7 +244,7 @@ class Split(unittest.TestCase):
         self.send(7, "/health")
         health = reply(7)
         self.assertIn("Last #5", health)
-        self.assertIn("Ornith · ready", health)
+        self.assertIn("Luv · ready", health)
         self.assertIn("Jane · ready", health)
         self.assertNotIn("Sunflower", health)
         self.assertNotIn("Dentist", health)
@@ -263,6 +266,19 @@ class Split(unittest.TestCase):
         self.assertEqual(turns[-1]["context"]["rechecked"], "Jane:timing")
         self.assertEqual(turns[-2]["context"]["follow_up"], "timing")
         self.assertNotIn("Lorry", turns[-2]["observations"])
+        finish(coordinator)
+        self.assertTrue(all(p.poll() is None for p in specialists))
+        self.assertEqual(agents.request_review({}, False), "")
+        start("Luv")
+        self.send(13, "/health luv")
+        self.assertIn("Luv · ready", reply(13))
+        self.send(14, "/trace 12")
+        self.assertIn("recheck Jane:timing", reply(14))
+        self.send(15, "Luv, what are my housing costs?")
+        self.assertTrue(reply(15).startswith("Luv · "))
+        self.assertIn("100.00", reply(15))
+        self.send(16, "/scores Lorry")
+        self.assertIn("model 90/100", reply(16))
         for turn in turns:
             if turn["context"].get("consultation"):
                 self.assertNotIn("propose_target", turn.get("proposals", {}))

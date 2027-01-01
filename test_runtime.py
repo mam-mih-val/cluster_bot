@@ -284,7 +284,7 @@ class Runtime(unittest.TestCase):
             self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
             self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
             again = self.request("Lorry, please plan 47000 rub as a housing expence", lead(intent="propose_target"), json.dumps(json.loads(proposal)["arguments"]))
-            self.assertEqual(again, reply)
+            self.assertEqual(again.removeprefix("Lorry · "), reply.removeprefix("Luv · "))
             request = self.model.call_args_list[0].args[1]
             self.assertIn("January", str(request["context"]["recent_exchanges"]))
             self.assertEqual(set(request["proposals"]), {"propose_target"})
@@ -456,7 +456,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(roles, ["Jane", "Lorry"])
         self.assertEqual(self.model.call_args_list[-2].kwargs["stage"], "team")
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
-        self.assertEqual(self.send.call_args.args[1]["reply"], "Both checked.")
+        self.assertEqual(self.send.call_args.args[1]["reply"], "Luv · Both checked.")
         reports = self.model.call_args.args[1]["observations"]
         self.assertEqual(set(reports), {"Jane", "Lorry"})
         self.assertEqual(reports["Lorry"]["sources"]["R1"]["tool"], "spending_overview")

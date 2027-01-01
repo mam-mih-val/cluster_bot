@@ -1,5 +1,5 @@
 [Unit]
-Description=Ornith specialist %i
+Description=Ornith agent %i
 PartOf=ornith.service
 
 [Service]

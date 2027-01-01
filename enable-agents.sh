@@ -23,18 +23,10 @@ if ! "$python" "$dest/agents.py" migrate; then
     fi
     exit 1
 fi
-cat > "$units/ornith.service.d/zz-agents.conf" <<'UNIT'
-[Unit]
-Wants=ornith-agent@Jane.service ornith-agent@Lorry.service ornith-agent@Austin.service
-After=ornith-agent@Jane.service ornith-agent@Lorry.service ornith-agent@Austin.service
-
-[Service]
-ExecStart=
-ExecStart=%h/.local/share/ornith/personal-venv/bin/python %h/.local/share/ornith/agents.py Ornith
-UNIT
+install -m 644 ornith-agents.conf "$units/ornith.service.d/zz-agents.conf"
 systemctl --user daemon-reload
 systemctl --user start ornith.service
 sleep 3
-for service in ornith ornith-agent@{Jane,Lorry,Austin}; do
+for service in ornith ornith-agent@{Luv,Jane,Lorry,Austin}; do
     systemctl --user is-active --quiet "$service.service"
 done

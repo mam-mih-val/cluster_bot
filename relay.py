@@ -25,6 +25,9 @@ def initialize():
         con.executescript("""
         CREATE TABLE IF NOT EXISTS bot_plans(token TEXT PRIMARY KEY, target TEXT, expires INTEGER);
         CREATE TABLE IF NOT EXISTS bot_updates(role TEXT PRIMARY KEY, token TEXT, status TEXT, expires INTEGER);
+        CREATE TABLE IF NOT EXISTS last_request(owner INTEGER PRIMARY KEY, job INTEGER);
+        CREATE TABLE IF NOT EXISTS ratings(owner INTEGER, mid INTEGER, job INTEGER, expires INTEGER,
+            event INTEGER, emoji TEXT, PRIMARY KEY(owner, mid));
         CREATE TABLE IF NOT EXISTS questions(owner INTEGER, agent TEXT, kind TEXT, mid INTEGER,
             expires INTEGER, active INTEGER, PRIMARY KEY(owner,agent));
         CREATE TABLE IF NOT EXISTS charge_wait(owner INTEGER PRIMARY KEY, entry INTEGER, expires INTEGER);
@@ -53,6 +56,7 @@ def initialize():
             ("follow", "TEXT"),
             ("chat_hint", "TEXT"),
             ("queued", "INTEGER"),
+            ("rateable", "INTEGER DEFAULT 0"),
         ):
             if name not in columns:
                 con.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
@@ -145,7 +149,8 @@ def statement_message(con, owner, prompt, document, count):
             return None, "/statement", file_id
     elif waiting and waiting[1] and not prompt.startswith("/"):
         # A pending upload should only take an actual ledger selection.
-        if routing.fast_read(prompt) or routing.address(prompt)[0] or not re.match(r"^(?:[Nn]ew )?[A-Z]{3}\s+", prompt):
+        if (routing.luv_text(prompt) is not None or routing.fast_read(prompt) or routing.address(prompt)[0]
+                or not re.match(r"^(?:[Nn]ew )?[A-Z]{3}\s+", prompt)):
             return None
         # Normalize multi-word replies only while waiting for a ledger.
         choice = "new" if prompt.lower().startswith("new ") else "existing"
@@ -163,7 +168,8 @@ def statement_message(con, owner, prompt, document, count):
 
 
 HELP_TOPICS = {
-    "": """Ornith · Ask by name or choose a guide
+    "": """Ornith · Ask Luv or choose a guide
+/help luv · delegation, scores and review history
 /help austin · cluster, jobs and projects
 /help flo · production runs and reports
 /help lorry · statements and budgets
@@ -176,6 +182,13 @@ HELP_TOPICS = {
 
 /status · worker and pending requests
 /cancel · clear pending requests""",
+    "luv": """Luv · I coordinate Austin, Jane and Lorry. Ask in plain English or use /luv QUESTION.
+I can review checks, inspect agent health and count saved memories.
+/scores [name] · owner ratings and review results
+/trace [request ID] · checks and review decisions
+/health luv · coordinator timing in split mode
+React to an answer with 👍 good, ❤️ excellent, 👎 poor or 🤡 missed the point.
+You can also reply with /rate 👍 or /rate clear. Changes apply on the next request. Use /scores clear to erase local scores.""",
     "austin": """Austin · Cluster
 /cluster · connection and Slurm version
 /jobs · active jobs
@@ -334,7 +347,8 @@ def follow_up(con, owner, msg, prompt, hints):
                               (owner, agent)).fetchone()
     else:
         pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND active=1", (owner,)).fetchone()
-    if prompt in ("/memory", "/status") or prompt.startswith("/memory "):
+    if (routing.luv_text(prompt) is not None or prompt.partition(" ")[0] in ("/scores", "/trace", "/rate")
+            or prompt in ("/memory", "/status") or prompt.startswith("/memory ")):
         return prompt
     con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
     if personal.is_book_reset(prompt) or prompt.split(" ", 1)[0] in {
@@ -359,6 +373,21 @@ def follow_up(con, owner, msg, prompt, hints):
         con.execute("DELETE FROM questions WHERE owner=? AND agent=? AND kind=?", (owner, *pending))
         return result
     return prompt
+
+
+def reaction(con, owner, event, change):
+    """Accept a private owner's current reaction only for a published answer."""
+    chat = change.get("chat", {})
+    if (chat.get("type") != "private" or chat.get("id") != owner
+            or change.get("user", {}).get("id") != owner or type(change.get("message_id")) is not int
+            or not isinstance(change.get("new_reaction"), list)):
+        return
+    votes = [r.get("emoji", "").replace("\ufe0f", "") for r in change["new_reaction"]
+             if r.get("type") == "emoji"]
+    vote = next((v for v in reversed(votes) if v in routing.RATINGS), "")
+    con.execute("""UPDATE ratings SET event=?,emoji=? WHERE owner=? AND mid=? AND expires>?
+                   AND (event IS NULL OR event<?)""",
+                (event, vote, owner, change["message_id"], time.time(), event))
 
 
 def ingest(update, owner):
@@ -392,12 +421,16 @@ def ingest(update, owner):
         con.execute("BEGIN IMMEDIATE")
         if uid < con.execute("SELECT cursor FROM state").fetchone()[0]:
             return
-        if (
+        if "message_reaction" in update:
+            reaction(con, owner, uid, update["message_reaction"])
+        elif (
             chat.get("type") == "private"
             and chat.get("id") == owner
             and msg.get("from", {}).get("id") == owner
             and (prompt or document)
         ):
+            if prompt.partition(" ")[0] != "/rate":
+                con.execute("INSERT OR REPLACE INTO last_request VALUES(?,?)", (owner, uid))
             count = con.execute(
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
@@ -415,7 +448,7 @@ def ingest(update, owner):
                 answer = HELP_TOPICS.get(topic, "Unknown help topic.\n" + HELP_TOPICS[""])
             elif prompt.split()[0] in ("/health", "/errors"):
                 if not routing.diagnostics_request(prompt):
-                    answer = "Use /health or /errors with an optional name (Ornith, Austin, Jane or Lorry)."
+                    answer = "Use /health or /errors with an optional name (Luv, Austin, Jane or Lorry)."
                 elif count >= 25:
                     answer = "Queue full. Try later."
             elif prompt == "/status":
@@ -437,7 +470,21 @@ def ingest(update, owner):
             elif prompt.startswith("/memory "):
                 if count >= 25:
                     answer = "Queue full. Try later."
+            elif prompt.split()[0] == "/rate":
+                parts = prompt.split()
+                mid = msg.get("reply_to_message", {}).get("message_id")
+                vote = parts[-1].replace("\ufe0f", "")
+                answer = "Reply to a recent answer with /rate 👍, ❤️, 👎, 🤡 or clear."
+                if len(parts) == 2 and vote in (*routing.RATINGS, "clear") and type(mid) is int:
+                    changed = con.execute("""UPDATE ratings SET event=?,emoji=?
+                                             WHERE owner=? AND mid=? AND expires>?""",
+                                          (uid, "" if vote == "clear" else vote, owner, mid, time.time()))
+                    if changed.rowcount:
+                        answer = "Feedback cleared." if vote == "clear" else "Feedback saved."
             elif routing.SLASH.match(prompt) or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
+                "/scores",
+                "/trace",
+                "/luv",
                 "/projects",
                 "/addproject",
                 "/removeproject",
@@ -518,7 +565,7 @@ async def telegram():
                         "getUpdates",
                         offset=state()[0],
                         timeout=12,
-                        allowed_updates=["message", "callback_query"],
+                        allowed_updates=["message", "callback_query", "message_reaction"],
                     )
                     for update in updates:
                         ingest(update, owner)
@@ -604,8 +651,14 @@ async def publish(call, owner, uid, reply, preview, mid):
             # An intervening request disables implicit continuation, but the
             # owner can still use Telegram Reply or address the agent.
             con.execute("BEGIN IMMEDIATE")
-            row = con.execute("""SELECT charge_id,follow,id+1=(SELECT cursor FROM state)
-                                FROM jobs WHERE id=?""", (uid,)).fetchone()
+            row = con.execute("""SELECT charge_id,follow,id=COALESCE(
+                                 (SELECT job FROM last_request WHERE owner=?),(SELECT cursor-1 FROM state)),rateable
+                                FROM jobs WHERE id=?""", (owner, uid)).fetchone()
+            if row and row[3]:
+                con.execute("INSERT OR IGNORE INTO ratings(owner,mid,job,expires) VALUES(?,?,?,?)",
+                            (owner, mid, uid, int(time.time()) + 30 * 86400))
+                con.execute("""DELETE FROM ratings WHERE rowid IN
+                               (SELECT rowid FROM ratings ORDER BY job DESC LIMIT -1 OFFSET 500)""")
             if row and (row[0] or row[1]):
                 agent, kind = ("Lorry", str(row[0])) if row[0] else row[1].split(" ", 1)
                 if row[2]:
@@ -697,6 +750,7 @@ def claim(authorization, concurrent, running=None):
         con.execute("BEGIN IMMEDIATE")
         con.execute("UPDATE state SET seen=?", (now,))
         con.execute("DELETE FROM statement_wait WHERE expires<=?", (now,))
+        con.execute("DELETE FROM ratings WHERE expires<=?", (now,))
         con.execute("DELETE FROM questions WHERE expires<=?", (now,))
         rows = con.execute(
             """SELECT id,prompt,until_ts,chat_hint,queued FROM jobs
@@ -733,12 +787,17 @@ def claim(authorization, concurrent, running=None):
         job = {"id": uid, "prompt": prompt, "lease": lease}
         if queued is not None:
             job["queue_seconds"] = max(0, now - queued)
+        # A bounded, replayable snapshot also delivers removals after an offline period.
+        votes = con.execute("SELECT job,event,emoji FROM ratings WHERE event IS NOT NULL").fetchall()
+        if votes:
+            job["feedback"] = votes
         if hint and not concurrent:
             job["chat_hint"] = hint
         return job
 
 
 class Result(BaseModel):
+    rateable: bool = False
     id: int
     lease: str
     follow: str | None = Field(default=None, pattern=r"^(Austin|Lorry|Jane) .+$", max_length=200)
@@ -750,9 +809,14 @@ class Result(BaseModel):
 @app.post("/result")
 async def result(item: Result, authorization: str = Header("")):
     authorize(authorization)
-    with closing(db()) as con:
-        if con.execute("SELECT 1 FROM jobs WHERE id=? AND lease=? AND prompt='/memory'",
-                       (item.id, item.lease)).fetchone():
+    with closing(db()) as con, con:
+        con.execute("BEGIN IMMEDIATE")
+        pending = con.execute("SELECT prompt FROM jobs WHERE id=? AND lease=? AND reply IS NULL",
+                              (item.id, item.lease)).fetchone()
+        if pending == ("/scores clear",):
+            con.execute("DELETE FROM ratings WHERE job<=?", (item.id,))
+            con.execute("UPDATE jobs SET rateable=0 WHERE id<=?", (item.id,))
+        if pending == ("/memory",):
             lines = []
             for agent, kind, expires, active in con.execute(
                     "SELECT agent,kind,expires,active FROM questions WHERE expires>? ORDER BY agent", (time.time(),)):
@@ -761,9 +825,9 @@ async def result(item: Result, authorization: str = Header("")):
                 lines.append(f"{agent} · {topic} · {minutes} min" + (" · next reply" if active else ""))
             item.reply = (item.reply + "\nPending questions · " + ("\n".join(lines) or "none"))[:4000]
         changed = con.execute(
-            """UPDATE jobs SET reply=?,approval=?,charge_id=?,follow=?,prompt='',attachment=NULL,chat_hint=NULL,lease=NULL
+            """UPDATE jobs SET reply=?,approval=?,charge_id=?,follow=?,rateable=?,prompt='',attachment=NULL,chat_hint=NULL,lease=NULL
             WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, item.approval, item.charge_id, item.follow, item.id, item.lease),
+            (item.reply, item.approval, item.charge_id, item.follow, item.rateable, item.id, item.lease),
         ).rowcount
         print(f"Result id={item.id} accepted={bool(changed)}", flush=True)
         return {"accepted": bool(changed)}

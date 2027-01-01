@@ -107,7 +107,7 @@ class Conversations(unittest.TestCase):
         self.process("Jane, help me prioritize my physics seminar", lead(intent="clarify"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
         self.assertIn("goal", worker.previous_read("Jane"))
-        approved = json.dumps(dict(ruling="approve", reason="General advice.", citations=[]))
+        approved = json.dumps(dict(ruling="approve", score=90, reason="General advice.", citations=[]))
         self.process("Jane, yes, it is", lead(intent="chat"), "Put the seminar first.", approved)
         self.assertIn("physics", str(self.model.call_args_list[0].args[1]["context"]))
         self.process("Austin, tell me about Slurm", lead(intent="chat"), "It schedules jobs.", approved)

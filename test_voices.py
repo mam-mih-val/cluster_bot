@@ -215,14 +215,14 @@ class AgentRouting(IsolatedWorker):
               patch.object(worker,"relay",return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
             read.assert_called_once_with("jobs", page=1)
-            self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
+            self.assertEqual(send.call_args.args[1]["reply"], "Luv · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
             handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
             with (patch.object(worker, "personal_model", side_effect=scripted(tool, role=name)),
                   patch.object(*handler, return_value="data"),
                   patch.object(worker,"relay",return_value={"accepted":True}) as send):
                 worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
-                self.assertEqual(send.call_args.args[1]["reply"], name + " · data")
+                self.assertEqual(send.call_args.args[1]["reply"], "Luv · data")
 
     def test_selector_cannot_emit_commands(self):
         for raw in ["", "[]", '{"agent":"Jane","command":"/schedule 1"}', '{"agent":"/approve"}']:

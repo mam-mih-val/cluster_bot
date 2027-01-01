@@ -10,7 +10,7 @@ connects to the cluster over SSH.
 | Task | Start here |
 | --- | --- |
 | Install Ornith for the first time | Set up the [VPS relay](#vps-relay), then the [worker PC](#worker-pc). |
-| Run Ornith, Austin, Jane and Lorry independently | [Optional specialist services](#optional-specialist-services) |
+| Run Luv, Austin, Jane and Lorry independently | [Optional specialist services](#optional-specialist-services) |
 | Move to another PC | Keep the relay. Follow the [worker PC instructions](#worker-pc). |
 | Maintain the bot | [Troubleshooting](#troubleshooting) · [Manual updates](#manual-bot-updates) · [Automatic updates](#optional-automatic-updates) |
 | Use the bot | [Meet the team](#meet-the-team) · [Chat settings](#settings-and-privacy) · [PC readings](#read-only-laptop-tools) |
@@ -188,17 +188,37 @@ Check `/project`. Register missing projects again or transfer
 
 ## Optional specialist services
 
-One PC can run four systemd user services. The VPS relay still authenticates
+One PC can run four agent processes under systemd user services. The VPS relay still authenticates
 the owner, stores Telegram updates, tracks pending questions and sends replies.
-Only Ornith claims work from the relay. No new TCP ports or model installations
+Only Luv claims work from the relay. No new TCP ports or model installations
 are required. The original single worker remains the default until migration.
 
 | Service | Work | Persistent data under ~/.local/share/ornith |
 | --- | --- | --- |
-| ornith.service | Routing, follow-up references, general chat, team briefing | history.json, history.state.db |
+| ornith.service | Start, stop and restart the group | No separate process in split mode |
+| ornith-agent@Luv.service | Routing, final review, follow-ups, chat, briefing and feedback | history.json, history.state.db, history.performance.db |
 | ornith-agent@Lorry.service | Statements, categories, budgets, forecasts, exports | agents/lorry.db, agents/charts.db |
 | ornith-agent@Jane.service | Tasks, mail, calendar and reminders | agents/jane.db |
 | ornith-agent@Austin.service | SSH, Slurm, approvals, production, monitoring | approvals.db, monitors.db |
+
+### Update an existing split installation
+
+Update the VPS relay and then the PC worker from the same checkout revision.
+The worker updater and installer replace the old coordinator drop-in on
+split installations. Existing databases stay in place. The old
+`agents.py Ornith` entry point shares Luv’s lock to prevent two pollers.
+
+```bash
+systemctl --user status ornith-agent@Luv.service
+journalctl --user -u ornith-agent@Luv.service -n 30 --no-pager
+# Restart just Luv after active requests finish
+systemctl --user restart ornith-agent@Luv.service
+```
+
+Use `/health luv` or `/errors luv` in Telegram. The old `ornith` name
+still works in diagnostics. The group unit normally shows active (exited).
+Restarting the group restarts all four processes. In single-worker mode
+the same coordinator and reviewer run inside `ornith.service`.
 
 ### Switch an existing worker
 
@@ -215,7 +235,7 @@ are required. The original single worker remains the default until migration.
 4. For diagnostics use `journalctl --user -u ornith-agent@Lorry.service -n 50`.
    Restart one idle specialist with `systemctl --user restart ornith-agent@Lorry.service`.
    Restarting ornith.service restarts the whole group. Normal worker updates
-   refresh Python modules together and install the Austin SSH override.
+   refresh Python modules together, the group configuration and the Austin SSH override.
    Rerun enable-agents.sh for other unit changes.
 
 ### Specialist diagnostics
@@ -224,12 +244,12 @@ Send `/health` for a summary or `/health lorry` for one service. It shows
 uptime, number of traced requests, last request ID, queue wait, elapsed time
 and time in model calls. Each process also reports mean queue, elapsed,
 model time and model call count for its last 50 completed requests or
-fewer since restart. Ornith reports mean time waiting for the specialist.
+fewer since restart. Luv reports mean time waiting for the specialist.
 That interval includes the specialist’s work and its local socket round trip.
 Parallel consultations add up the time across branches, so total specialist
 or model time can exceed the elapsed time for a joint request.
 Do not add it to specialist elapsed time. Both services see the same relay
-queue wait. Model timing belongs to the process running the call.
+queue wait. The specialist’s final review timing includes its round trip to Luv.
 When Ollama supplies its internal timings, the Ollama line separates model
 loading, prompt processing and generation and shows generated tokens per
 second. Timings from calls that overlap are cumulative.
@@ -274,10 +294,10 @@ request history. Health checks and team briefings do not count as traced jobs.
 To follow a request, substitute the numeric ID from the reply below.
 
 ```bash
-journalctl --user -u ornith.service -u ornith-agent@Lorry.service --since today | grep -F 'id=123 '
+journalctl --user -u ornith-agent@Luv.service -u ornith-agent@Lorry.service --since today | grep -F 'id=123 '
 ```
 
-Ornith, the specialist and the relay use the same Telegram update ID.
+Luv, the specialist and the relay use the same Telegram update ID.
 These diagnostics record timings, tool names, outcomes and issue codes without prompts, file
 contents, credentials or replies. The in-memory list resets on restart.
 The system journal and Docker logs follow your host's retention settings.
@@ -304,11 +324,14 @@ from its matching backup. There is no automatic merge back into personal.db.
 
 ### Routing and isolation
 
-Ornith resolves explicit commands, addresses and follow-ups before consulting
+Luv resolves explicit commands, addresses and follow-ups before consulting
 local Ollama for ambiguous requests. Agent selection cannot invent commands.
 The coordinator passes the original text and routed job over a private HTTP
 Unix socket under `$XDG_RUNTIME_DIR/ornith`. Specialists use the original
-relay lease for progress, attachments and results. The relay allows an
+relay lease for progress, attachments and results. A specialist sends
+the draft, question, execution summary and relevant evidence to Luv’s
+private `luv.sock` for final review. The reviewer has no tool access.
+If the socket is unavailable, the draft stays private. The relay allows an
 independently targeted request for a different specialist while work is in
 flight. A queued request for the same specialist or an ambiguous continuation
 waits in order. A slow model call already in progress cannot be preempted.
@@ -429,6 +452,44 @@ It retries at the next check. Service may stop briefly during an update.
 
 ## Meet the team
 
+Luv coordinates the team. Ask in plain English, start with “Luv, …” or
+send `/luv QUESTION`. Try “Luv, how much did I spend on gas each month?”
+or “Luv, check my tasks and my spending.” The local model can choose a
+laptop reading, an inspection, a specialist, an authorized joint check
+or general chat. Explicit Luv requests support lookups and previews.
+Use the existing owner commands for changes and confirmations.
+
+### Review history and feedback
+
+| Request | What you get |
+| --- | --- |
+| `/scores` or `/scores Lorry` | Owner rating with sample count, mean model score and approval count |
+| `/trace` or `/trace 123` | Latest or specified request ID, tools, review decisions and outcome |
+| “Luv, how is Jane doing?” | Service health or recent performance |
+| “Luv, how many memories does Austin have?” | Memory setting and entry count |
+| `/scores clear` | Erase PC review history and the relay’s feedback mappings |
+
+React with ❤️ excellent (100), 👍 good (80), 👎 poor (20) or 🤡 missed the
+point (0). If Telegram doesn't send reaction updates in your chat, **reply
+to the answer** with `/rate 👍`, another listed emoji or `/rate clear`.
+Changing or removing a rating replaces the earlier result. The worker
+receives changes on the next queued request, including `/scores`.
+Unrated answers do not change the owner average. A single delegated
+answer counts for Luv and its specialist. A joint rating applies to Luv
+alone. Each specialist keeps its own review result.
+
+The performance log keeps up to 500 requests for 30 days when
+`AGENT_PERFORMANCE=true` and `HISTORY_MESSAGES` is positive. The relay
+keeps the corresponding Telegram message and request IDs, expiry and
+current feedback. The PC stores role, tool names, decisions and scores.
+These logs exclude question text, records, drafts and private reasoning.
+Normal chat and optional long-term memory have separate settings.
+Planning can use recent role-specific ratings and short reminders to
+check intent, evidence or units. These hints never authorize additional
+reads or writes. They do not retrain the local model.
+
+### Direct access
+
 Ask “Who are your assistants?” or “Who is Austin?” for the built-in directory.
 Each agent knows the team’s public roles. Their private records stay separate.
 Use the agent's name with or without a comma. You can also say
@@ -448,7 +509,7 @@ lookups for one assistant in a message.
 
 ### How the specialists answer
 
-Ornith passes your original message to the specialist. When routing is
+Luv passes your original message to the specialist. When routing is
 ambiguous, local Ollama sees the current message and the last specialist's
 name. The router receives no prior replies or records.
 
@@ -462,7 +523,7 @@ filters in Gmail before reading messages. If a sender restriction is
 ambiguous, she asks for clarification.
 
 With the default settings, a named specialist receives the original
-question. For unaddressed requests, Ornith asks Ollama to choose a role.
+question. For unaddressed requests, Luv asks Ollama to choose a role.
 A question naming several personal data sources can go to a team. “Check
 my calendar and spending” and “check my calendar and my spending” both
 offer Jane and Lorry. The relay still recognizes some common questions to
@@ -559,10 +620,13 @@ lookup goes through the same review as a comparison.
    pairs, monthly amounts, currencies, categories and changes. It computes
    supported differences in integer cents. These checks cover common
    phrasings and cannot establish causality or validate arbitrary prose.
-5. A separate `final` call checks the exact draft against the question,
+5. Luv makes a separate `final` call to check the exact draft against the question,
    goals, checked facts and fresh observations. The verifier receives
    neither the assistant conclusions nor the lead's verdict. Approval
-   requires all supporting citations. It can instead request a revision, ask for another read or
+   requires all supporting citations and a model score of at least 80/100.
+   The rubric assigns 50 points for evidence, 30 for coverage and 20 for
+   clarity. The score cannot override a rejection or a failed evidence check.
+   Luv can request a revision, ask for another read or
    declare insufficient evidence. The worker allows one rewrite and up to
    two rounds of additional reads across both reviews. A revised answer
    must pass review again. Only assistants with new observations rerun.
@@ -583,6 +647,9 @@ turn. A lookup for specific IDs can retain just the requested rows in the
 prompt. Requests for full lists or other details still need the records.
 A local consistency check and final approval are recorded separately.
 Joint answers require approval of each specialist's contribution.
+Luv also checks the combined answer. The team can make one targeted
+recheck or revision. Without approval, only the individual checked
+findings and limitations are shown.
 
 A rejected draft stays private. When a check fails, the worker can ask for
 clarification or mark the investigation incomplete. Missing pages, inconsistent ledger totals, unreviewed mail and
@@ -674,9 +741,9 @@ checks in short-lived context for follow-ups. It rechecks the source for facts.
   totals, page counts and Slurm states. The evidence fields exclude raw
   rows, event handles, filter arguments, mail bodies and log text.
   Specialists' answers and goal descriptions may contain personal details.
-  Ornith checks the references before combining reports. When a report
+  Luv checks the references before combining reports. When a report
   is incomplete, inconsistent or unavailable, each role gets space in the
-  reply and Ornith skips synthesis. Joint consultations do not create or
+  reply and Luv skips synthesis. Joint consultations do not create or
   replace a specialist's private investigation.
 
 #### Joint checks and follow-ups
@@ -692,8 +759,8 @@ worker model call runs at once. Set `TEAM_PARALLEL=false` to run entire
 branches sequentially. Update all worker modules together so the coordinator
 and specialist services use matching report formats.
 
-Ornith accepts reports tied to the requested role, job and check. A
-specialist can request a peer check, or Ornith can request one when
+Luv accepts reports tied to the requested role, job and check. A
+specialist can request a peer check, or Luv can request one when
 reconciling results. A joint request gets **one extra consultation total**.
 The recipient gets the owner's original question and a fixed focus on
 timing, coverage, current status or financial totals. No peer answers,
@@ -713,7 +780,7 @@ same-day or same-month requests when comparable ranges are available.
 The model judges other semantic conflicts. With delegation enabled the
 combined draft needs its own final approval against the specialist reports.
 If that approval fails, the combined draft is withheld. When checks remain unresolved,
-Ornith returns labeled results in role order, flags incomplete findings and
+Luv returns labeled results in role order, flags incomplete findings and
 withholds expired answers. Only the coordinator sends a Telegram reply.
 
 The worker validates each call against the selected tool's fields. It

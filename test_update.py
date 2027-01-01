@@ -47,7 +47,7 @@ class UpdateTest(unittest.TestCase):
 
             remote.mkdir()
             run("git", "init", "-qb", "work")
-            for module in [*Path("worker-modules.txt").read_text().splitlines(), "worker-modules.txt", "update.sh", "ornith-austin-ssh.conf"]:
+            for module in [*Path("worker-modules.txt").read_text().splitlines(), "worker-modules.txt", "update.sh", "ornith-austin-ssh.conf", "ornith-agents.conf"]:
                 (remote / module).write_bytes(Path(module).read_bytes())
             (remote / ".gitignore").write_text(".env\n__pycache__/\n")
             commit()
@@ -74,6 +74,8 @@ class UpdateTest(unittest.TestCase):
             self.assertNotEqual(deploy("worker").returncode, 0)
             (base / "fail").unlink()
             self.assertEqual(deploy("worker").returncode, 0)
+            self.assertEqual((units / "ornith.service.d/zz-agents.conf").read_bytes(), Path("ornith-agents.conf").read_bytes())
+            self.assertIn("--user is-active --quiet ornith-agent@Luv.service", (base / "services").read_text())
             self.assertIn("PrivateTmp=no", override.read_text())
             self.assertIn("PrivateTmp=yes", Path("ornith-agent@.service").read_text())
             log = (base / "services").read_text()

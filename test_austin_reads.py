@@ -84,7 +84,7 @@ class AustinReads(unittest.TestCase):
                 "select": dict(tool="finish"),
                 "assistant": dict(finding="Quota error.", citations=["R1"], uncertainty=""),
                 "verify": dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Recorded failure."),
-                "final": dict(ruling="approve", citations=["R1"], reason="Supported."),
+                "final": dict(ruling="approve", score=90, citations=["R1"], reason="Supported."),
             }[stage])
 
         with patch.object(worker, "personal_model", model):

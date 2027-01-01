@@ -56,8 +56,8 @@ def finding(*refs, text="Source checked."):
     return json.dumps(dict(finding=text, uncertainty="", citations=list(refs or ("R1",))))
 
 
-def ruling(*refs, result="approve", reason="Checked."):
-    return json.dumps(dict(ruling=result, reason=reason, citations=list(refs or ("R1",))))
+def ruling(*refs, result="approve", reason="Checked.", score=90):
+    return json.dumps(dict(ruling=result, score=score, reason=reason, citations=list(refs or ("R1",))))
 
 
 def judge(*refs):
