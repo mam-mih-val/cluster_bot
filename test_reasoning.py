@@ -187,6 +187,17 @@ class EvidenceCoverage(unittest.TestCase):
         self.assertEqual(turn.run(ask, think=True), ("Two jobs.", "finish"))
         self.assertEqual([call.kwargs["think"] for call in ask.call_args_list], [False, True, True])
 
+    def test_explicit_first_page_cannot_count_as_fresh_evidence(self):
+        turn = reasoning.Turn("Show all jobs", "")
+        jobs = Mock(return_value={"rows": [1], "page": 1, "next_page": 2})
+        turn.register("jobs", "Queue", jobs, page={}, state={})
+        turn.read("jobs", {"state": "running"})
+        with self.assertRaises(reasoning.RepeatedRead):
+            turn.read("jobs", {"page": 1, "state": "running"})
+        jobs.assert_called_once()
+        turn.read("jobs", {"page": 1, "state": "pending"})
+        self.assertEqual(len(turn.usable), 2)
+
     def test_exhaustive_list_needs_next_page_with_matching_filters(self):
         turn = reasoning.Turn("Show all jobs", "")
         turn.register("jobs", "Queue", lambda state, page=1: {"page": page, "rows": [1],

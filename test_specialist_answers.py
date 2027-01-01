@@ -29,6 +29,10 @@ def select(tool, **arguments):
     return response({"message": {"content": json.dumps(decision)}, "done": True})
 
 
+def structured(data):
+    return response({"done": True, "message": {"content": json.dumps(data)}})
+
+
 def final(text):
     return response({"message": {"thinking": "hidden"}},
                     {"message": {"content": text}, "done": True, "prompt_eval_count": 456, "eval_count": 23})
@@ -183,6 +187,75 @@ class Answers(unittest.TestCase):
         self.assertNotIn("tools", self.inputs[4])
         self.assertEqual(diagnostics.snapshot()["last"]["verdicts"], ["complete"])
         self.assertNotIn("internal", str(self.inputs))
+
+    def test_goal_limit_recovers_once_and_keeps_review(self):
+        truncated = response({"done": True, "done_reason": "length", "eval_count": 1536,
+                              "message": {"content": "discarded fragment"}})
+        plan = structured({"goals": ["Compare months"]})
+        verify = structured({"verdict": "complete", "coverage": {"G1": ["R1", "R2"]},
+                             "reason": "Both checked."})
+        reply = self.process("Lorry, compare spending in January and February 2025", truncated, plan,
+                             select("spending_overview", month="2025-01"),
+                             select("spending_overview", month="2025-02"), select("finish"), verify,
+                             final("Both months checked."))
+        self.assertIn("Both months checked", reply)
+        self.assertEqual([r["think"] for r in self.requests], [True] + [False] * 6)
+        self.assertEqual(self.inputs[0], self.inputs[1])
+        self.assertEqual(self.requests[0]["format"], self.requests[1]["format"])
+        self.assertNotIn("discarded fragment", str(self.inputs))
+        trace = diagnostics.snapshot()["last"]
+        self.assertEqual(trace["issue"], "model_output_limit")
+        self.assertEqual(trace["verdicts"], ["complete"])
+        self.assertEqual(len(trace["checks"]), 2)
+        self.assertEqual(trace["calls"], 7)
+
+    def test_slow_thinking_retries_only_answer_and_resets_next_turn(self):
+        decision = structured({"tool": "spending_overview", "final_read": True})
+
+        class SlowStream(io.BytesIO):
+            def __iter__(self):
+                yield b'{"message":{"thinking":"private"}}'
+                clock.monotonic.return_value += 91
+                yield b'{"message":{"thinking":"still private"}}'
+
+        slow = SlowStream()
+        with patch.object(worker, "time", wraps=worker.time) as clock:
+            clock.monotonic.return_value = 0
+            reply = self.process("Lorry, what does everyday life cost me?", decision, slow,
+                                 final("Essential categories total 9,600 RUB."))
+        self.assertIn("9,600", reply)
+        self.assertTrue(slow.closed)
+        self.assertEqual(self.inputs[1], self.inputs[2])
+        self.assertEqual([r["think"] for r in self.requests], [False, True, False])
+        trace = diagnostics.snapshot()["last"]
+        self.assertEqual(len(trace["checks"]), 1)
+        self.assertEqual(trace["issue"], "model_thinking_limit")
+        self.process("Lorry, what does everyday life cost me?", select("spending_overview"),
+                     select("finish"), final("9,600 RUB."))
+        self.assertTrue(self.requests[-1]["think"])
+
+    def test_timeout_after_thinking_retries_without_publishing_partial_text(self):
+        class StalledStream(io.BytesIO):
+            def __iter__(self):
+                yield b'{"message":{"thinking":"private","content":" "}}'
+                raise TimeoutError
+
+        decision = structured({"tool": "spending_overview", "final_read": True})
+        reply = self.process("Lorry, what does everyday life cost me?", decision, StalledStream(),
+                             final("Essential categories total 9,600 RUB."))
+        self.assertIn("9,600", reply)
+        self.assertEqual([r["think"] for r in self.requests], [False, True, False])
+        self.assertNotIn("private", str(self.inputs[-1]))
+        self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
+
+    def test_second_limit_uses_checked_report(self):
+        def limited():
+            return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
+        decision = structured({"tool": "spending_overview", "final_read": True})
+        reply = self.process("Lorry, what does everyday life cost me?", decision, limited(), limited())
+        self.assertEqual(len(self.requests), 3)
+        self.assertNotIn("fragment", reply)
+        self.assertIn("9,600", reply)
 
     def test_partial_category_is_distinct_from_household_total(self):
         reply = self.process("Lorry, how much does everyday life cost me?",

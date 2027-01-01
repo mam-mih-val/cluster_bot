@@ -156,6 +156,16 @@ class Voices(IsolatedWorker):
             self.assertEqual(handle.call_args.args[1], ["/accounts"])
             self.assertEqual(send.call_args.args[1]["reply"], "Lorry · ledger accounts")
 
+    def test_named_chat_budgets_the_actual_generation_limit(self):
+        with (patch.object(worker, "AGENT_CONTEXT_SIZE", 16384),
+              patch.object(worker, "AGENT_MAX_TOKENS", 2048),
+              patch.object(worker, "PERSONAL_THINKING", True),
+              patch.object(worker, "generate", return_value=("hi", {"calls": []})) as generate):
+            worker.answer({"prompt": "x"*6000, "voice": "Jane"}, {"think": False, "pairs": []})
+            options = generate.call_args.args[0]["options"]
+            self.assertEqual((options["num_ctx"], options["num_predict"]), (16384, 2048))
+            self.assertIsNone(worker.messages("x"*14500, [], "Jane"))
+
     def test_thinking_for_personal_agents_in_fast_mode(self):
         import json
         with (patch.object(worker, "PERSONAL_THINKING", True), patch.object(worker, "AUSTIN_THINKING", True),

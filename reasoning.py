@@ -400,7 +400,13 @@ class Turn:
 
     def read(self, key, args=None):
         args = args or {}
-        label = key if not args else key + " " + json.dumps(args, sort_keys=True, ensure_ascii=False)
+        # All paginated tools default to page one. A selector spelling out
+        # that default cannot create a fresh observation or review citation.
+        identity = args
+        page = self.parameters.get(key, {}).get("page")
+        if page is not None and not page.get("required") and args.get("page") == 1:
+            identity = {k: v for k, v in args.items() if k != "page"}
+        label = key if not identity else key + " " + json.dumps(identity, sort_keys=True, ensure_ascii=False)
         if label in self.observations:
             raise RepeatedRead("Already checked. Use different filters, the next page or finish.")
         if len(self.observations) >= self.limit:

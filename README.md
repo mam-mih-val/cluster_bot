@@ -501,6 +501,21 @@ the same currency. These leads never change a total or a classification.
 Questions about discrepancies and combined requests can still use the
 full investigation loop.
 
+The worker watches for long stretches of thinking before the first visible
+token. It allows 45 seconds from the first thinking chunk for goal planning,
+selection and verification, and 90 seconds for a final explanation. It
+checks elapsed time as chunks arrive, excluding model startup. These are
+limits on thinking alone, not deadlines for the whole request.
+
+If thinking runs over that allowance, stalls until a timeout before visible
+output, or hits the generation limit, the worker discards the incomplete
+response and retries that model call once with thinking off. The rest of
+that specialist turn stays in fast mode. Existing observations and required
+checks survive the retry. No tool or action is replayed. The next turn
+uses the configured preference again. A repeated stage in `/health` with
+`model_thinking_limit`, `model_timeout` or `model_output_limit` can indicate
+this recovery even when the final answer succeeded.
+
 Ordinary tool selection uses up to 512 tokens with thinking disabled.
 When reviewing complex requests, the selector uses the specialist thinking
 setting and up to 2,048 tokens capped by AGENT_MAX_TOKENS. For
@@ -508,7 +523,9 @@ the final explanation, the selector can hand off to a separate plain-text
 call with thinking enabled. That call has no tool controls or command parser.
 The worker reads its stream privately and sends the completed reply to
 Telegram. A failed analysis can show a short report from checked sources.
-Structured transaction pages stay out of fallback messages. With history
+Structured transaction pages stay out of fallback messages. A repeat
+lookup of page 1 with the same filters counts as the original read even
+if the selector left the page number out on one call. With history
 enabled, the specialist keeps an incomplete question and the names of its
 checks in short-lived context for follow-ups. It rechecks the source for facts.
 
@@ -1306,7 +1323,9 @@ large pages while preserving totals and marking omitted rows. Text reports
 stay intact when they fit. Oversized reports retain their beginning and
 end with a marker for the omitted section.
 
-General chat uses six threads, a 4096-token context and a
+Named specialist chat also uses `AGENT_CONTEXT_SIZE` and reserves its actual
+generation allowance before adding conversation history. By default,
+general chat uses six threads, a 4096-token context and a
 30-minute keep-alive time. The default 384-token general chat limit includes thinking.
 Try `/mode fast` if the reply is empty. Set `STREAMING=false` for final replies
 only. Use `SYSTEM_PROMPT` for style instructions. See [worker.env.example](worker.env.example).
