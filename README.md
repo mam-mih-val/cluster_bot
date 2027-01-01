@@ -230,6 +230,9 @@ Parallel consultations add up the time across branches, so total specialist
 or model time can exceed the elapsed time for a joint request.
 Do not add it to specialist elapsed time. Both services see the same relay
 queue wait. Model timing belongs to the process running the call.
+When Ollama supplies its internal timings, the Ollama line separates model
+loading, prompt processing and generation and shows generated tokens per
+second. Timings from calls that overlap are cumulative.
 For the latest request, the Calls line gives the duration of each routing,
 selection, verification, brief, answer or team call, including calls that timed out. Completed
 calls also show Ollama's prompt tokens, requested context size and generated tokens.
@@ -630,6 +633,17 @@ keeps SQL, shell commands and approval tokens out of model control.
 Explicit commands, approval prompts and file processing retain their
 direct handlers. A budget change has a separate receipt even if the last
 model call fails. Use slash commands for raw reports.
+
+#### Compare performance and answer quality
+
+See [the benchmark guide](BENCHMARKS.md) for the measured packing results,
+model and context comparisons, optional local tokenizer setup, and regression
+reports. Run from the project checkout. The offline check needs no Ollama
+server or worker credentials.
+
+```bash
+python3 benchmark_agents.py --offline --contexts 16384 32768 --repeat 20 --output packing.json
+```
 
 #### Test the configured local model
 
@@ -1443,8 +1457,9 @@ AUSTIN_THINKING=true
 Restart with `systemctl --user restart ornith.service` after editing.
 Check `/model` for the requested settings and `/ollama` for loaded context
 when the server provides it. AGENT_MAX_TOKENS covers thinking and the
-visible answer together. The worker estimates input size before each
-specialist decision and explanation. It drops older exchanges and shortens
+visible answer together. By default the worker estimates input size before each
+specialist decision and explanation. To use a matching local tokenizer,
+see [token counting](BENCHMARKS.md#local-token-counting). It drops older exchanges and shortens
 the previous reply before trimming current rows. It preserves totals and
 marks omitted rows. Verification and composition use the same bounded
 evidence. If packing drops any reviewed detail, the worker marks the answer

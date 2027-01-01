@@ -966,7 +966,7 @@ def personal_model(system, data, structured, *, think=None, strict=False, stage=
     if strict:
         yield_to_foreground()
         with diagnostics.inference():
-            return model_request(system, data, structured, think=think, strict=True)
+            return model_request(system, data, structured, think=think, strict=True, stage=stage)
     with foreground_model(), diagnostics.inference(stage):
         return model_request(system, data, structured, think=think, stage=stage)
 

@@ -7,6 +7,8 @@ from datetime import date
 from decimal import Decimal
 from http.client import HTTPException
 import json
+import os
+from functools import lru_cache
 import re
 import sqlite3
 import time
@@ -171,13 +173,60 @@ def relevant_excerpt(text, limit, terms):
     return text[:edge] + marker + text[offset:offset + middle] + marker + text[-edge:]
 
 
-def compact(system, data, capacity):
-    """Keep the goal and source coverage. Drop old dialogue and detail before totals."""
-    def cost(value):
-        return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+@lru_cache(maxsize=1)
+def load_tokenizer(path):
+    """Opt-in, local tokenizer only. Never download a model or run model code."""
+    try:
+        from tokenizers import Tokenizer
+        tokenizer = Tokenizer.from_file(path)
+        tokenizer.no_truncation()
+        tokenizer.no_padding()
+        return tokenizer
+    except Exception as exc:
+        raise RuntimeError("Cannot load AGENT_TOKENIZER_FILE. Check tokenizers and tokenizer.json.") from exc
 
-    # Conservative UTF-8 estimate, allowing two bytes/token for mixed JSON and text.
-    budget = 2 * (capacity - 256) - len(system.encode())
+
+def serialized(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def cost(value):
+    return len(serialized(value).encode())
+
+
+def compact(system, data, capacity):
+    """Allow for the chat template and fit specialist input to its remaining budget."""
+    available = capacity - 256
+    path = os.getenv("AGENT_TOKENIZER_FILE")
+    if not path:
+        return _pack(data, 2 * available - len(system.encode()))
+
+    tokenizer = load_tokenizer(path)
+    def tokens(text):
+        return len(tokenizer.encode(text, add_special_tokens=False).ids)
+
+    available -= tokens(system)
+    if available <= 0:
+        return None
+    candidate = data
+    # BPE costs are not additive. Estimate a byte target, then verify the
+    # actual serialized candidate, including omission markers, on every pass.
+    for _ in range(8):
+        body = serialized(candidate)
+        count = tokens(body)
+        if count <= available:
+            return dict(candidate, observations=dict(candidate["observations"]))
+        target = len(body.encode()) * available // count
+        candidate = _pack(candidate, target)
+        if candidate is None:
+            break
+    return None
+
+
+def _pack(data, budget):
+    """Keep source coverage. Drop historical hints and dialogue before current evidence."""
+    if cost(data) <= budget:
+        return dict(data, observations=dict(data["observations"]))
     terms = set(re.findall(r"\b(?:\w{5,}|\d{2,})\b", data.get("question", "").casefold()))
     context = dict(data["context"])
     recent = list(context.get("recent_exchanges", []))
@@ -195,23 +244,38 @@ def compact(system, data, capacity):
     if recent and cost(data) > budget and isinstance(recent[0], list) and len(recent[0]) == 2:
         question, answer = recent[0]
         recent[0] = [question, excerpt(answer, 180)]
-    while cost(data) > budget:
-        pages = {k: v for k, v in evidence.items()
+    size = cost(data)
+    if size > budget:
+        sizes = {k: cost(v["rows"]) for k, v in evidence.items()
                  if isinstance(v, dict) and isinstance(v.get("rows"), list) and len(v["rows"]) > 1}
-        if not pages:
-            break
-        key = max(pages, key=lambda k: cost(pages[k]["rows"]))
-        page = pages[key]
-        rows = page["rows"]
-        # Preserve original order. On ties prefer the edges of the page.
-        def priority(index):
-            text = json.dumps(rows[index], ensure_ascii=False).casefold()
-            hits = len(terms.intersection(re.findall(r"\w+", text)))
-            return (hits + 3 * bool(SIGNAL.search(text)), index in (0, len(rows)-1), -index)
-        drop = min(range(len(rows)), key=priority)
-        kept = rows[:drop] + rows[drop+1:]
-        evidence[key] = dict(page, rows=kept,
-                             omitted_rows=page.get("omitted_rows", 0) + 1)
+        ranked = {}
+        while sizes and size > budget:
+            key = max(sizes, key=sizes.get)
+            page = evidence[key]
+            if key not in ranked:
+                # Serialize and score each row just once, even on a large overflow.
+                rows = list(page["rows"])
+                evidence[key] = page = dict(page, rows=rows)
+                ranked[key] = []
+                for row in rows:
+                    raw = serialized(row)
+                    text = raw.casefold()
+                    hits = len(terms.intersection(re.findall(r"\w+", text)))
+                    ranked[key].append((hits + 3 * bool(SIGNAL.search(text)), len(raw.encode())))
+            scores = ranked[key]
+            # Re-evaluate edge position on ties as the page shrinks.
+            last = len(scores) - 1
+            drop = min(range(len(scores)), key=lambda i: (scores[i][0], i in (0, last), -i))
+            removed = scores.pop(drop)[1] + 1  # row plus its comma
+            page["rows"].pop(drop)
+            old = page.get("omitted_rows", 0)
+            delta = (len(str(old + 1)) - len(str(old)) if "omitted_rows" in page
+                     else len(',"omitted_rows":1'))
+            page["omitted_rows"] = old + 1
+            size += delta - removed
+            sizes[key] -= removed
+            if len(scores) == 1:
+                del sizes[key]
     while cost(data) > budget:
         strings = {}
         for key, value in evidence.items():

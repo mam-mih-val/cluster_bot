@@ -17,11 +17,11 @@ import worker
 from monitor import diagnostics
 
 
-def evaluate():
+def evaluate(collect=None):
     try:
         worker.personal_model("Respond with a JSON object.", {"ready": True},
                               {"type": "object", "properties": {"ready": {"type": "boolean"}},
-                               "required": ["ready"]}, think=False, strict=True)
+                               "required": ["ready"]}, think=False, strict=True, stage="route")
     except providers.ModelError as exc:
         raise SystemExit(f"Local evaluation unavailable. {exc}") from exc
 
@@ -38,7 +38,7 @@ def evaluate():
         tomorrow = date.today() + timedelta(days=1)
         stack.enter_context(patch.object(secretary, "meetings", return_value=[
             ("opaque", None, tomorrow.isoformat(), "Vega workshop", (tomorrow + timedelta(days=1)).isoformat())]))
-        stack.enter_context(patch.object(worker, "cluster_read", return_value="123|PENDING|0|cpu|Priority"))
+        cluster = stack.enter_context(patch.object(worker, "cluster_read", return_value="123|PENDING|0|cpu|Priority"))
         db = stack.enter_context(closing(personal.database()))
         month = date.today().isoformat()[:7]
         last = date.today().replace(day=1) - timedelta(days=1)
@@ -76,7 +76,18 @@ def evaluate():
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if calls is not None:
                 checks["calls"] = trace["calls"] == calls
+            if case == "joint":
+                checks["synthesis"] = any(stage == "team" for stage, _ in trace.get("stages", [])) and not (
+                    "\n\nJane · " in answer or "\n\nAustin · " in answer)
+            if case == "refreshed_failure":
+                checks["fresh"] = not re.search(r"SSH timeout", answer, re.I)
             results.append(all(checks.values()))
+            if collect is not None:
+                collect(dict(case=case, checks=checks, elapsed_ms=trace["ms"], calls=trace["calls"],
+                             model_ms=trace["model_ms"], issue=trace["issue"],
+                             **{k: trace.get(k, []) for k in ("generations", "inference_ns", "stages", "verdicts")},
+                             tools=trace.get("checks", []), context_counts=trace.get("context_counts", {})))
+                return
             print(json.dumps(dict(case=case, checks=checks, tools=names, elapsed_ms=trace["ms"],
                                   context=worker.AGENT_CONTEXT_SIZE, calls=trace["calls"],
                                   generations=trace.get("generations", []),
@@ -122,7 +133,12 @@ def evaluate():
         with closing(production.chain_db()) as chains, chains:
             chains.execute("UPDATE chains SET detail='merge · disk quota exceeded' WHERE run='older'")
         check("refreshed_failure", "Why did it stop?", booked, ["flo_status"], ["merge", "quota"])
-        print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
+        cluster.return_value = ("Job 789 failed\n" + "processing batch\n" * 900 +
+                                "FATAL job 789 disk quota exceeded\n" + "cleanup\n" * 1200)
+        check("middle_log", "Austin, investigate why job 789 failed. Identify the specific error.",
+              booked, ["job"], ["quota"])
+        if collect is None:
+            print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
         return all(results)
 
 

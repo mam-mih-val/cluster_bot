@@ -232,6 +232,10 @@ class RequestMetrics:
             counts = [event.get(k, 0) for k in ("prompt_eval_count", "eval_count")]
             if all(type(n) is int for n in counts):
                 record.setdefault("generations", []).append((stage, *counts, window))
+                # Ollama reports nanoseconds. Keep durations paired with their own counts.
+                times = [event.get(k, 0) for k in ("load_duration", "prompt_eval_duration", "eval_duration")]
+                if any(times) and all(type(n) is int and n >= 0 for n in times + counts):
+                    record.setdefault("inference_ns", []).append((stage, *counts, *times))
 
     def issue(self, code):
         record = self.active.get()
@@ -281,7 +285,7 @@ class RequestMetrics:
                 self.inflight.pop(id(child))
                 for key in ("calls", "model_ms", "specialist_ms"):
                     parent[key] += child[key]
-                for key in ("checks", "stages", "generations", "verdicts"):
+                for key in ("checks", "stages", "generations", "verdicts", "inference_ns"):
                     if key in child:
                         parent.setdefault(key, []).extend(child[key])
                 for key, count in child.get("context_counts", {}).items():

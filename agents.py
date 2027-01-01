@@ -165,6 +165,12 @@ def detail(role, errors_only):
                 lines.append("Calls · " + " · ".join(f"{stage} {ms}ms" for stage, ms in last["stages"]))
             for stage, prompt, generated, window in last.get("generations", []):
                 lines.append(f"{stage} · prompt {prompt}/{window} · generated {generated}")
+            timings = last.get("inference_ns", [])
+            if timings:
+                load, prompt, decode = (sum(t[i] for t in timings) / 1e6 for i in (3, 4, 5))
+                speed = sum(t[2] for t in timings if t[5]) * 1000 / decode if decode else 0
+                lines.append(f"Ollama · load {load:.0f}ms · prompt {prompt:.0f}ms · generate {decode:.0f}ms"
+                             + (f" · {speed:.1f} tokens/s" if decode else ""))
         if avg := state.get("averages"):
             lines.append(f"Mean of {state['samples']} · queue {avg['queue_s']}s · elapsed {avg['ms']}ms"
                          f" · model {avg['model_ms']}ms in {avg['calls']} calls"
