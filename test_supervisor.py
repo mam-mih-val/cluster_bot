@@ -154,3 +154,31 @@ class Supervision(unittest.TestCase):
         ask = Mock(return_value=decision("save"))
         self.assertEqual(turn.run(ask, think=True), ("Receipt", "finish"))
         self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["select"])
+
+
+class SharedEvidence(unittest.TestCase):
+    def test_review_and_answer_share_bounded_rows_and_preserve_raw_data(self):
+        for window in (16384, 32768):
+            with self.subTest(window=window):
+                rows = [{"id": i, "note": "x" * 200} for i in range(120)]
+                rows[-1]["note"] = "exception"
+                turn = Turn("List all jobs", "s" * 1000, supervisor_role="Austin",
+                            review_capacity=window - 3072)
+                turn.register("jobs", "Jobs", lambda: {"rows": rows, "matched": 120})
+                ask = Mock(side_effect=[PLAN, decision("jobs", final_read=True),
+                                        verdict("complete", refs=["R1"]), "One exception."])
+                with diagnostics.trace("Austin", 1):
+                    reply, status = turn.run(ask, think=True)
+                reviewed = ask.call_args_list[-2].args[1]["observations"]["R1"]
+                self.assertEqual(ask.call_args.args[1]["observations"]["jobs"], reviewed)
+                self.assertEqual(reviewed["rows"][-1]["note"], "exception")
+                self.assertEqual(len(turn.observations["jobs"]["rows"]), 120)
+                if window == 16384:
+                    self.assertEqual(status, "partial")
+                    self.assertIn("Partial result", reply)
+                    counts = diagnostics.snapshot()["last"]["context_counts"]
+                    self.assertEqual(counts["omitted_rows"], 120 - len(reviewed["rows"]))
+                    self.assertGreater(counts["omitted_rows"], 0)
+                else:
+                    self.assertEqual(status, "finish")
+                    self.assertEqual(reviewed["rows"], rows)

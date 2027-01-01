@@ -703,7 +703,11 @@ def messages(prompt, pairs, voice=None):
     for q, a in reversed(pairs):
         cost = len(q.encode()) + len(a.encode()) + 32
         if cost > budget:
-            continue
+            # Never substitute an older subject for the latest exchange.
+            if not history and budget >= len(q.encode()) + 128:
+                a = reasoning.excerpt(a, (budget - len(q.encode()) - 32) // 4)
+                history.extend([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
+            break
         budget -= cost
         history[:0] = [
             {"role": "user", "content": q},
@@ -916,14 +920,15 @@ class ThinkingLimit(Exception):
 def run_specialist(turn, *, think):
     # Keep the fallback local to this turn, even with concurrent specialists.
     # Repeat inference only, never a read, proposal, or action.
-    fast = False
+    fast_stages = set()
+    turn.review_capacity = AGENT_CONTEXT_SIZE - AGENT_MAX_TOKENS
 
     def ask(system, data, schema, *, think, stage):
-        nonlocal fast
         try:
-            return personal_model(system, data, schema, think=think and not fast, stage=stage)
+            return personal_model(system, data, schema, think=think and stage not in fast_stages, stage=stage)
         except ThinkingLimit:
-            fast = True
+            fast_stages.add(stage)
+            diagnostics.context_count("fallback_" + stage)
         return personal_model(system, data, schema, think=False, stage=stage)
 
     return turn.run(ask, think=think)
@@ -1139,7 +1144,7 @@ def specialist_history(voice, con):
     # separately so a long exchange cannot evict a pending clarification.
     recent, budget = [], 4000
     for question, answer in reversed(pairs):
-        pair = [question[:500], answer[:700]]
+        pair = [reasoning.excerpt(question, 500), reasoning.excerpt(answer, 700)]
         cost = sum(map(len, pair))
         if cost > budget:
             break

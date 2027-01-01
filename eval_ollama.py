@@ -78,7 +78,9 @@ def evaluate():
                 checks["calls"] = trace["calls"] == calls
             results.append(all(checks.values()))
             print(json.dumps(dict(case=case, checks=checks, tools=names, elapsed_ms=trace["ms"],
-                                  answer=answer), ensure_ascii=False), flush=True)
+                                  context=worker.AGENT_CONTEXT_SIZE, calls=trace["calls"],
+                                  generations=trace.get("generations", []),
+                                  context_counts=trace.get("context_counts", {}), answer=answer), ensure_ascii=False), flush=True)
 
         check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
               ["spending_overview|category_summary"], [r"9[ ,]?600"])

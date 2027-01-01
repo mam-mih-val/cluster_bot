@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import agents
 import capabilities
@@ -199,7 +199,7 @@ class Answers(unittest.TestCase):
                              select("spending_overview", month="2025-02"), select("finish"), verify,
                              final("Both months checked."))
         self.assertIn("Both months checked", reply)
-        self.assertEqual([r["think"] for r in self.requests], [True] + [False] * 6)
+        self.assertEqual([r["think"] for r in self.requests], [True, False] + [True] * 5)
         self.assertEqual(self.inputs[0], self.inputs[1])
         self.assertEqual(self.requests[0]["format"], self.requests[1]["format"])
         self.assertNotIn("discarded fragment", str(self.inputs))
@@ -208,6 +208,23 @@ class Answers(unittest.TestCase):
         self.assertEqual(trace["verdicts"], ["complete"])
         self.assertEqual(len(trace["checks"]), 2)
         self.assertEqual(trace["calls"], 7)
+
+    def test_selector_timeout_does_not_disable_verification_or_replay_reads(self):
+        turn = reasoning.Turn("Why did the job fail?", "", supervisor_role="Austin")
+        with patch.object(worker, "personal_model", side_effect=[
+                '{"goals":["Check failure"]}', worker.ThinkingLimit,
+                '{"tool":"detail","final_read":true}',
+                '{"verdict":"complete","coverage":{"G1":["R1"]},"reason":"Checked."}',
+                "Memory exceeded."]) as model:
+            detail = Mock(return_value="Out of memory")
+            turn.register("detail", "Job details", detail)
+            with diagnostics.trace("Austin", 1):
+                self.assertEqual(worker.run_specialist(turn, think=True), ("Memory exceeded.", "finish"))
+        detail.assert_called_once_with()
+        self.assertEqual([(c.kwargs["stage"], c.kwargs["think"]) for c in model.call_args_list],
+                         [("goal", True), ("select", True), ("select", False),
+                          ("verify", True), ("answer", True)])
+        self.assertEqual(diagnostics.snapshot()["last"]["context_counts"], {"fallback_select": 1})
 
     def test_slow_thinking_retries_only_answer_and_resets_next_turn(self):
         decision = structured({"tool": "spending_overview", "final_read": True})

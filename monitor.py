@@ -219,6 +219,12 @@ class RequestMetrics:
         if record is not None:
             record.setdefault("verdicts", []).append(verdict)
 
+    def context_count(self, metric, amount=1):
+        record = self.active.get()
+        if record is not None and amount:
+            counts = record.setdefault("context_counts", {})
+            counts[metric] = counts.get(metric, 0) + amount
+
     def generation(self, stage, event, window):
         record = self.active.get()
         if record is not None:

@@ -244,3 +244,36 @@ class EvidenceCoverage(unittest.TestCase):
         self.assertTrue(packed.endswith("Final error"))
         self.assertIn("[partial result]", packed)
         self.assertGreater(len(packed), 1500)
+
+
+class ContextLimits(unittest.TestCase):
+    def test_forward_progress_extends_exhaustive_reads_only_to_hard_cap(self):
+        turn = reasoning.Turn("List all jobs", "")
+        turn.register("jobs", "Queue", lambda page=1: dict(page=page, rows=[page], next_page=page+1),
+                      page={"type": "integer", "minimum": 1, "maximum": 100})
+        turn.configure()
+        turn.read_scope("jobs")
+        self.assertEqual(len(turn.observations), 12)
+        self.assertIn("jobs page 13 with the same filters", turn.remaining())
+
+    def test_only_required_months_earn_additional_reads(self):
+        for month, limit in (("2025-01", 7), ("2024-12", 6)):
+            turn = reasoning.Turn("Compare January and February 2025", "")
+            turn.register("monthly", "Month", lambda month: {"month": month}, month={"type": "string"})
+            turn.configure()
+            for m in ["2024-01", "2024-02", "2024-03", "2024-04", "2024-05", month]:
+                turn.read("monthly", {"month": m})
+            self.assertEqual(turn.limit, limit)
+
+    def test_latest_answer_keeps_subject_and_tail(self):
+        pairs = [["job A", "done"], ["job B", "ю" * 10000 + "quota"]]
+        history = worker.messages("Why?", pairs)[1:-1]
+        self.assertEqual(history[0]["content"], "job B")
+        self.assertTrue(history[1]["content"].endswith("quota"))
+        self.assertEqual(len(history), 2)
+
+    def test_long_reply_keeps_final_caveat(self):
+        reply = reasoning.bounded_reply("Result " + "x" * 4000 + " missing data")
+        self.assertLessEqual(len(reply), 3200)
+        self.assertIn("[partial result]", reply)
+        self.assertTrue(reply.endswith("missing data"))

@@ -443,8 +443,10 @@ work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately. The worker
 allows four reads for ordinary requests, six for comparisons and multi-source
 checks, and ten for investigations such as diagnosing a failure. Initial
-reads and extra pages count against these limits. An error or a request for
-missing inputs does not satisfy a required check. For monthly comparisons
+reads and extra pages count against these budgets. During read-only review,
+a new required month with more months outstanding or a validated next page
+in an exhaustive listing can extend the budget one read at a time up to 12.
+An error or a request for missing inputs does not satisfy a required check. For monthly comparisons
 using English month names or YYYY-MM, Lorry tracks the periods reported
 by structured tools and keeps missing months outstanding. It can return
 one invalid read decision for correction. If a tool was selected with
@@ -516,9 +518,9 @@ limits on thinking alone, not deadlines for the whole request.
 
 If thinking runs over that allowance, stalls until a timeout before visible
 output, or hits the generation limit, the worker discards the incomplete
-response and retries that model call once with thinking off. The rest of
-that specialist turn stays in fast mode. Existing observations and required
-checks survive the retry. No tool or action is replayed. The next turn
+response and retries that model call once with thinking off. Only that stage
+stays in fast mode for the turn. Later stages retain their thinking setting.
+Existing observations and required checks survive the retry. No tool or action is replayed. The next turn
 uses the configured preference again. A repeated stage in `/health` with
 `model_thinking_limit`, `model_timeout` or `model_output_limit` can indicate
 this recovery even when the final answer succeeded.
@@ -571,8 +573,11 @@ From the checkout with the worker environment loaded, run
 `python3 eval_ollama.py`. It uses your local Ollama model, temporary
 databases and synthetic service results. It sends no Telegram messages
 and requires no cluster or Google connection. It prints the answer,
-checks used, latency and pass criteria for each scenario. Review the
-answers alongside the scores. The finance cases include a broad spending
+checks used, latency and pass criteria for each scenario. Compare
+`AGENT_CONTEXT_SIZE=16384 python3 eval_ollama.py` and
+`AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py` on the same model host.
+Each case reports generation counts and context reductions when available.
+Review the answers alongside the scores. The finance cases include a broad spending
 question, a single-call category lookup, a narrower follow-up and a disputed
 payment without a saved target. They also test a dated transfer, a
 month-specific budget draft and a misspelled planning request.
@@ -1333,8 +1338,10 @@ when the server provides it. AGENT_MAX_TOKENS covers thinking and the
 visible answer together. The worker estimates input size before each
 specialist decision and explanation. It drops older exchanges and shortens
 the previous reply before trimming current rows. It preserves totals and
-marks omitted rows. Text reports
-stay intact when they fit. Oversized reports retain their beginning and
+marks omitted rows. Verification and composition use the same bounded
+evidence. If packing drops any reviewed detail, the worker marks the answer
+partial. Long specialist replies preserve both ends around a visible omission
+marker. Text reports stay intact when they fit. Oversized reports retain their beginning and
 end with a marker for the omitted section.
 
 Named specialist chat also uses `AGENT_CONTEXT_SIZE` and reserves its actual

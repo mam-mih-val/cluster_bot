@@ -66,6 +66,12 @@ EXHAUSTIVE = re.compile(r"\b(?:list|show|find|check|inspect)\s+(?:me\s+)?(?:all|
 COMPARISON = re.compile(r"\b(?:compar\w*|versus|vs|difference|сравн\w*|разниц\w*)\b", re.I)
 
 
+def bounded_reply(text):
+    if len(text) > 3200:
+        diagnostics.context_count("clipped_answers")
+    return excerpt(text, 3200)
+
+
 def comparison_months(question):
     """Explicit monthly comparisons only. Keep the year when specified."""
     periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
@@ -147,7 +153,10 @@ def compact(system, data, capacity):
             break
         key = max(pages, key=lambda k: cost(pages[k]["rows"]))
         page = pages[key]
-        evidence[key] = dict(page, rows=page["rows"][:-1],
+        # Retain the first and last records as long as both fit.
+        rows = page["rows"]
+        kept = rows[:-2] + rows[-1:] if len(rows) > 2 else rows[:1]
+        evidence[key] = dict(page, rows=kept,
                              omitted_rows=page.get("omitted_rows", 0) + 1)
     while cost(data) > budget:
         strings = {}
@@ -218,6 +227,9 @@ class Turn:
     supervisor: Supervisor | None = None
     usable: set = field(default_factory=set)
     planning_failed: bool = False
+    review_capacity: int | None = None
+    reviewed_input: dict | None = None
+    evidence_trimmed: bool = False
 
     def bind_read(self, name, description, handler):
         """Trusted code has resolved the complete question to one read-only query."""
@@ -384,33 +396,45 @@ class Turn:
             self.requirements.setdefault(check, {check})
         if len(set(checks) | {key}) > 1 and not self.actions:
             self.enable_review()
-        return key, text[:3200], args, final_read
+        return key, bounded_reply(text), args, final_read
 
-    def compose(self, ask, think, *, brief=False):
+    def answer_input(self, brief=False):
         # An exact query carries its own filters. Stale dialogue and a second
         # menu of possible reads can only broaden its scope.
         context = {"now": self.context.get("now")} if brief else current_context(self.context)
         evidence = {"question": self.question, "context": context,
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
+        return evidence
+
+    def compose(self, ask, think, *, brief=False):
+        evidence = dict(self.reviewed_input or self.answer_input(brief))
         if self.supervisor:
             evidence["goals"] = self.supervisor.goals
             if self.supervisor.coverage:
                 # Reuse the verifier's references, including gaps left by failed reads.
                 evidence["support"] = {
-                    goal: [self.supervisor.sources[ref] for ref in refs]
+                    goal: [self.supervisor.sources[ref] for ref in dict.fromkeys(refs)]
                     for goal, refs in self.supervisor.coverage.items()
                 }
             if self.supervisor.gap:
                 evidence["unresolved"] = self.supervisor.gap
-        text = ask(self.instructions + " " + (BRIEF if brief else ANSWER), evidence, False,
+        system = self.instructions + " " + (BRIEF if brief else ANSWER)
+        if self.reviewed_input is not None:
+            # A long unresolved gap must never silently evict verified evidence.
+            packed = compact(system, evidence, self.review_capacity)
+            if packed is None or packed["observations"] != evidence["observations"]:
+                diagnostics.issue("model_context_limit")
+                return ""
+            evidence = packed
+        text = ask(system, evidence, False,
                    think=think, stage="brief" if brief else "answer")
         if not text:
             return ""
         if not visible(text):
             diagnostics.issue("unsafe_answer")
             return ""
-        return text.strip()[:3200]
+        return bounded_reply(text.strip())
 
     def read_scope(self, key, args=None):
         """Follow an explicitly exhaustive read without asking the model for each page."""
@@ -464,6 +488,8 @@ class Turn:
                 failed = True
         if not self.actions and (failed or isinstance(value, dict) and value.get("next_page")):
             self.enable_review()
+        missing_months = self.required_months - self.covered_months
+        more_pages = False
         if failed:
             if key not in self.failures:
                 self.failures.append(key)
@@ -478,11 +504,19 @@ class Turn:
                 self.covered_pages.add((key, filters, value.get("page", args.get("page", 1))))
                 self.required_pages.add((key, filters, 1))
                 if value.get("next_page"):
-                    self.required_pages.add((key, filters, value["next_page"]))
+                    next_scope = (key, filters, value["next_page"])
+                    self.required_pages.add(next_scope)
+                    more_pages = next_scope not in self.covered_pages
             for month in observed_months(value):
                 self.covered_months.update((month, "*" + month[4:]))
         diagnostics.tool(key, start, "failed" if failed else "read")
         self.observations[label] = value
+        # Only validated forward progress on explicitly requested pages or
+        # months earns another read. Keep custom small limits and writes fixed.
+        month_progress = bool(missing_months & self.covered_months and missing_months - self.covered_months)
+        if (self.review and not self.actions and not failed and 6 <= self.limit < 12
+                and len(self.observations) == self.limit and (more_pages or month_progress)):
+            self.limit += 1
         self.attempted.add(key)
         if key in self.short_reports and key not in self.failures:
             summary = self.short_reports[key](value)
@@ -522,10 +556,51 @@ class Turn:
                                               self.context, sources)
             self.planning_failed = self.supervisor is None
 
+    def pack_review(self, system, data):
+        """Fit both prompts before verification, keeping raw observations for later reads."""
+        sources = data["sources"]
+        answer = self.answer_input()
+        # Reserve the largest distinct support list for each goal.
+        answer.update(goals=data["goals"], support=dict.fromkeys(data["goals"], list(sources.values())))
+        answer = compact(self.instructions + " " + ANSWER, answer, self.review_capacity)
+        if answer is None:
+            return None
+        answer.pop("support")
+        observations = answer["observations"]
+        verify = compact(system, dict(data, context=answer["context"],
+                                      observations={ref: observations[key] for ref, key in sources.items()}),
+                         self.review_capacity)
+        if verify is None:
+            return None
+        for ref, key in sources.items():
+            observations[key] = verify["observations"][ref]
+        answer["context"] = verify["context"]
+        self.reviewed_input = answer
+        self.evidence_trimmed = any(observations[key] != self.observations[key] for key in sources.values())
+        diagnostics.context_count("trimmed_reviews", int(self.evidence_trimmed))
+        diagnostics.context_count("omitted_rows", sum(
+            len(self.observations[key]["rows"]) - len(observations[key]["rows"])
+            for key in sources.values() if isinstance(observations[key], dict)
+            and isinstance(observations[key].get("rows"), list)))
+        diagnostics.context_count("dropped_exchanges", len(data["context"].get("recent_exchanges", []))
+                                  - len(verify["context"].get("recent_exchanges", [])))
+        return verify
+
     def reviewed_answer(self, ask, think):
         """None requests another read. A verdict never dispatches a tool."""
         review = self.supervisor
-        verdict, reason = review.verify(ask, think, self.observations, self.usable, self.failures)
+        self.reviewed_input = None
+        self.evidence_trimmed = False
+
+        def verify_request(system, data, schema, **options):
+            if self.review_capacity is not None:
+                data = self.pack_review(system, data)
+                if data is None:
+                    diagnostics.issue("model_context_limit")
+                    return None
+            return ask(system, data, schema, **options)
+
+        verdict, reason = review.verify(verify_request, think, self.observations, self.usable, self.failures)
         if verdict == "clarify" and visible(reason) and reason.endswith(("?", "？")):
             review.gap = reason
             return reason, "clarify"
@@ -546,6 +621,8 @@ class Turn:
         text = self.compose(ask, think)
         if not text:
             return self.incomplete("unavailable")
+        if self.evidence_trimmed:
+            return "Partial result. Some source details exceeded the context window. " + text, "partial"
         if complete:
             return text, "finish"
         return "Partial result. " + text, "partial"
