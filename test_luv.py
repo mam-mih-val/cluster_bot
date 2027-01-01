@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 
 from fastapi.testclient import TestClient
 
+import activity
 import agents
 import relay
 import worker
@@ -99,7 +100,21 @@ class Luv(unittest.TestCase):
     def test_one_revision_and_no_unapproved_draft(self):
         self.model.side_effect = ['{"agent":"Austin"}', lead("jobs"), "{}", finding(), judge(),
                                   "Rejected draft", ruling(score=25), "Better answer", ruling(score=90)]
-        reply = self.ask(1, "Hey Luv, check my queue")
+        previews = []
+        status = activity.Status(1)
+
+        def observe(*args):
+            status.record(*args)
+            previews.append(status.text())
+
+        with patch.object(activity, "reporting", return_value=activity.capture(observe)):
+            reply = self.ask(1, "Hey Luv, check my queue")
+        self.assertIn("Luv is reviewing your request.", previews[0])
+        self.assertIn("Austin is checking the cluster queue.", str(previews))
+        self.assertIn("Austin is revising", str(previews))
+        self.assertIn("Luv is checking Austin’s answer", previews[-1])
+        self.assertNotIn("Rejected draft", str(previews))
+        self.assertNotIn("private queue data", str(previews))
         self.assertEqual(reply, "Luv · Better answer")
         self.assertEqual(self.read.call_count, 1)
         self.assertIn("revise → approve", self.ask(2, "/trace"))

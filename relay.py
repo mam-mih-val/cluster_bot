@@ -50,6 +50,7 @@ def initialize():
         for name, kind in (
             ("attachment", "TEXT"),
             ("preview", "TEXT"),
+            ("streaming", "INTEGER DEFAULT 0"),
             ("mid", "INTEGER"),
             ("approval", "TEXT"),
             ("charge_id", "INTEGER"),
@@ -542,7 +543,7 @@ def next_delivery(con):
     # Give slow requests one editable acknowledgement. Never overwrite real
     # output or include the user's private prompt in a progress message.
     return con.execute("""SELECT id,reply,COALESCE(preview, CASE WHEN lease IS NULL
-        THEN 'Queued · waiting for the worker' ELSE 'Working on your request' END),mid
+        THEN 'Queued · waiting for the worker' ELSE 'Luv is reviewing your request.' END),mid
         FROM jobs WHERE reply IS NOT NULL OR preview IS NOT NULL
         OR (mid IS NULL AND queued<=?)
         ORDER BY reply IS NULL,preview IS NULL,id LIMIT 1""", (time.time() - 5,)).fetchone()
@@ -781,9 +782,8 @@ def claim(authorization, concurrent, running=None):
         if until > now:
             return {}
         lease = secrets.token_hex(16)
-        con.execute("""UPDATE jobs SET lease=?,until_ts=?,
-            preview=CASE WHEN mid IS NOT NULL AND lease IS NULL THEN 'Working on your request'
-                         ELSE preview END WHERE id=?""", (lease, now + 600, uid))
+        con.execute("""UPDATE jobs SET lease=?,until_ts=?,streaming=0,
+            preview=CASE WHEN mid IS NOT NULL THEN 'Luv is reviewing your request.' END WHERE id=?""", (lease, now + 600, uid))
         job = {"id": uid, "prompt": prompt, "lease": lease}
         if queued is not None:
             job["queue_seconds"] = max(0, now - queued)
@@ -841,14 +841,19 @@ async def heartbeat(authorization: str = Header("")):
     return {}
 
 
+class Preview(Result):
+    activity: bool = False
+
+
 @app.post("/progress")
-async def progress(item: Result, authorization: str = Header("")):
+async def progress(item: Preview, authorization: str = Header("")):
     authorize(authorization)
     with closing(db()) as con:
         changed = con.execute(
-            """UPDATE jobs SET preview=?,until_ts=?
-            WHERE id=? AND lease=? AND reply IS NULL""",
-            (item.reply, int(time.time()) + 600, item.id, item.lease),
+            # Once chat text or a batch count arrives, a delayed stage must never replace it.
+            """UPDATE jobs SET preview=?,until_ts=?,streaming=?
+            WHERE id=? AND lease=? AND reply IS NULL AND (streaming=0 OR ?=0)""",
+            (item.reply, int(time.time()) + 600, not item.activity, item.id, item.lease, item.activity),
         ).rowcount
         return {"accepted": bool(changed)}
 

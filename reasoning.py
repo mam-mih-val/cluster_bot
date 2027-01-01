@@ -13,6 +13,7 @@ import re
 import sqlite3
 import time
 
+import activity
 import delegation
 import investigation
 from investigation import comparison_months
@@ -1299,6 +1300,7 @@ class Turn:
                 raise InvalidDecision("No assignment for this source.")
             self.department.owners[label] = task.id
         self.refresh_options.clear()
+        activity.mark(self.supervisor_role, "read", key)
         start = time.monotonic()
         try:
             value = self.tools[key][1](**args)

@@ -585,7 +585,7 @@ class AgentRequests(unittest.TestCase):
             asyncio.run(relay.publish(call, 7, *row))
             self.assertIsNone(relay.next_delivery(db))
             job = asyncio.run(relay.poll("Bearer probe"))
-            self.assertIn("Working", relay.next_delivery(db)[2])
+            self.assertIn("Luv is reviewing", relay.next_delivery(db)[2])
             asyncio.run(relay.result(relay.Result(**job, reply="finished"), "Bearer probe"))
             asyncio.run(relay.publish(call, 7, *relay.next_delivery(db)))
             self.assertEqual(call.await_args.args[0], "editMessageText")

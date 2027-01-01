@@ -321,14 +321,18 @@ class TestBot(unittest.TestCase):
         self.send(1, "hi")
         job = self.client.post("/poll").json()
         call = AsyncMock(return_value={"message_id": 43})
+        status = dict(job, reply="Luv is reviewing your request.", activity=True)
+        self.assertTrue(self.client.post("/progress", json=status).json()["accepted"])
         for path, txt in [("/progress", "partial"), ("/result", "full")]:
             self.assertTrue(
                 self.client.post(path, json=dict(job, reply=txt)).json()["accepted"]
             )
+            self.assertFalse(self.client.post("/progress", json=status).json()["accepted"])
             with relay.closing(relay.db()) as con:
                 row = con.execute("SELECT id,reply,preview,mid FROM jobs").fetchone()
             asyncio.run(relay.publish(call, 7, *row))
         self.assertEqual(call.await_args_list[0].args, ("sendMessage",))
+        self.assertEqual(call.await_args_list[0].kwargs["text"], "partial ▍")
         self.assertEqual(call.await_args.args, ("editMessageText",))
         self.assertEqual(call.await_args.kwargs["message_id"], 43)
         self.assertEqual(call.await_args.kwargs["text"], "full")

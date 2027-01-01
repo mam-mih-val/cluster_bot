@@ -1629,9 +1629,23 @@ jobs. Use `/monitor list` to inspect watches. Sending `/monitor` starts a watch.
 The relay handles help, status, queue and cancel requests. The worker can
 run one additional short read, such as `/jobs` or `/flo status`, while a
 long request runs. It checks the next queued request only. Writes and
-approvals stay serialized. Slow requests get an editable acknowledgement
-after about five seconds. The relay stores previews during delivery.
-Telegram keeps its own messages. Slow-request logs show queue, routing,
+approvals stay serialized.
+
+### Live progress in Telegram
+
+Slow requests use a single editable message. After about three seconds
+of work, Luv shows who is handling the request and what they are checking.
+For example, you might see “Luv asked Lorry to investigate” followed by
+“Lorry is searching the ledger” and “Luv is checking Lorry’s answer
+against the evidence.” For a joint check, each specialist has a separate
+line. The final reply replaces the status in the same message.
+
+Updates follow actual work. Short stages can pass between updates, which
+are spaced at least 2.5 seconds apart. Queued requests still get a waiting
+message after about five seconds. Streaming chat and classification counts
+take priority over status updates. The stage labels contain no questions,
+record contents, drafts or private reasoning. They require no extra model
+calls. The relay stores previews during delivery. Telegram keeps its own messages. Slow-request logs show queue, routing,
 response and relay times without message text.
 
 Update both machines to enable this behavior, starting with the VPS relay.

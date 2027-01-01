@@ -8,6 +8,7 @@ import re
 import sqlite3
 
 import evidence
+import activity
 import delegation
 import luv
 from monitor import diagnostics
@@ -42,6 +43,8 @@ def fresh(facts):
 
 def collect(role, text, uid, read, focus="", *, audit_final=False, review=None):
     """A recheck never receives another role's results or model-supplied arguments."""
+    activity.mark(role, "recheck" if focus else "delegate")
+    outcome = "incomplete"
     try:
         reasoning.seconds_left()
         result = read(role, text, uid, focus=focus) if focus else read(role, text, uid)
@@ -70,10 +73,13 @@ def collect(role, text, uid, read, focus="", *, audit_final=False, review=None):
             score = result.get("score")
             if type(score) is int and 0 <= score <= 100:
                 review.score = score
+        outcome = "returned"
         return answer, dict(facts, answer=answer), request
     except (OSError, HTTPException, RuntimeError, ValueError, sqlite3.Error, KeyError, TypeError,
             reasoning.BudgetExpired):
         return "Specialist unavailable.", None, ""
+    finally:
+        activity.mark(role, outcome)
 
 
 PROMPT = (
@@ -130,6 +136,7 @@ def reconcile(text, reports, previous, ask, correction=None):
                 context={"rechecked": previous, "requested_periods_disjoint": mismatch})
     if correction:
         data["context"]["correction"] = correction
+    activity.mark("Luv", "revise" if correction else "team")
     raw = ask(PROMPT, data, schema, think=False, stage="team")
     try:
         result = json.loads(raw)
@@ -215,6 +222,7 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False, rev
                     data = dict(specialist="Luv", question=text, context={"rechecked": previous}, draft=value,
                                 observations=reports, required=list(reports))
                     choices = options(reports) if not previous else []
+                    activity.mark("Luv", "joint")
                     audit = delegation.audit(ask, data, list(reports), False, rechecks=choices)
                     ruling = audit.ruling
                     leader.decisions.append(ruling)

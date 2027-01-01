@@ -1,7 +1,7 @@
 """Opt-in local specialist services. The VPS retains the durable job queue."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import http.client
 from http.server import BaseHTTPRequestHandler
@@ -18,6 +18,7 @@ import threading
 import time
 
 from monitor import diagnostics
+import activity
 import delegation
 import personal
 import supervisor
@@ -275,13 +276,25 @@ class ReviewHandler(LocalHandler):
 
 
 class Handler(LocalHandler):
+    @contextmanager
+    def trace(self, uid, queue=0):
+        def record(role, stage, area):
+            self.server.activity = (uid, stage, area)
+
+        with diagnostics.trace(self.server.role, uid, queue), activity.capture(record):
+            try:
+                yield
+            finally:
+                self.server.activity = None
+
     def do_GET(self):
         if self.path == "/diagnostics":
             return self.respond(dict(diagnostics.snapshot(), busy=self.server.lock.locked(),
                                      storage=storage_status(self.server.role)))
         if self.path != "/health":
             return self.send_error(404)
-        self.respond({"agent": self.server.role, "busy": self.server.lock.locked()})
+        self.respond({"agent": self.server.role, "busy": self.server.lock.locked(),
+                      "activity": self.server.activity})
 
     def do_POST(self):
         try:
@@ -303,7 +316,7 @@ class Handler(LocalHandler):
                     return self.respond({"answer": "Busy. Try again shortly.", "verified": False})
                 token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
                 try:
-                    with diagnostics.trace(self.server.role, uid, 0):
+                    with self.trace(uid):
                         return self.respond(worker.consult(self.server.role, text, uid, focus=focus))
                 except reasoning.BudgetExpired:
                     return self.send_error(408)
@@ -323,7 +336,7 @@ class Handler(LocalHandler):
                 return self.send_error(400)
         except (TypeError, ValueError, KeyError):
             return self.send_error(400)
-        with self.server.lock, diagnostics.trace(self.server.role, job["id"], job.get("queue_seconds", 0)):
+        with self.server.lock, self.trace(job["id"], job.get("queue_seconds", 0)):
             ref = worker.process(job, original_prompt=original)
         if ref is not None:
             # The specialist already persisted the accepted checkpoint locally.
@@ -334,6 +347,7 @@ class Handler(LocalHandler):
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     def __init__(self, role):
         self.role = role
+        self.activity = None
         self.lock = threading.Lock()
         path = RUN / (role.lower() + ".sock")
         path.unlink(missing_ok=True)
@@ -401,7 +415,8 @@ def run(job, busy):
         worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
     else:
         with diagnostics.trace("Luv", job["id"], job.get("queue_seconds", 0)):
-            worker.process(job, dispatch=dispatch, read_specialist=read_specialist, health=report)
+            worker.process(job, dispatch=dispatch, read_specialist=read_specialist,
+                           health=report, remote_status=request)
 
 
 def coordinate():

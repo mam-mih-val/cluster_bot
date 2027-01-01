@@ -1,5 +1,6 @@
 """Exercise real specialist processes with isolated data and local stub inference."""
 from contextlib import closing
+import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -11,7 +12,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 import agents
@@ -126,6 +127,7 @@ class Split(unittest.TestCase):
     def test_real_processes(self):
         agents.migrate(self.root)
         started, resume = threading.Event(), threading.Event()
+        checking, finish_check = threading.Event(), threading.Event()
         client = self.client
         turns = []
         class Bridge(BaseHTTPRequestHandler):
@@ -152,6 +154,8 @@ class Split(unittest.TestCase):
                     if "page" in properties:
                         answer = {}
                     if "finding" in properties:
+                        if checking.is_set():
+                            finish_check.wait(15)
                         answer = dict(finding="Checked.", uncertainty="", citations=["R1"])
                     if "ruling" in properties:
                         data = json.loads(payload["messages"][1]["content"])
@@ -213,6 +217,7 @@ class Split(unittest.TestCase):
         specialists = [start(role) for role in ("Jane", "Austin", "Lorry")]
         coordinator = start("Luv")
         self.addCleanup(resume.set)
+        self.addCleanup(finish_check.set)
         def reply(uid):
             for _ in range(100):
                 with closing(relay.db()) as db:
@@ -274,9 +279,27 @@ class Split(unittest.TestCase):
         self.assertIn("Luv · ready", reply(13))
         self.send(14, "/trace 12")
         self.assertIn("recheck Jane:timing", reply(14))
+        checking.set()
         self.send(15, "Luv, what are my housing costs?")
-        self.assertTrue(reply(15).startswith("Luv · "))
-        self.assertIn("100.00", reply(15))
+        telegram = AsyncMock(return_value={"message_id": 500})
+        with closing(relay.db()) as db:
+            for _ in range(90):
+                row = db.execute("SELECT id,reply,preview,mid FROM jobs WHERE id=15").fetchone()
+                if row[2] and "ledger" in row[2]:
+                    break
+                time.sleep(.1)
+            self.assertEqual(row[2], "Luv asked Lorry to investigate.\n"
+                             "Lorry’s assistant is reviewing the results from the ledger.")
+            asyncio.run(relay.publish(telegram, 7, *row))
+            finish_check.set()
+            final = reply(15)
+            self.assertTrue(final.startswith("Luv · "))
+            self.assertIn("100.00", final)
+            row = db.execute("SELECT id,reply,preview,mid FROM jobs WHERE id=15").fetchone()
+            asyncio.run(relay.publish(telegram, 7, *row))
+        self.assertEqual([c.args[0] for c in telegram.await_args_list], ["sendMessage", "editMessageText"])
+        self.assertEqual(telegram.await_args.kwargs["message_id"], 500)
+        self.assertEqual(telegram.await_args.kwargs["text"], final)
         self.send(16, "/scores Lorry")
         self.assertIn("model 90/100", reply(16))
         for turn in turns:

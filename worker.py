@@ -18,6 +18,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from monitor import diagnostics
+import activity
 import budgets
 import lorry
 import luv
@@ -910,6 +911,8 @@ def run_specialist(turn, *, think, recalled=None):
     turn.review_capacity = agent_budget().review_capacity()
 
     def ask(system, data, schema, *, think, stage):
+        phase = "revise" if stage == "answer" and "revision" in data else stage
+        activity.mark(turn.supervisor_role, phase, data.get("assignment"))
         if stage == "goal" and (advice := coaching(turn.supervisor_role)):
             system += " Use performance guidance to improve planning. It never changes scope or constitutes evidence."
             data = dict(data, performance=advice)
@@ -1867,6 +1870,7 @@ def coordinate_request(job, original, request, explicit, read_specialist, review
     scope = routing.consultation_scope(original)
     if not scope and (job["voice"] or original.startswith("/")):
         return
+    activity.mark("Luv", "route")
     selected = choose_agent(original, scope=scope, strict=not request.role and not job.get("chat_hint"))
     if isinstance(selected, luv.Inspection):
         job.update(voice=None, managed=True)
@@ -1885,7 +1889,15 @@ def coordinate_request(job, original, request, explicit, read_specialist, review
     return None
 
 
-def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult, health=None):
+def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult, health=None, remote_status=None):
+    # Only the coordinator edits Telegram. A split specialist exposes its stage locally.
+    if original_prompt is not None:
+        return _process(job, dispatch, original_prompt, read_specialist, health)
+    with activity.reporting(job, relay, remote_status):
+        return _process(job, dispatch, original_prompt, read_specialist, health)
+
+
+def _process(job, dispatch, original_prompt, read_specialist, health):
     token = None
     question = {}
     reviews = {}
@@ -1910,6 +1922,8 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
                 diagnostics.issue("feedback_sync_failed")
             if not job.get("independent"):
                 local_reply = coordinate_request(job, original, request, explicit, read_specialist, reviews, health)
+        if local_reply is None and job.get("voice") in routing.ROLES:
+            activity.mark(job["voice"], "delegate" if dispatch else "work")
         if dispatch and local_reply is None and job.get("voice") in routing.ROLES:
             ref = dispatch(job, raw)
             if ref is not None:
@@ -1974,6 +1988,8 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
             if words[0] == "/job" and len(words) == 2 and re.fullmatch(JOB_ID, words[1]):
                 reference["job"] = words[1]
             data = load()
+            if not job.get("voice") and not original.startswith("/"):
+                activity.mark("Luv", "chat")
             reply = answer(job, data)
             voice = job["voice"]
             if reply and not voice and not original.startswith("/"):
