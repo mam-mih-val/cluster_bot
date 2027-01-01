@@ -690,6 +690,50 @@ permission to write or open Gmail. Mention mail explicitly in a new request
 when needed. Use `/clear` to remove these records or `HISTORY_MESSAGES=0`
 to disable investigation memory. The database updates automatically.
 
+#### Persistent specialist memory
+
+Persistent memory starts **off** for each specialist. Update the VPS relay
+and worker together, starting with the relay. Send these commands in the
+owner's private chat. Replace Austin with Jane or Lorry as needed.
+
+| Command | Effect |
+| --- | --- |
+| `/memory Austin on` | Enable saving and recall for Austin. |
+| `/memory Austin prefer Show runtime in minutes` | Save an explicit preference. |
+| `/memory Austin list` | Inspect status, dates, entry IDs and text. Use `list 2` for the next five entries. |
+| `/memory Austin search merge quota` | Show up to five matching entries. |
+| `/memory Austin correct 12 The scratch volume is shared` | Replace entry 12 with an owner correction. The old text leaves the archive. |
+| `/memory Austin forget 12` | Delete one entry belonging to Austin. |
+| `/memory Austin off` | Pause saving and recall. You can still inspect and erase entries. |
+| `/memory Austin clear` | Delete Austin's persistent entries and switch his memory off. |
+
+The worker saves up to 100 complete, reviewed investigations per enabled
+specialist after relay acceptance. Each contains a UTC date, the first 200
+characters of the request, 240 of the answer and up to 80 of the tool names.
+These excerpts may include sensitive information. They expire after 30
+days. Expired records are excluded immediately and removed on a subsequent
+write or memory command. Preferences and corrections are explicit owner
+notes, up to 12 per role and 180 characters each. Correcting an investigation
+turns it into a note that stays until deleted. The model cannot save notes.
+
+A supervised lookup can use up to two relevant earlier investigations and
+four notes to plan fresh checks. Search uses a temporary SQLite FTS5 index
+with a word-matching fallback. Answers can use notes for preferences.
+The verifier gets no archive entries. Historical matches cannot satisfy a
+required read. The worker drops saved hints before removing current evidence
+to fit the context window. Joint consultations, pre-authorized actions,
+general chat and fixed command responses do not use this archive.
+
+The archive is plain text inside `history.state.db` on the worker PC.
+Memory commands and replies pass through the VPS and Telegram. Deleting an
+entry leaves separate recent chat and 30-minute follow-up records intact.
+Use `/clear` to remove all persistent entries, turn off all three archives
+and clear the usual conversation state. Lorry's separate finance dialogue
+has its own controls. `Lorry, forget me` and `/lorry reset` also clear and
+disable Lorry's archive. Setting `HISTORY_MESSAGES=0` suspends archive
+saving and recall without erasing existing entries. The controls do not
+remove Telegram messages or backup copies.
+
 #### Reply to a pending question
 
 The relay remembers one delivered question per agent for 30 minutes, even
@@ -1320,7 +1364,7 @@ jobs. Use `/monitor list` to inspect watches. Sending `/monitor` starts a watch.
 | `/model` | Check the local model list. |
 | `/mode fast` or `/mode think` | Set the response mode for general chat. This overrides `THINKING` and survives a restart. |
 | `/stats` | Show tools and Ollama times for the last successful answer. Times exclude Telegram delays. |
-| `/memory` or `/clear` | Check or clear local chat history. Clearing keeps the response mode and statistics. |
+| `/memory` or `/clear` | Inspect local chat history and specialist memory controls. Clearing deletes and disables all persistent specialist memories and keeps the response mode and statistics. |
 
 The relay handles help, status, queue and cancel requests. The worker can
 run one additional short read, such as `/jobs` or `/flo status`, while a

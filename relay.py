@@ -226,7 +226,7 @@ Custom files and scripts
 /ollama · service and loaded model
 /mode fast|think · general chat
 /stats · last response timing
-/memory · inspect chat history
+/memory · chat history and specialist memory controls
 /clear · clear chat history""",
 }
 
@@ -334,7 +334,7 @@ def follow_up(con, owner, msg, prompt, hints):
                               (owner, agent)).fetchone()
     else:
         pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND active=1", (owner,)).fetchone()
-    if prompt in ("/memory", "/status"):
+    if prompt in ("/memory", "/status") or prompt.startswith("/memory "):
         return prompt
     con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
     if personal.is_book_reset(prompt) or prompt.split(" ", 1)[0] in {
@@ -433,6 +433,9 @@ def ingest(update, owner):
                 if prompt != "/job" and not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
                     answer = "Use /job 12345 or /job 12345_7."
                 elif count >= 25:
+                    answer = "Queue full. Try later."
+            elif prompt.startswith("/memory "):
+                if count >= 25:
                     answer = "Queue full. Try later."
             elif routing.SLASH.match(prompt) or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
                 "/projects",
@@ -704,6 +707,8 @@ def claim(authorization, concurrent, running=None):
             if not running.busy or len(running.leases) > 3:
                 return {}
             while rows and rows[0][2] > now:
+                if rows[0][1].startswith(("/memory ", "/clear")):
+                    return {}
                 key = rows.pop(0)[0]
                 if not con.execute("SELECT 1 FROM jobs WHERE id=? AND lease=?",
                                    (key, running.leases.get(key))).fetchone():
@@ -714,7 +719,7 @@ def claim(authorization, concurrent, running=None):
             # Never skip a queued write or a continuation. Only overlap the
             # immediately following independent read with a leased request.
             if (len(rows) < 2 or rows[0][2] <= now or not routing.fast_read(rows[1][1])
-                    or rows[0][1].startswith(("/approve ", "/reject ", "/clear"))):
+                    or rows[0][1].startswith(("/approve ", "/reject ", "/clear", "/memory "))):
                 return {}
         if not rows:
             return {}

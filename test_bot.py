@@ -275,6 +275,20 @@ class TestBot(unittest.TestCase):
         self.send(2, "tomorrow at 14:00")
         self.assertEqual(self.client.post("/poll").json()["prompt"], "/schedule 8 preview tomorrow 14:00")
 
+    def test_specialist_memory_is_literal_and_preserves_pending_question(self):
+        with relay.closing(relay.db()) as con, con:
+            con.execute("INSERT INTO questions VALUES(7,'Jane','/schedule 8',42,?,1)",
+                        (int(relay.time.time()) + 1800,))
+        self.send(1, "/memory Jane on", user=8)
+        self.assertEqual(self.client.post("/poll").json(), {})
+        self.send(2, "/memory Jane prefer Use UTC")
+        job = self.client.post("/poll").json()
+        self.assertEqual(job["prompt"], "/memory Jane prefer Use UTC")
+        self.assertFalse(job.get("chat_hint"))
+        self.client.post("/result", json=dict(job, reply="ok"))
+        self.send(3, "tomorrow at 14:00")
+        self.assertEqual(self.client.post("/poll").json()["prompt"], "/schedule 8 preview tomorrow 14:00")
+
     def test_scoped_chat_history(self):
         data = {"pairs": [["private", "general"]], "think": False}
         with patch.object(worker, "generate", return_value=("Which date?", {"calls": []})) as generate:
