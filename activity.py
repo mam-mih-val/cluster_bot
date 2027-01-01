@@ -32,7 +32,6 @@ STAGES = {
     "assistant": "{role}’s assistant is reviewing the results from {source}.",
     "verify": "{role} is checking whether the findings cover your question.",
     "answer": "{role} is drafting an answer.",
-    "brief": "{role} is summarizing the findings.",
     "revise": "{role} is revising the answer after review.",
     "final": "Luv is checking {role}’s answer against the evidence.",
     "recheck": "Luv asked {role} to double-check a finding.",

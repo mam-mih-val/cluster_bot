@@ -41,7 +41,7 @@ class AustinReads(unittest.TestCase):
         question = "Why did the ncx-flo build fail?"
         self.assertEqual(worker.route_voice("Austin, " + question), (None, "Austin, " + question))
         turn = self.turn(question)
-        self.assertFalse(turn.initial)
+        self.assertFalse(turn.attempted)
         self.assertIn("build_log", turn.tools)
         self.assertNotIn("current_flo", turn.context)
         self.assertFalse(turn.review)
@@ -96,7 +96,7 @@ class AustinReads(unittest.TestCase):
     def test_no_ambient_or_cross_project_log_access(self):
         for request in ("Why did job 42 fail?", "Do not investigate the ncx-flo build failure",
                         "Why did ../ncx-flo build fail?", "Explain build log for ncx-flo; id"):
-            self.assertFalse(self.turn(request).initial)
+            self.assertFalse(self.turn(request).attempted)
         self.log.write_text("arbitrary local log")
         with patch.object(production.subprocess, "run") as run:
             for filename, project in ((None, "ncx-flo"), ("../secret", "ncx-flo"), (self.log.name, "other")):

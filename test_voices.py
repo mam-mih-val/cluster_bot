@@ -1,4 +1,5 @@
 import unittest
+from contextlib import ExitStack
 import json
 import tempfile
 from pathlib import Path
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 import worker
 import relay
 import production
-from test_delegation import scripted
+from test_delegation import lead, scripted
 
 
 class IsolatedWorker(unittest.TestCase):
@@ -152,13 +153,49 @@ class Voices(IsolatedWorker):
             worker.process(dict(id=1,lease="x",prompt="Jane, just check my tasks"))
             self.assertEqual(set(model.call_args_list[2].args[1]["sources"]), {"tasks"})
 
+    def test_specialist_plan_alone_selects_reads_for_the_same_question(self):
+        # Vary the plan, holding the owner's exact words and permissions constant.
+        for role, text, choices in [
+            ("Austin", "Austin, please check my jobs.", ("jobs", "n_jobs")),
+            ("Jane", "Jane, check my calendar today.", ("today", "calendar")),
+            ("Lorry", "Lorry, please check the budget.", ("budget", "plan")),
+        ]:
+            for choice in (*choices, "clarify", "invalid"):
+                with self.subTest(role=role, choice=choice), ExitStack() as stack:
+                    model = stack.enter_context(patch.object(worker, "personal_model"))
+                    model.return_value = '{"access":"calendar"}'
+                    turn = worker.prepare_turn(role, worker.intake.Request(text), 1, {}, stack)
+                    reads = []
+                    for name, (desc, _) in turn.tools.items():
+                        def read(tool=name, **inputs):
+                            reads.append(tool)
+                            return "Checked."
+                        turn.tools[name] = (desc, read)
+                    decide = scripted(choice, role=role, answer="Checked.")
+
+                    def respond(system, data, schema, **options):
+                        if options["stage"] == "goal":
+                            self.assertFalse(reads)
+                            self.assertEqual(data["question"], text)
+                            self.assertTrue(set(choices) <= data["sources"].keys())
+                            if choice == "clarify":
+                                return lead(intent="clarify")
+                            if choice == "invalid":
+                                return lead("/clear")
+                        return decide(system, data, schema, **options)
+
+                    model.side_effect = respond
+                    _, status = worker.run_specialist(turn, think=False)
+                    self.assertEqual(reads, [choice] if choice in choices else [])
+                    self.assertEqual(status, "finish" if choice in choices else "clarify")
+
     def test_lorry_tool_selection(self):
         with (patch.object(worker, "personal_model", side_effect=scripted("accounts",role="Lorry")),
-              patch.object(worker.personal, "accountant", return_value="ledger accounts") as handle,
+              patch.object(worker.personal, "account_list", return_value="ledger accounts") as handle,
               patch.object(worker.secretary, "handle", side_effect=AssertionError("Jane received finance request")),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Lorry, which ledgers are on file?"})
-            self.assertEqual(handle.call_args.args[1], ["/accounts"])
+            handle.assert_called_once()
             self.assertEqual(send.call_args.args[1]["reply"], "Luv · ledger accounts")
 
     def test_named_chat_budgets_the_actual_generation_limit(self):

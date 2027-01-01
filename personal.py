@@ -1265,6 +1265,13 @@ def reclassify(con, scan=None):
     return f"Reclassified {changed} purchases across all accounts. {report}".rstrip()
 
 
+def account_list(con):
+    rows = con.execute("""SELECT currency,account,min(day),max(day),count(*) FROM entries
+        GROUP BY currency,account ORDER BY currency,account""")
+    return "\n".join(f"{c} · {a} · {start} to {end} · {n} entries"
+                     for c,a,start,end,n in rows)[:3800] or "No accounts yet. Send /lorry to import a statement."
+
+
 def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None, follow=None):
     cmd, *parts = args
     if cmd in ("/classify", "/category") and len(parts) >= 2:
@@ -1356,10 +1363,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None, follow=No
         lines.append("Review /entries. Use /transfer ID ID to match a pair or /category ID CATEGORY to correct an entry.")
         return "\n".join(lines)
     if cmd == "/accounts" and not parts:
-        rows = con.execute("""SELECT currency,account,min(day),max(day),count(*) FROM entries
-            GROUP BY currency,account ORDER BY currency,account""")
-        return "\n".join(f"{c} · {a} · {start} to {end} · {n} entries"
-                         for c,a,start,end,n in rows)[:3800] or "No accounts yet. Send /lorry to import a statement."
+        return account_list(con)
     if cmd == "/transfer" and len(parts) == 1 and parts[0].isdigit():
         return lorry.transfer_detail(con, parts[0])
     if cmd == "/transfer" and len(parts) == 2 and all(x.isdigit() for x in parts):
@@ -1464,18 +1468,6 @@ def scan_vendors(job, con, scope, relay, ask, on_issue=None):
         return ask(prompt, items, schema, think=False, strict=True)
 
     return providers.scan(con, classify, progress, scope, on_issue=on_issue)
-
-
-def read_finance(con, cmd, job_id, ask):
-    if cmd == "rent_history":
-        return planning.rent_history(con)
-    if cmd == "plan":
-        return planning.handle(con, planning.Request("show"))
-    if cmd == "/classify":
-        return lorry.classification_help(con)
-    if cmd == "budget":
-        return lorry.budget_report(con, job_id)
-    return accountant(con, cmd.split(), lambda: {})
 
 
 def finance_request(con, job, original, reference, question, personal_model, relay, on_issue):

@@ -79,7 +79,7 @@ class JaneMail(unittest.TestCase):
                 self.assertEqual("mail_review" in turn.tools, "mail" in allowed)
                 self.assertEqual("calendar" in turn.tools, "calendar" in allowed)
                 self.assertEqual("tasks" in turn.tools, "tasks" in allowed)
-                self.assertFalse(turn.initial)
+                self.assertFalse(turn.attempted)
         self.read.assert_not_called()
 
     def test_contradictory_title_and_approving_reviewer_cannot_confirm_cancellation(self):

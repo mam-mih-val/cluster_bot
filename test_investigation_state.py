@@ -127,7 +127,7 @@ class InvestigationState(unittest.TestCase):
         self.assertGreater(page["omitted_rows"], 0)
 
     def test_deadline_during_page_one_stops_reads_and_fallback(self):
-        turn = Turn("List all jobs", "", initial=["jobs"], fallback=["other"])
+        turn = Turn("List all jobs", "")
         with patch.object(reasoning, "time") as clock, patch.object(worker, "AGENT_TURN_SECONDS", 5):
             clock.monotonic.return_value = 0
             def slow():
@@ -136,11 +136,11 @@ class InvestigationState(unittest.TestCase):
             turn.register("jobs", "Jobs", slow, page={"type": "integer", "minimum": 1, "maximum": 100})
             other = Mock()
             turn.register("other", "Other", other)
-            with patch.object(worker, "personal_model") as model, diagnostics.trace("Austin", 5):
+            with patch.object(worker, "personal_model", side_effect=[decision("jobs"), "{}"]) as model, diagnostics.trace("Austin", 5):
                 result, status = worker.run_specialist(turn, think=True)
             self.assertEqual(status, "partial")
             self.assertIn("Time limit", result)
-            model.assert_not_called()
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["select", "bind"])
             other.assert_not_called()
             self.assertEqual(turn.attempted, {"jobs"})
         self.assertIsNone(reasoning.deadline.get())

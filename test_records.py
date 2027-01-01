@@ -151,7 +151,8 @@ class Records(unittest.TestCase):
         refs = [f"R{i}" for i in range(1, 7)]
         draft = "45 tasks and 30 calendar events."
         ask = Mock(side_effect=[plan(GOAL, "tasks", "calendar", intent="count", pages=False),
-                                select("tasks"), select("calendar"), finding(*refs[:3]), finding(*refs[3:]),
+                                select("tasks"), "{}", select("calendar"), "{}",
+                                finding(*refs[:3]), finding(*refs[3:]),
                                 judge(*refs), draft, ruling(*refs)])
         text, status = turn.run(ask, think=False)
         self.assertEqual((text, status), (draft, "finish"))

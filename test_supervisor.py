@@ -152,10 +152,9 @@ class Supervision(unittest.TestCase):
         proposal.assert_not_called()
         turn = self.turn()
         turn.actions["save"] = ("Prebound action", Mock(return_value="Receipt"))
-        turn.initial = ["queue"]
-        ask = Mock(return_value=decision("save"))
+        ask = Mock(side_effect=[decision("queue"), decision("save")])
         self.assertEqual(turn.run(ask, think=True), ("Receipt", "finish"))
-        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["select"])
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["select", "select"])
 
 
 class SharedEvidence(unittest.TestCase):

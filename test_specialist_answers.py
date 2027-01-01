@@ -143,13 +143,13 @@ class Answers(unittest.TestCase):
         self.assertIn("Calls · goal", health)
         self.assertNotIn("1,500", health)
 
-    def test_brief_deadline_includes_startup_and_never_sends_late_text(self):
+    def test_answer_deadline_includes_startup_and_never_sends_late_text(self):
         with patch.object(worker, "time", wraps=worker.time) as clock:
-            clock.monotonic.side_effect = [0, 29, 31]
+            clock.monotonic.side_effect = [0, 359, 361]
             self.ollama.return_value = final("late answer")
             with diagnostics.trace("Lorry", 2):
                 result = worker.model_request("Report", {"context": {}, "observations": {}}, False,
-                                              think=False, stage="brief")
+                                              think=False, stage="answer")
         self.assertEqual(result, "")
         self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
 

@@ -24,7 +24,7 @@ class JaneScope(unittest.TestCase):
     def turn(self, question, **fields):
         turn = reasoning.Turn(question, "")
         with patch.object(worker, "personal_model", return_value=json.dumps(fields or {"access":"tasks"})):
-            worker.jane_tools(turn, self.db, 1, {})
+            worker.jane_tools(turn, self.db, {})
         return turn
 
     def seed(self, n):
@@ -102,7 +102,7 @@ class JaneScope(unittest.TestCase):
         consultation = reasoning.Turn("Jane and Austin, check my tasks and Slurm", "",
                                       context={"consultation": True})
         with patch.object(worker, "personal_model", return_value='{"access":"tasks"}'):
-            worker.jane_tools(consultation, self.db, 2, {})
+            worker.jane_tools(consultation, self.db, {})
         self.assertEqual(set(consultation.tools), {"tasks"})
 
     def test_scope_fails_closed_without_literal_grant_or_with_extra_filters(self):

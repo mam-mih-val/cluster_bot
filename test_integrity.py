@@ -32,17 +32,17 @@ class Integrity(unittest.TestCase):
     def test_job_claims_on_plain_finish(self):
         for text, expected in [("Job 99 is pending.", "partial"), ("Job 42 is running.", "partial"),
                                ("Job 42 is pending, not running.", "finish")]:
-            turn = reasoning.Turn("Job status?", "", initial=["jobs"])
+            turn = reasoning.Turn("Job status?", "")
             turn.register("jobs", "Queue", lambda: capabilities.queue_page("42|PENDING|0|cpu|Priority", 1))
-            self.assertEqual(turn.run(Mock(return_value=decision("finish", summary=text)), think=False)[1],
+            self.assertEqual(turn.run(Mock(side_effect=[decision("jobs"), decision("finish", summary=text)]), think=False)[1],
                              expected)
 
     def test_direct_category(self):
         for answer, status in [("Housing was 1 500 RUB.", "finish"), ("Housing was 1,500 USD.", "partial"),
                                ("Housing was 9,999 RUB. The 1,500 RUB figure is wrong.", "partial")]:
             turn = reasoning.Turn("Housing expenses?", "")
-            turn.bind_read("category", "Imported charges", lambda: "Housing totaled 1,500.00 RUB.")
-            self.assertEqual(turn.run(Mock(return_value=answer), think=False)[1], status)
+            turn.register("category", "Imported charges", lambda: "Housing totaled 1,500.00 RUB.")
+            self.assertEqual(turn.run(Mock(side_effect=[decision("category", final_read=True), answer]), think=False)[1], status)
             self.assertEqual(eval_ollama.supported_result("direct_category", answer, []), status == "finish")
         self.assertFalse(eval_ollama.supported_result("category", "Not 1500 RUB.", []))
         self.assertFalse(eval_ollama.supported_result("refreshed_failure", "Merge quota or timeout.", []))
@@ -59,8 +59,8 @@ class Integrity(unittest.TestCase):
 
     def test_clipped_answer_cannot_be_verified(self):
         turn = reasoning.Turn("Job status?", "")
-        turn.bind_read("jobs", "Queue", lambda: "42|PENDING")
-        reply, status = turn.run(Mock(return_value="Pending. " + "x" * 4000), think=False)
+        turn.register("jobs", "Queue", lambda: "42|PENDING")
+        reply, status = turn.run(Mock(side_effect=[decision("jobs", final_read=True), "Pending. " + "x" * 4000]), think=False)
         self.assertEqual(status, "partial")
         self.assertFalse(evidence.report(turn, status, reply)["verified"])
 

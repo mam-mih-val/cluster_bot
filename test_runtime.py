@@ -143,6 +143,23 @@ class Runtime(unittest.TestCase):
             for value in ("gas", "2026-01", "private", "pump"):
                 self.assertNotIn(value, health)
 
+    def test_budget_read_binds_currency_and_history_without_forecast_or_commands(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES(?, 'USD', 'card', 'Fuel', -1234, 'gas')""", (self.last.isoformat(),))
+        with (patch.object(worker.lorry, "monthly", side_effect=AssertionError("Unrequested forecast")),
+              patch.object(personal, "accountant", side_effect=AssertionError("Command dispatch"))):
+            reply = self.request("Lorry, check my USD budget with one month of history.",
+                                 *reviewed("budget", "Checked the budget.", '{"currency":"USD","months":1}'))
+        self.assertIn("Checked the budget", reply)
+        report = self.model.call_args.args[1]["observations"]["R1"]
+        self.assertIn("USD", report)
+        self.assertIn("1 recorded", report)
+        self.assertIn("12.34", report)
+        self.assertNotIn("RUB", report)
+        self.assertEqual(self.model.call_args_list[1].args[1]["assignment"], "budget")
+
     def test_january_budget_and_housing_confirmation(self):
         with patch.object(planning, "date", wraps=date) as clock:
             clock.today.return_value = date(2027, 1, 1)
@@ -443,12 +460,12 @@ class Runtime(unittest.TestCase):
 
     def test_direct_answer_cannot_skip_checks_or_hide_failures(self):
         turn = reasoning.Turn("Check both", "")
-        turn.bind_read("one", "First", lambda: "first")
+        turn.register("one", "First", lambda: "first")
         turn.register("two", "Second", lambda: "second")
         turn.requirements["both"] = {"two"}
-        self.model.side_effect = [decision("two", final_read=True), "Checked both."]
+        self.model.side_effect = [decision("one"), decision("two", final_read=True), "Checked both."]
         self.assertEqual(turn.run(self.model, think=True), ("Checked both.", "finish"))
-        self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list], ["select", "answer"])
+        self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list], ["select", "select", "answer"])
         self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"one", "two"})
 
         turn = reasoning.Turn("Check one", "")

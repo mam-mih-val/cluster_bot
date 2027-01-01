@@ -93,7 +93,7 @@ class Luv(unittest.TestCase):
         self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
         text = "Lorry, which accounts are on file?"
         self.model.side_effect = scripted("accounts", role="Lorry", answer="Checked the accounts.")
-        with patch.object(worker.personal, "accountant", return_value="Account list"):
+        with patch.object(worker.personal, "account_list", return_value="Account list"):
             self.assertEqual(self.ask(1, text), "Luv · Checked the accounts.")
         route, goal = self.model.call_args_list[:2]
         self.assertEqual(route.kwargs["stage"], "route")

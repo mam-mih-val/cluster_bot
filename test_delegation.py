@@ -106,7 +106,7 @@ class Departments(unittest.TestCase):
                 self.assertEqual([c.kwargs["stage"] for c in calls], [
                     "goal", "select", "select", "assistant", "assistant", "verify", "answer", "final"])
                 self.assertNotIn("draft", calls[0].args[1]["sources"])
-                self.assertEqual(list(calls[1].args[1]["tools"]), [first])
+                self.assertEqual(list(calls[1].args[1]["tools"]), [first, second])
                 self.assertEqual(list(calls[2].args[1]["tools"]), [second])
                 for pos, tool, ref, raw in [(3, first, "R1", "First evidence"), (4, second, "R2", "Second evidence")]:
                     data = calls[pos].args[1]
@@ -236,15 +236,14 @@ class Departments(unittest.TestCase):
         turn = self.turn()
         turn.review = False
         turn.question = "Lookup"
-        turn.bind_read("jobs", "Queue", lambda: "Pending.")
-        ask = Mock(side_effect=["Pending.", ruling()])
+        turn.register("jobs", "Queue", lambda: "Pending.")
+        ask = Mock(side_effect=[lookup("jobs", final_read=True), "Pending.", ruling()])
         self.assertEqual(turn.run(ask, think=False), ("Pending.", "finish"))
-        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["brief", "final"])
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["select", "answer", "final"])
         turn = self.turn()
-        turn.initial = ["check"]
         turn.register("check", "Read", lambda: "Checked")
         turn.actions["save"] = ("Bound action", lambda: "Receipt")
-        ask = Mock(return_value='{"tool":"save"}')
+        ask = Mock(side_effect=['{"tool":"check"}', '{"tool":"save"}'])
         self.assertEqual(turn.run(ask, think=False), ("Receipt", "finish"))
-        ask.assert_called_once()
-        self.assertEqual(ask.call_args.kwargs["stage"], "select")
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["select", "select"])
+        self.assertNotIn("save", ask.call_args_list[0].args[1]["tools"])

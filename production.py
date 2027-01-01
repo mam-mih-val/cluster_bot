@@ -752,15 +752,23 @@ def inspect_project(ssh, root):
     )
 
 
-def project_command(words, host, ssh, plan=None):
+def list_projects():
     projects = profiles()
+    return ("Projects: " + ", ".join(sorted(projects))
+            if projects else "No projects. Use /addproject NAME /absolute/path.")[:3800]
+
+
+def project_status(name, host, ssh):
+    profile = settings(profiles(), name, host, "")
+    result = query(ssh, profile, "gitstatus", "")
+    return result[:500] if result else "No preview available. Check SSH."
+
+
+def project_command(words, host, ssh, plan=None):
     action = words[0][1:]
     if action == "projects":
-        return (
-            "Projects: " + ", ".join(sorted(projects))
-            if projects
-            else "No projects. Use /addproject NAME /absolute/path."
-        )[:3800], None
+        return list_projects(), None
+    projects = profiles()
     adding = action == "addproject"
     if len(words) != (3 if adding else 2) or not re.fullmatch(NAME, words[1]):
         return "Use /" + action + " NAME" + (" /absolute/path" if adding else ""), None
@@ -895,6 +903,8 @@ def handle(prompt, host, ssh):
             script, out = words[2:]
             if not script.endswith(".sh"):
                 return "Choose one .sh filename from batch/.", None
+    if action == "gitstatus" and not plan:
+        return project_status(name, host, ssh), None
     projects = profiles()
     p = settings(projects, name, host, script)
     if action == "build":
@@ -924,8 +934,6 @@ def handle(prompt, host, ssh):
     preview = query(ssh, p, action, out)
     if not preview:
         return "No preview available. Check SSH.", None
-    if action == "gitstatus":
-        return preview[:500], None
     snapshot, *directives = preview.splitlines()
     if len(preview) > 1700 or not re.fullmatch(
         r"[A-Za-z0-9_./-]+ [0-9a-f]{40,64} [0-9a-f]{40,64}"

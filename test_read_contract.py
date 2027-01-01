@@ -144,7 +144,7 @@ class ReadContract(unittest.TestCase):
             text = f"Why was {name} spending high in January 2022?"
             with ExitStack() as stack:
                 turn = worker.prepare_turn("Lorry", worker.intake.Request(text), 1, {}, stack)
-                self.assertFalse(turn.initial)
+                self.assertFalse(turn.attempted)
                 self.assertIn("2022-01", turn.tools["trace"][1](category="gas", month="2022-01"))
                 self.assertIn("15.00", turn.tools["category_summary"][1](category="gas", month="2022-01")["category_detail"])
 
@@ -193,7 +193,7 @@ class ReadContract(unittest.TestCase):
                 self.model.return_value = grant
                 turn = worker.prepare_turn("Jane", worker.intake.Request(text), 1, {}, stack)
                 self.assertNotIn("today", turn.tools)
-                self.assertFalse(turn.initial)
+                self.assertFalse(turn.attempted)
                 self.assertEqual(turn.parameters["calendar"]["start"]["enum"], ["2030-01-01"])
                 self.assertEqual(turn.context["mail_filters"]["sender"], "Sam")
                 with self.assertRaises(reasoning.InvalidDecision):

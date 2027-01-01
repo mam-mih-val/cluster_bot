@@ -40,11 +40,11 @@ class SemanticScope(unittest.TestCase):
                 self.assertEqual(ask.call_args_list[2].args[1]["required_citations"], [["R1"], ["R2"]])
                 self.assertIn("scope", ask.call_args_list[0].args[2]["required"])
 
-    def test_preloaded_page_is_not_replayed_or_silently_accepted(self):
-        turn = reasoning.Turn("Top to bottom", "", initial=["jobs"])
+    def test_later_scope_extends_a_selected_read_without_replaying_it(self):
+        turn = reasoning.Turn("Top to bottom", "")
         jobs = Mock(side_effect=lambda page=1: dict(rows=[page], page=page, next_page=2 if page == 1 else None))
         turn.register("jobs", "Queue", jobs, page=PAGE)
-        ask = Mock(side_effect=[decision("finish", summary="Just one.", scope=scope(step("jobs", pages=True))),
+        ask = Mock(side_effect=[decision("jobs"), decision("finish", summary="Just one.", scope=scope(step("jobs", pages=True))),
                                 "Both rows."])
         self.assertEqual(turn.run(ask, think=False), ("Both rows.", "finish"))
         self.assertEqual([c.kwargs for c in jobs.call_args_list], [{}, {"page": 2}])
@@ -66,7 +66,7 @@ class SemanticScope(unittest.TestCase):
         self.assertEqual(evidence.checkpoint(turn, status, reply)["read_scope"], plan)
 
     def test_failed_parent_blocks_selection_and_fallback(self):
-        turn = reasoning.Turn("What held it up?", "", fallback=["job"])
+        turn = reasoning.Turn("What held it up?", "")
         child = Mock()
         turn.register("jobs", "Queue", lambda: reasoning.Unavailable("No connection"))
         turn.register("job", "Detail", child)

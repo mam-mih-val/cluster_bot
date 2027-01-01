@@ -890,7 +890,7 @@ def remember(con, question, reply):
         con.execute("DELETE FROM finance_chat WHERE id NOT IN (SELECT id FROM finance_chat ORDER BY id DESC LIMIT 8)")
 
 
-def budget_report(con, job, currency="", limit=6, *, chart_request=False):
+def budget_report(con, job, currency="", limit=6, *, chart_request=False, include_forecast=True):
     import planning
     now = date.today().isoformat()[:7]
     currencies = planning.currencies(con)
@@ -965,6 +965,6 @@ def budget_report(con, job, currency="", limit=6, *, chart_request=False):
     lines.append("Partial statements can skew averages. Use /needs transport flexible to adjust preferences.")
     if chart_request:
         lines.append(chart(job, cur, months, spending, totals) if spent else "No expenses to plot.")
-    else:
+    elif include_forecast:
         lines.append(monthly(con, cur, now, limit))
     return "\n".join(lines)

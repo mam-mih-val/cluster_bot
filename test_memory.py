@@ -153,13 +153,13 @@ class Memory(unittest.TestCase):
 
     def test_consultation_and_action_exclude_private_memory(self):
         for action in (True, False):
-            turn = reasoning.Turn("Check", "", initial=["jobs"])
+            turn = reasoning.Turn("Check", "")
             turn.register("jobs", "Jobs", lambda: "ok")
             if action:
                 turn.actions["write"] = ("Write", Mock())
             else:
                 turn.context["consultation"] = True
-            self.model.side_effect = ['{"tool":"finish"}', 'Checked.']
+            self.model.side_effect = ['{"tool":"jobs"}', '{"tool":"finish"}', 'Checked.']
             worker.run_specialist(turn, think=False, recalled={"owner_notes": ["confidential"]})
             self.assertNotIn("confidential", str(self.model.call_args_list))
 

@@ -60,10 +60,6 @@ def add_tools(turn, con):
                   month=capabilities.MONTH)
     if not cur:
         fields["currency"] = dict(type="string", enum=selected, required=True)
-    for name, callback in (("forecast", lambda currency=cur: lorry.monthly(con, currency, anchor)),
-                           ("recurring", lambda currency=cur: lorry.review(con, currency) or "No unclear recurring charges.")):
-        turn.register(name, turn.tools[name][0], callback, **({"currency": fields["currency"]} if not cur else {}))
-
     def breakdown(category, month=anchor, currency=cur):
         return {"month": month, "currency": currency, "category": category,
                 "category_detail": lorry.category_report(con, category, None, currency, month, concise=True),
@@ -75,9 +71,7 @@ def add_tools(turn, con):
     turn.register("category_summary", "One category vs prior average and household total for the requested month.",
                   breakdown, **fields)
     turn.short_reports["category_summary"] = brief_category
-    turn.register("trace", "Compare labels and amounts including transfers over seven months ending in month.",
+    turn.register("trace", "Investigate missing charges by label and amount, including transfers, over seven months ending in month.",
                   lambda category, month=anchor, currency=cur: trace(con, currency, category, month), **fields)
-    turn.selection_guidance += (" For missing or low costs compare category_summary and trace. "
-                                "Use the requested month, or this month if unspecified.")
     turn.instructions += (" Cite IDs for candidates. Similar amounts alone do not prove a match. "
                           "Missing imports are possible.")

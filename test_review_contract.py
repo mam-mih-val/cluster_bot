@@ -47,8 +47,8 @@ class ReviewContract(unittest.TestCase):
 
     def test_single_approval_is_not_a_team_handoff(self):
         case = turn("Austin", "Check queue")
-        case.bind_read("jobs", "Queue", lambda: "42|PENDING")
-        text, status = case.run(Mock(side_effect=["Job 42 is pending.", ruling()]), think=False)
+        case.register("jobs", "Queue", lambda: "42|PENDING")
+        text, status = case.run(Mock(side_effect=[lookup("jobs", final_read=True), "Job 42 is pending.", ruling()]), think=False)
         result = evidence.report(case, status, text)
         self.assertEqual(status, "finish")
         self.assertTrue(result["evidence"]["answer_checked"])

@@ -229,7 +229,7 @@ the same coordinator and reviewer run inside `ornith.service`.
    This stops the worker, installs the local modules and unit template, and runs
    the migration before starting the coordinator and three specialists.
 3. Send `/agents`, then check `/accounts` and `/tasks` against your records.
-   Send `/briefing` or “Give me a morning briefing” for the Slurm job count,
+   Send `/briefing` for the Slurm job count,
    open tasks and spending forecast. Each specialist contributes a separate
    read-only section. A failed or busy specialist can be omitted with a status.
 4. For diagnostics use `journalctl --user -u ornith-agent@Lorry.service -n 50`.
@@ -254,7 +254,7 @@ When Ollama supplies its internal timings, the Ollama line separates model
 loading, prompt processing and generation and shows generated tokens per
 second. Timings from calls that overlap are cumulative.
 For the latest request, the Calls line gives the duration of each routing,
-selection, assistant, verification, brief, answer, final review or team call,
+access, selection, assistant, verification, answer, final review or team call,
 including calls that timed out. Assistant reports and Final review show
 counts for the latest request, without report or draft text. Completed
 calls also show Ollama's prompt tokens, requested context size and generated tokens.
@@ -537,9 +537,21 @@ offering Gmail. Missing or invalid scope stops the lookup. This check
 depends on the model interpreting permission correctly. For an exact
 task or calendar read, use `/tasks` or `/agenda`.
 
-The specialist's lead model sets goals and chooses the tools, assignments,
-dependencies, comparison dimensions and pagination. The worker validates
-the plan and binds the model's arguments to registered handlers.
+Luv delegates the original question. Each specialist sees the authorized
+tools, their descriptions and supported inputs. The specialist's model
+sets goals and chooses tools, assignments, dependencies, comparison
+dimensions and pagination. Registering a tool never runs it. An invalid
+or missing decision cannot launch a default lookup.
+
+For “Lorry, please check the budget”, Lorry can choose `budget` for
+income, spending and historical averages, `plan` for saved targets
+versus actuals, or `forecast` for projected bills. The model can choose
+several tools or ask for clarification. The budget tool accepts a currency
+and 1 to 24 recorded months of history. The direct `/budget` command
+keeps its combined report including the forecast.
+
+Specialists call read functions directly. The worker validates each
+tool choice and its arguments before accessing the requested records.
 For example, “Austin, show my jobs and check my quota” can produce two
 assignments. The worker checks the entire plan before running either
 lookup. Conversation history, saved references and available currency
@@ -1681,7 +1693,9 @@ only the Ollama image does not configure the worker.
 | Lead evidence review | 2,048 | 4,096 | `AGENT_VERIFY_TOKENS` |
 | Reviewed answer | 3,072 | 4,096 | `AGENT_ANSWER_TOKENS` |
 | Final verifier | 1,536 | 3,072 | `AGENT_FINAL_TOKENS` |
-| Route, brief answer, team synthesis | 128, 256, 3,072 | 128, 256, 3,072 | `AGENT_ROUTE_TOKENS`, `AGENT_BRIEF_TOKENS`, `AGENT_TEAM_TOKENS` |
+| Route | 128 | 128 | `AGENT_ROUTE_TOKENS` |
+| Access check or preview inputs | 384 | 512 | `AGENT_ACCESS_TOKENS` |
+| Team synthesis | 3,072 | 3,072 | `AGENT_TEAM_TOKENS` |
 
 With automatic settings the targets scale linearly between 16K and 32K.
 Outside that range the nearest column applies. Positive integer overrides
