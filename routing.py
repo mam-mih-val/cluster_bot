@@ -191,11 +191,11 @@ def mail_allowed(text):
 
 def consultation_scope(text):
     """Bound joint reads to sources the owner named in this message."""
-    if text.startswith("/") or NEGATIVE.search(phrase(text)) or len(text) > 2000:
+    if text.startswith("/") or len(text) > 2000 or denied(text):
         return ()
     sources = {
-        "Austin": r"slurm|my (?:cluster|jobs|queue)",
-        "Jane": r"my (?:calendar|agenda|meetings|tasks|inbox|gmail)",
+        "Austin": r"slurm|my (?:cluster|jobs|queue|production run|flo run)",
+        "Jane": r"my (?:calendar|agenda|meetings?|presentation|tasks|inbox|gmail)",
         "Lorry": r"my (?:spending|budget|expenses|ledger|transactions|rent)",
     }
     roles = tuple(role for role, scope in sources.items()

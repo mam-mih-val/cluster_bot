@@ -269,12 +269,14 @@ class Runtime(unittest.TestCase):
             read.assert_called_with("job", "11_9")
             self.assertEqual(self.model.call_args_list[1].args[1]["observations"]["jobs"]["next_page"], 2)
 
+    @patch.object(worker, "TEAM_PARALLEL", False)
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
         review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))
         self.request("Jane and Lorry, check my tasks and my spending", '{"agent":"team"}',
                      '{"goals":["Check tasks"]}', decision("tasks"), decision("finish"), review, "No tasks.",
                      '{"goals":["Check spending"]}', decision("spending_overview"), decision("finish"),
-                     review, "One debit.", decision("finish", "Both checked."))
+                     review, "One debit.", json.dumps(dict(decision="combine", follow_up="none",
+                         citations={"Jane": ["R1"], "Lorry": ["R1"]}, summary="Both checked.")))
         roles = []
         for call in self.model.call_args_list[1:-1]:
             data = call.args[1]
@@ -284,6 +286,8 @@ class Runtime(unittest.TestCase):
                 roles.append(data["specialist"])
                 self.assertEqual(list(data["sources"].values()), ["tasks" if roles == ["Jane"] else "spending_overview"])
         self.assertEqual(roles, ["Jane", "Lorry"])
+        self.assertEqual(self.model.call_args.kwargs["stage"], "team")
+        self.assertEqual(self.send.call_args.args[1]["reply"], "Both checked.")
         reports = self.model.call_args.args[1]["observations"]
         self.assertEqual(set(reports), {"Jane", "Lorry"})
         self.assertEqual(reports["Lorry"]["sources"]["R1"]["tool"], "spending_overview")

@@ -226,10 +226,12 @@ and time in model calls. Each process also reports mean queue, elapsed,
 model time and model call count for its last 50 completed requests or
 fewer since restart. Ornith reports mean time waiting for the specialist.
 That interval includes the specialist’s work and its local socket round trip.
+Parallel consultations add up the time across branches, so total specialist
+or model time can exceed the elapsed time for a joint request.
 Do not add it to specialist elapsed time. Both services see the same relay
 queue wait. Model timing belongs to the process running the call.
 For the latest request, the Calls line gives the duration of each routing,
-selection, brief or answer call, including calls that timed out. Completed
+selection, verification, brief, answer or team call, including calls that timed out. Completed
 calls also show Ollama's prompt tokens, requested context size and generated tokens.
 Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
@@ -527,8 +529,9 @@ full investigation loop.
 
 The read-only specialist loop has a shared time budget of 360 seconds by
 default. Set `AGENT_TURN_SECONDS` in the worker environment to adjust it.
-This clock starts when the specialist reasoning loop begins. Routing,
-preparation and other specialists have separate timing. In the final 60
+For a single specialist this clock starts when its reasoning loop begins.
+For joint checks, the branches, recheck and synthesis share one budget
+starting after routing. In the final 60
 seconds new calls use fast mode. In the final 30 seconds the reviewer skips
 optional corrective rounds. At expiry the worker discards late model output,
 stops new reads and returns available reports marked incomplete. Checks
@@ -586,6 +589,41 @@ checks in short-lived context for follow-ups. It rechecks the source for facts.
   is incomplete, inconsistent or unavailable, each role gets space in the
   reply and Ornith skips synthesis. Joint consultations do not create or
   replace a specialist's private investigation.
+
+#### Joint checks and follow-ups
+
+Try “Jane and Austin, can my production run finish before my presentation?”
+Jane can check the calendar and Austin can inspect the cluster. A queue
+snapshot alone may leave the finishing time unknown. Ask for mail explicitly
+to include a Gmail review.
+
+By default, independent specialists start in parallel in both worker modes.
+Each gets its own read-only turn. The model server may still queue requests.
+If concurrent calls strain GPU memory or trigger timeouts, set
+`TEAM_PARALLEL=false` in the worker environment and restart the worker.
+This runs the same checks sequentially. Update all worker modules together
+so the coordinator and specialist services use matching report formats.
+
+Ornith accepts reports tied to the requested role, job and check. A
+specialist can request a peer check, or Ornith can request one when
+reconciling results. A joint request gets **one extra consultation total**.
+The recipient gets the owner's original question and a fixed focus on
+timing, coverage, current status or financial totals. No peer answers,
+free-form model instructions or proposed commands go to that specialist.
+The new report replaces the earlier one. A recheck cannot delegate again.
+
+The coordinator treats reports older than five minutes from consultation
+start as stale. This is an age limit on the lookup, not a guarantee of
+fresh upstream data. If possible it uses the extra consultation to refresh
+a stale report. It skips new follow-ups in the last 30 seconds of the
+shared `AGENT_TURN_SECONDS` budget. Blocking reads may run longer.
+
+The final review checks dates, scope, units and disagreements. Python
+checks each role's citations and rejects disjoint date ranges for explicit
+same-day or same-month requests when comparable ranges are available.
+The model judges other semantic conflicts. When checks remain unresolved,
+Ornith returns labeled results in role order, flags incomplete findings and
+withholds expired answers. Only the coordinator sends a Telegram reply.
 
 The worker validates each call against the selected tool's fields. It
 keeps SQL, shell commands and approval tokens out of model control.

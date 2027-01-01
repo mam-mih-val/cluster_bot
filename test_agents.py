@@ -147,12 +147,18 @@ class Split(unittest.TestCase):
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "agent" in payload.get("format", {}).get("properties", {}):
                         answer = dict(agent="team")
-                    if "tool" in payload.get("format", {}).get("properties", {}):
+                    if "decision" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
-                        if set(data["observations"]) == {"Jane", "Lorry"}:
-                            answer = dict(tool="finish", summary="Both sources checked.")
-                        elif data["context"].get("consultation"):
+                        repeat = not data["context"]["rechecked"]
+                        answer = dict(decision="recheck" if repeat else "combine",
+                                      follow_up="Jane:timing" if repeat else "none",
+                                      citations={"Jane": ["R1"], "Lorry": ["R1"]},
+                                      summary="" if repeat else "Both sources checked.")
+                    if "tool" in properties:
+                        data = json.loads(payload["messages"][1]["content"])
+                        turns.append(data)
+                        if data["context"].get("consultation"):
                             if data["observations"]:
                                 answer = dict(tool="finish", summary="Checked my source.")
                             else:
@@ -239,7 +245,12 @@ class Split(unittest.TestCase):
         self.assertIn("Both sources checked.", reply(12))
         self.assertEqual(set(turns[-1]["observations"]), {"Jane", "Lorry"})
         self.assertNotIn("Dentist", str(turns[-1]))
-        self.assertNotIn("propose_target", turns[-2]["tools"])
+        self.assertEqual(turns[-1]["context"]["rechecked"], "Jane:timing")
+        self.assertEqual(turns[-2]["context"]["follow_up"], "timing")
+        self.assertNotIn("Lorry", turns[-2]["observations"])
+        for turn in turns:
+            if turn["context"].get("consultation"):
+                self.assertNotIn("propose_target", turn["tools"])
         with closing(sqlite3.connect(self.root / "agents/lorry.db")) as db:
             self.assertEqual(db.execute("SELECT category,cents,recurring FROM spending_plans").fetchall(),
                              [("housing", 3400000, 1)])

@@ -75,6 +75,7 @@ class Supervisor:
     assessments: dict = field(default_factory=dict)
     conflicts: list = field(default_factory=list)
     required_sources: list = field(default_factory=list)
+    peer_check: str = ""
 
     def state(self):
         """Only validated citations from this turn can change a hypothesis's status."""
@@ -148,10 +149,18 @@ class Supervisor:
                                           for group in self.required_sources]
         if self.conflicts:
             data["conflicts"] = self.conflicts
-        reply = request(ask, VERIFY, data, schema, think, "verify")
+        self.peer_check = ""
+        prompt = VERIFY
+        peers = self.context.get("peer_options", [])
+        if peers:
+            schema["properties"]["peer_check"] = {"type": "string", "enum": ["none", *peers]}
+            prompt += (" Your verdict covers only your part. Set peer_check to none unless another "
+                       "requested specialist needs to recheck one specific aspect before synthesis.")
+        reply = request(ask, prompt, data, schema, think, "verify")
         if reply:
             verdict, coverage, reason = reply["verdict"], reply["coverage"], reply["reason"]
-            if (verdict in VERDICTS and short(reason) and isinstance(coverage, dict)
+            peer = reply.get("peer_check", "none")
+            if (peer in ("none", *peers) and verdict in VERDICTS and short(reason) and isinstance(coverage, dict)
                     and coverage.keys() == self.goals.keys()
                     and all(isinstance(ids, list) and len(ids) <= len(evidence)
                             and all(isinstance(i, str) and i in evidence for i in ids)
@@ -167,6 +176,8 @@ class Supervisor:
                 elif verdict == "complete" and self.hypotheses and not any(
                         h["status"] == "supported" for h in self.assessments.values()):
                     verdict, reason = "continue", "No proposed cause has supporting evidence."
+                if verdict == "complete" and peer != "none":
+                    self.peer_check = peer
                 self.verdict = verdict
                 self.coverage = coverage
                 diagnostics.review(verdict)

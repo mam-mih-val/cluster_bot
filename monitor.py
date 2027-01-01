@@ -263,6 +263,33 @@ class RequestMetrics:
             print("Request", " ".join(f"{k}={v}" for k, v in record.items() if v != ""), flush=True)
 
     @contextmanager
+    def parallel_branch(self):
+        """Keep concurrent inference stages distinct and merge safe counters on completion."""
+        parent = self.active.get()
+        if parent is None:
+            yield
+            return
+        child = dict(calls=0, model_ms=0, specialist_ms=0, issue="")
+        token = self.active.set(child)
+        with self.lock:
+            self.inflight[id(child)] = self.inflight[id(parent)]
+        try:
+            yield
+        finally:
+            self.active.reset(token)
+            with self.lock:
+                self.inflight.pop(id(child))
+                for key in ("calls", "model_ms", "specialist_ms"):
+                    parent[key] += child[key]
+                for key in ("checks", "stages", "generations", "verdicts"):
+                    if key in child:
+                        parent.setdefault(key, []).extend(child[key])
+                for key, count in child.get("context_counts", {}).items():
+                    self.context_count(key, count)
+                if child["issue"]:
+                    self.issue(child["issue"])
+
+    @contextmanager
     def specialist(self):
         start = time.monotonic()
         try:

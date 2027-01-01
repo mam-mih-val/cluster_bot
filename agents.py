@@ -6,6 +6,7 @@ import fcntl
 import http.client
 from http.server import BaseHTTPRequestHandler
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -19,6 +20,8 @@ import time
 from monitor import diagnostics
 import personal
 import production
+import reasoning
+import teamwork
 import routing
 import secretary
 import worker
@@ -82,7 +85,10 @@ class LocalConnection(http.client.HTTPConnection):
 def request(role, payload=None, *, detailed=False):
     if role not in routing.ROLES:
         raise ValueError("Unknown specialist")
-    with closing(LocalConnection(role.lower(), timeout=1 if payload is None else 30 if "briefing" in payload else 900)) as conn:
+    timeout = 1 if payload is None else 30 if "briefing" in payload else 900
+    if payload and "consultation" in payload:
+        timeout = min(timeout, reasoning.seconds_left())
+    with closing(LocalConnection(role.lower(), timeout=timeout)) as conn:
         if payload is None:
             conn.request("GET", "/diagnostics" if detailed else "/health")
         else:
@@ -204,15 +210,24 @@ class Handler(BaseHTTPRequestHandler):
             payload = json.loads(self.rfile.read(size))
             if "consultation" in payload:
                 text, uid = payload["consultation"], payload["id"]
-                if (not isinstance(text, str) or not isinstance(uid, int)
+                focus = payload.get("focus", "")
+                end = payload.get("deadline", time.monotonic() + worker.AGENT_TURN_SECONDS)
+                if (not isinstance(text, str) or type(uid) is not int
+                        or set(payload) - {"consultation", "id", "focus", "deadline"}
+                        or type(end) not in (int, float) or not 0 < end < math.inf
+                        or focus not in ("", *teamwork.PURPOSES[self.server.role])
                         or self.server.role not in routing.consultation_scope(text)):
                     return self.send_error(400)
                 if not self.server.lock.acquire(blocking=False):
                     return self.respond({"answer": "Busy. Try again shortly.", "verified": False})
+                token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
                 try:
                     with diagnostics.trace(self.server.role, uid, 0):
-                        return self.respond(worker.consult(self.server.role, text, uid))
+                        return self.respond(worker.consult(self.server.role, text, uid, focus=focus))
+                except reasoning.BudgetExpired:
+                    return self.send_error(408)
                 finally:
+                    reasoning.deadline.reset(token)
                     self.server.lock.release()
             if payload == {"briefing": True}:
                 if not self.server.lock.acquire(blocking=False):
@@ -291,9 +306,10 @@ def run(job, busy):
             diagnostics.issue("specialist_unavailable")
             raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc
 
-    def read_specialist(role, text, uid):
+    def read_specialist(role, text, uid, *, focus=""):
         with diagnostics.specialist():
-            return request(role, {"consultation": text, "id": uid})
+            return request(role, {"consultation": text, "id": uid, "focus": focus,
+                                  "deadline": reasoning.deadline.get()})
 
     prompt = routing.phrase(job["prompt"])
     if query := routing.diagnostics_request(job["prompt"]):

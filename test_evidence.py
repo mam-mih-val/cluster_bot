@@ -123,11 +123,11 @@ class Handoff(unittest.TestCase):
 
     def test_invalid_citations_do_not_reach_synthesis_and_each_role_gets_space(self):
         def read(role, text, uid):
-            return dict(verified=True, answer=role * 900, evidence=dict(
+            return dict(role=role, job_id=uid, focus="", verified=True, answer=role * 900, evidence=dict(
                 status="finish", sources={"R1": {"tool": "tasks"}}, outstanding=[], failed=[],
                 goals={"G1": "Check"}, coverage={"G1": ["R99"]}, verdict="complete"))
         with patch.object(worker, "personal_model") as ask:
-            text = worker.collaborate(["Jane", "Lorry", "Austin"], "Question", 1, read)
+            text = worker.collaborate(["Jane", "Lorry", "Austin"], "Jane, Lorry and Austin, check my tasks, spending and jobs", 1, read)
             ask.assert_not_called()
         self.assertLessEqual(len(text), 4000)
         for role in ("Jane", "Lorry", "Austin"):
