@@ -56,6 +56,8 @@ def initialize():
             ("charge_id", "INTEGER"),
             ("follow", "TEXT"),
             ("chat_hint", "TEXT"),
+            ("reply_mid", "INTEGER"),
+            ("request_owner", "INTEGER"),
             ("queued", "INTEGER"),
             ("rateable", "INTEGER DEFAULT 0"),
         ):
@@ -111,10 +113,12 @@ def statement_message(con, owner, prompt, document, count):
         con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
         return None
 
-    # Require uppercase currency in free text so ordinary chat cannot select a ledger.
-    details = r"([A-Z]{3})\s+([A-Za-z0-9_-]{1,32})"
-    undo = re.fullmatch(r"/undostatement\s+" + details, prompt)
-    start = undo or re.fullmatch(r"(?i:/lorry|/statement)(?:\s+" + details + ")?", prompt)
+    if not document and not prompt.startswith("/"):
+        return None
+
+    details = r"([A-Z]{3}) ([A-Za-z0-9_-]{1,32})"
+    undo = re.fullmatch(r"/undostatement " + details, prompt)
+    start = undo or re.fullmatch(r"(?:/lorry|/statement)(?: " + details + ")?", prompt)
     if not document and start:
         ledger = " ".join(start.groups()) if start[1] else None
         if undo:
@@ -130,12 +134,12 @@ def statement_message(con, owner, prompt, document, count):
 
     if document:
         caption = prompt
-        explicit = re.fullmatch(r"/statement\s+" + details, caption, re.I | re.ASCII)
+        explicit = re.fullmatch(r"/statement " + details, caption)
         if explicit:
             ledger = f"{explicit[1].upper()} {explicit[2]}"
         elif waiting and not caption:
             if waiting[1]:
-                return "Finish the previous import first. Reply RUB checking or /cancel.", "", None
+                return "Finish the previous import first. Reply /account RUB checking or /cancel.", "", None
             ledger = waiting[0]
         else:
             return "Send /lorry first, then attach the file without a caption.", "", None
@@ -148,18 +152,12 @@ def statement_message(con, owner, prompt, document, count):
                 return "Queue full. Try again shortly.", "", None
             con.execute("UPDATE statement_wait SET file=?,expires=? WHERE owner=?", (file_id, now+600, owner))
             return None, "/statement", file_id
-    elif waiting and waiting[1] and not prompt.startswith("/"):
-        # A pending upload should only take an actual ledger selection.
-        if (routing.luv_text(prompt) is not None or routing.fast_read(prompt) or routing.address(prompt)[0]
-                or not re.match(r"^(?:[Nn]ew )?[A-Z]{3}\s+", prompt)):
-            return None
-        # Normalize multi-word replies only while waiting for a ledger.
-        choice = "new" if prompt.lower().startswith("new ") else "existing"
-        words = prompt.split()[1:] if choice == "new" else prompt.split()
-        ledger = words[0] + " " + "-".join(words[1:])
-        if not re.fullmatch(details, ledger):
-            return "Reply RUB checking for an existing account or new RUB savings. Or /cancel.", "", None
-        ledger, file_id = ledger + " " + choice, waiting[1]
+    elif prompt.startswith("/account "):
+        if not waiting or not waiting[1] or not routing.valid_command(prompt):
+            return "Start an import with /lorry, then choose /account [new] CURRENCY NAME.", "", None
+        words = prompt.split()[1:]
+        choice = "new" if len(words) == 3 else "existing"
+        ledger, file_id = " ".join([*words[-2:], choice]), waiting[1]
     else:
         return None
     if count >= 25:
@@ -264,116 +262,29 @@ def direct_command(prompt):
     return SHORTCUTS.get(prompt, prompt)
 
 
-def charge_answer(prompt, entry):
-    """Only unambiguous statements can set an account-wide rule."""
-    text = " ".join(prompt.casefold().replace("’", "'").split()).rstrip(".!")
-    text = re.sub(r"^(?:hey[, ]+)?/?lorry[,!: ]+", "", text)
-    text = re.sub(r"^(?:please )?(?:(?:mark|classify|count|treat) (?:it|that|these|them) as |"
-                  r"(?:it|this|that)(?:'s| is| was) |(?:they|those|these) (?:are|were) )?(?:an? )?", "", text)
-    text = re.sub(r",? please$", "", text)
-    if re.fullmatch(r"(?:(?:internal|bank|money) )?transfers?(?: between (?:my|my own) accounts)?|"
-                    r"i (?:transferred|moved) (?:it|money) between my accounts|"
-                    r"(?:это )?перевод(?:ы)?(?: между своими счетами)?", text):
-        text = "transfer"
-    match = re.fullmatch(r"(public transport|[a-z]+)(?:[, ]+(bill|essential|flexible))?", text)
-    if match and match[1] in personal.lorry.CHARGE_CATEGORIES | {"rent", "subscription"}:
-        return f"/classify {entry} {match[1]} {match[2] or ''}".strip()
-
-
-def contextual_answer(prompt, entry):
-    direct = charge_answer(prompt, entry)
-    if direct:
-        return direct
-    # Leave commands, changes of topic and other agents alone.
-    if re.match(r"(?i)^(?:/lorry\s+|(?:hey[, ]+)?lorry[,!: ]+)?(?:that|this|those|these|it|"
-                r"they|i paid|i sent|i send|i moved|i transferred|это|я перевел|я перевёл)\b", prompt):
-        return f"/classify {entry} explain {prompt}"
-    return prompt
-
-
-def continue_question(agent, kind, text):
-    # Only explicit, validated values can complete a command. Model questions are chat only.
-    if agent == "Lorry":
-        if kind.isdigit():
-            return contextual_answer(text, kind)
-        if kind == "/forecast" and re.fullmatch("[a-zA-Z]{3}", text):
-            return "/forecast " + text.upper()
-    if agent == "Jane":
-        if kind == "/schedule" and re.fullmatch(r"#?[0-9]{1,18}", text):
-            return "/schedule " + text.lstrip("#") + " preview"
-        if re.fullmatch(r"/schedule [0-9]{1,18}", kind) and re.fullmatch(
-                r"(?:\d{4}-\d\d-\d\d|today|tomorrow)(?: at)? \d\d:\d\d", text, re.I):
-            return kind + " preview " + text.lower().replace(" at ", " ")
-    if agent == "Austin":
-        name = r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,79}"
-        if kind == "/job" and re.fullmatch(r"#?[0-9]{1,18}(?:_[0-9]{1,10})?", text):
-            return "/job " + text.lstrip("#")
-        if kind in ("/pull", "/build", "/buildlog", "/gitstatus", "/scripts") and re.fullmatch(name, text):
-            return kind + " " + text
-        if kind == "/flo auto" and re.fullmatch(rf"{name} {name}", text):
-            return "/flo " + text + " auto"
-        if re.fullmatch(rf"/flo {name} auto", kind) and re.fullmatch(name, text):
-            if text.lower() in ("yes", "no", "stop", "cancel", "approve", "reject"):
-                return None
-            return kind[:-5] + " " + text + " auto"
-        if kind == "/flo" and re.fullmatch(rf"{name} {name}", text):
-            return kind + " " + text
-        if re.fullmatch(rf"/flo {name} {name}", kind) and text.lower() in (
-                "status", "resume", "auto", "fill", "calibrate", "correlations", "merge", "report"):
-            return kind + " " + text.lower()
-
-
-def follow_up(con, owner, msg, prompt, hints):
-    now = int(time.time())
-    con.execute("DELETE FROM questions WHERE expires<=?", (now,))
+def pending_hint(con, owner, msg, prompt):
+    """Pass trusted conversation metadata to Luv without interpreting the owner's text."""
+    con.execute("DELETE FROM questions WHERE expires<=?", (time.time(),))
     if prompt in ("/cancel", "/clear"):
         con.execute("UPDATE jobs SET charge_id=NULL,follow=NULL,chat_hint=NULL")
         con.execute("DELETE FROM questions WHERE owner=?", (owner,))
         con.execute("DELETE FROM charge_wait WHERE owner=?", (owner,))
-        return prompt
-    agent, text = routing.address(prompt)
-    original = msg.get("reply_to_message")
-    pending = None
-    if original:
-        sender = original.get("from", {})
-        bot_id = os.environ.get("BOT_TOKEN", "").split(":")[0]
-        if sender.get("is_bot") and str(sender.get("id")) == bot_id:
-            pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND mid=?",
-                                  (owner, original.get("message_id"))).fetchone()
-            question = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY (?:TYPE )?", original.get("text", ""))
-            if not pending and question:
-                pending = ("Lorry", question[1])
-    elif agent:
-        pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND agent=?",
-                              (owner, agent)).fetchone()
+    if prompt.startswith("/") or msg.get("document"):
+        if not routing.valid_command(prompt):
+            return
+        if prompt.partition(" ")[0] in {"/category", "/classify", "/transfer", "/statement", "/clearaccount"} or personal.is_book_reset(prompt):
+            con.execute("DELETE FROM questions WHERE owner=? AND agent='Lorry'", (owner,))
+        if prompt.startswith("/schedule "):
+            con.execute("DELETE FROM questions WHERE owner=? AND agent='Jane'", (owner,))
+        return
+    reply = msg.get("reply_to_message")
+    if reply:
+        pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND mid=?",
+                              (owner, reply.get("message_id"))).fetchone()
     else:
         pending = con.execute("SELECT agent,kind FROM questions WHERE owner=? AND active=1", (owner,)).fetchone()
-    if (routing.luv_text(prompt) is not None or prompt.partition(" ")[0] in ("/scores", "/trace", "/rate")
-            or prompt in ("/memory", "/status") or prompt.startswith("/memory ")):
-        return prompt
-    con.execute("UPDATE questions SET active=0 WHERE owner=?", (owner,))
-    if personal.is_book_reset(prompt) or prompt.split(" ", 1)[0] in {
-            "/classify", "/category", "/transfer", "/statement", "/clearaccount"}:
-        con.execute("DELETE FROM questions WHERE owner=? AND agent='Lorry'", (owner,))
-        return prompt
-    if prompt.startswith("/schedule "):
-        con.execute("DELETE FROM questions WHERE owner=? AND agent='Jane'", (owner,))
-    if (not pending or (agent and pending[0] != agent) or msg.get("document")
-            or not text or text.startswith("/") or (not agent and re.search(
-                r"(?i)\b(?:austin|jane|lorry)\b", text))):
-        return prompt
-    if pending[1] != "chat" and (routing.fast_read(prompt) or routing.team_answer(prompt)):
-        return prompt
-    if pending[1] == "chat":
-        # Keep the actual text intact. A clear new request wins at the worker.
-        hints["chat"] = pending[0]
-        con.execute("DELETE FROM questions WHERE owner=? AND agent=?", (owner, pending[0]))
-        return prompt
-    result = continue_question(*pending, text)
-    if result and result != text:
-        con.execute("DELETE FROM questions WHERE owner=? AND agent=? AND kind=?", (owner, *pending))
-        return result
-    return prompt
+    if pending:
+        return " ".join(pending)
 
 
 def reaction(con, owner, event, change):
@@ -391,28 +302,11 @@ def reaction(con, owner, event, change):
                 (event, vote, owner, change["message_id"], time.time(), event))
 
 
-def rating_message(con, owner, event, msg, prompt):
-    """A reply always targets that exact message, even if it is no longer rateable."""
-    parts = prompt.split()
-    vote = prompt.replace("\ufe0f", "")
-    single = vote in routing.RATINGS
-    if not single and parts[:1] != ["/rate"]:
-        return None
+def rating_message(con, owner, event, mid, vote):
     usage = "Reply to a recent answer with /rate 👍, ❤️, 👎, 🤡 or clear."
-    if not single:
-        if len(parts) != 2 or (vote := parts[1].replace("\ufe0f", "")) not in (*routing.RATINGS, "clear"):
-            return usage
+    if type(mid) is not int or vote not in (*routing.RATINGS, "clear"):
+        return usage
     now = time.time()
-    if single and "reply_to_message" not in msg:
-        row = con.execute("""SELECT mid FROM ratings WHERE owner=? AND expires>? AND job<?
-                             ORDER BY expires DESC, rowid DESC LIMIT 1""", (owner, now, event)).fetchone()
-        if not row:
-            return "No recent answer to rate."
-        mid, = row
-    else:
-        mid = (msg.get("reply_to_message") or {}).get("message_id")
-        if type(mid) is not int:
-            return usage
     row = con.execute("""UPDATE ratings SET event=?,emoji=? WHERE owner=? AND mid=? AND expires>?
                          AND job<? AND (event IS NULL OR event<?) RETURNING job""",
                       (event, "" if vote == "clear" else vote, owner, mid, now, event, event)).fetchone()
@@ -434,20 +328,13 @@ def ingest(update, owner):
         )
     chat = msg.get("chat", {})
     document = msg.get("document") if not callback else None
-    prompt = msg.get("text", "").strip()
+    prompt = msg.get("text", "")
     if document:
-        prompt = msg.get("caption", "").strip()
-    elif prompt == "\\classify":
-        prompt = "/classify"
-    elif re.match(r"^\\lorry\b", prompt, re.I):
-        prompt = "/lorry" + prompt[6:]
-    if not document and not callback:
-        if (match := routing.SLASH.match(prompt)) and prompt.lower() != "/lorry reset":
-            # Preserve the separator so a nested slash command stays nested.
-            prompt = "/" + match[1].lower() + prompt[match.end(1):]
+        prompt = msg.get("caption", "")
+    elif prompt.startswith("/"):
         prompt = direct_command(prompt)
-    attachment = None
-    hints = {}
+    attachment = hint = None
+    reply_mid = (msg.get("reply_to_message") or {}).get("message_id")
     with closing(db()) as con:
         con.execute("BEGIN IMMEDIATE")
         if uid < con.execute("SELECT cursor FROM state").fetchone()[0]:
@@ -458,9 +345,11 @@ def ingest(update, owner):
             chat.get("type") == "private"
             and chat.get("id") == owner
             and msg.get("from", {}).get("id") == owner
-            and (prompt or document)
+            and (prompt.strip() or document)
         ):
-            answer = None if callback or document else rating_message(con, owner, uid, msg, prompt)
+            answer = None
+            if not document and prompt.startswith("/rate ") and routing.valid_command(prompt):
+                answer = rating_message(con, owner, uid, reply_mid, prompt.split()[1].replace("\ufe0f", ""))
             if answer is None:
                 con.execute("INSERT OR REPLACE INTO last_request VALUES(?,?)", (owner, uid))
             count = con.execute(
@@ -468,19 +357,23 @@ def ingest(update, owner):
             ).fetchone()[0]
             approval = None
             if not callback and answer is None:
-                prompt = follow_up(con, owner, msg, prompt, hints)
+                hint = pending_hint(con, owner, msg, prompt)
             upload = None if callback or answer else statement_message(con, owner, prompt, document, count)
             if answer:
                 prompt = ""
             elif upload:
                 answer, prompt, attachment = upload
-            elif callback or prompt.split()[0] == "/updatebot":
+            elif prompt.startswith("/") and not routing.valid_command(prompt) and not routing.assistant_message(prompt):
+                answer = "Unknown or malformed command. Try /help."
+            elif not callback and prompt.partition(" ")[0] in ("/approve", "/reject"):
+                answer = "Use the approval buttons on the original preview."
+            elif callback or prompt.partition(" ")[0] == "/updatebot":
                 answer, approval = update_command(con, prompt, callback)
 
-            elif prompt.split()[0] == "/help":
+            elif prompt.partition(" ")[0] == "/help":
                 topic = prompt.replace("\t", " ").partition(" ")[2].strip().lower()
                 answer = HELP_TOPICS.get(topic, "Unknown help topic.\n" + HELP_TOPICS[""])
-            elif prompt.split()[0] in ("/health", "/errors"):
+            elif prompt.partition(" ")[0] in ("/health", "/errors"):
                 if not routing.diagnostics_request(prompt):
                     answer = "Use /health or /errors with an optional name (Luv, Austin, Jane or Lorry)."
                 elif count >= 25:
@@ -496,68 +389,13 @@ def ingest(update, owner):
                 answer = (
                     "Pending requests cleared. Running inference may finish locally."
                 )
-            elif prompt == "/job" or prompt.startswith("/job "):
-                if prompt != "/job" and not re.fullmatch(r"/job [0-9]{1,18}(?:_[0-9]{1,10})?", prompt):
-                    answer = "Use /job 12345 or /job 12345_7."
-                elif count >= 25:
-                    answer = "Queue full. Try later."
-            elif prompt.startswith("/memory "):
-                if count >= 25:
-                    answer = "Queue full. Try later."
-            elif routing.SLASH.match(prompt) or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
-                "/scores",
-                "/trace",
-                "/luv",
-                "/projects",
-                "/addproject",
-                "/removeproject",
-                "/scripts",
-                "/project",
-                "/gitstatus",
-                "/pull",
-                "/build",
-                "/buildlog",
-                "/submit",
-                "/unhealthy",
-                "/flo",
-                "/report",
-                "/merge",
-                "/monitor",
-                "/monitors",
-                "/unmonitor",
-            }:
-                if count >= 25 and not callback:
-                    answer = "Queue full. Try later."
-            elif prompt.startswith("/") and prompt not in {
-                "/agents",
-                "/briefing",
-                "/cluster",
-                "/jobs",
-                "/n_jobs",
-                "/failed",
-                "/history",
-                "/quota",
-                "/nodes",
-                "/model",
-                "/time",
-                "/resources",
-                "/battery",
-                "/disk",
-                "/ollama",
-                "/stats",
-                "/fast",
-                "/think",
-                "/memory",
-                "/clear",
-            }:
-                answer = "Unknown command. Try /help."
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
             if answer:
                 answer = routing.owner_reply(answer)
             con.execute(
-                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment,chat_hint,queued) VALUES(?,?,?,?,?,?,?)",
-                (uid, prompt if answer is None else "", answer, approval, attachment, hints.get("chat"), int(time.time())),
+                "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment,chat_hint,queued,reply_mid,request_owner) VALUES(?,?,?,?,?,?,?,?,?)",
+                (uid, prompt if answer is None else "", answer, approval, attachment, hint, int(time.time()), reply_mid, owner),
             )
         con.execute("UPDATE state SET cursor=?", (uid + 1,))
         con.commit()
@@ -754,18 +592,16 @@ async def poll_next(item: Running, authorization: str = Header("")):
 
 def parallel_target(prompt):
     """Only bypass leased work for an independent, explicitly targeted request."""
-    cmd = prompt.split()[0] if prompt else ""
+    if not routing.valid_command(prompt):
+        return None
+    cmd = prompt.partition(" ")[0]
     if cmd == "/agents" or routing.diagnostics_request(prompt):
         return "Ornith"
     if cmd in personal.COMMANDS:
         return "Lorry" if cmd in personal.FINANCE else "Jane"
     if cmd in {"/jobs", "/job", "/n_jobs", "/quota", "/failed", "/nodes", "/projects", "/flo", "/history"}:
         return "Austin"
-    agent, text = routing.address(prompt)
-    if agent:
-        return agent
-    read = routing.read(None, routing.phrase(text))
-    return read[0] if read else None
+    return None
 
 
 def claim(authorization, concurrent, running=None):
@@ -816,12 +652,16 @@ def claim(authorization, concurrent, running=None):
         if votes:
             job["feedback"] = votes
         if hint and not concurrent:
-            job["chat_hint"] = hint
+            agent, _, kind = hint.partition(" ")
+            job["chat_hint"] = agent
+            if kind and kind != "chat":
+                job["pending"] = kind
         return job
 
 
 class Result(BaseModel):
     rateable: bool = False
+    feedback_vote: bool = False
     id: int
     lease: str
     follow: str | None = Field(default=None, pattern=r"^(Austin|Lorry|Jane) .+$", max_length=200)
@@ -837,6 +677,22 @@ async def result(item: Result, authorization: str = Header("")):
         con.execute("BEGIN IMMEDIATE")
         pending = con.execute("SELECT prompt FROM jobs WHERE id=? AND lease=? AND reply IS NULL",
                               (item.id, item.lease)).fetchone()
+        if pending and not pending[0].startswith("/"):
+            owner, mid, hint = con.execute("SELECT request_owner,reply_mid,chat_hint FROM jobs WHERE id=?",
+                                           (item.id,)).fetchone()
+            if item.feedback_vote:
+                vote = pending[0].replace("\ufe0f", "")
+                if vote not in routing.RATINGS:
+                    return {"accepted": False}
+                if mid is None:
+                    row = con.execute("""SELECT mid FROM ratings WHERE owner=? AND expires>? AND job<?
+                                         ORDER BY expires DESC,rowid DESC LIMIT 1""",
+                                      (owner, time.time(), item.id)).fetchone()
+                    mid = row[0] if row else None
+                item.reply = routing.owner_reply(rating_message(con, owner, item.id, mid, vote))
+            elif hint:
+                con.execute("UPDATE questions SET active=0 WHERE owner=? AND agent=? AND kind=?",
+                            (owner, hint.partition(" ")[0], hint.partition(" ")[2]))
         if pending == ("/scores clear",):
             con.execute("DELETE FROM ratings WHERE job<=?", (item.id,))
             con.execute("UPDATE jobs SET rateable=0 WHERE id<=?", (item.id,))

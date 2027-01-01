@@ -58,6 +58,7 @@ class ReviewContract(unittest.TestCase):
     def test_clarification_cannot_smuggle_a_conclusion(self):
         for via_lead in (True, False):
             case = turn("Austin", "Investigate the delay of job 42")
+            case.enable_review()
             case.register("jobs", "Queue", lambda: "42|PENDING")
             invented = "Job 42 has completed. What next?"
             replies = [plan("Check delay", "jobs"), '{"tool":"jobs"}']
@@ -73,6 +74,7 @@ class ReviewContract(unittest.TestCase):
 
     def test_one_live_refresh_retires_old_record_and_reissues_citation(self):
         case = turn("Austin", "Investigate why job 42 was delayed.")
+        case.enable_review()
         jobs = Mock(side_effect=["42|PENDING", "42|RUNNING"])
         case.register("jobs", "Queue", jobs, page=capabilities.PAGE)
         ask = Mock(side_effect=[plan("Check job", "jobs"), select("jobs"), finding(text="Waiting"),
@@ -93,6 +95,7 @@ class ReviewContract(unittest.TestCase):
 
     def test_failed_refresh_never_displays_the_old_state(self):
         case = turn("Austin", "Investigate the delay.")
+        case.enable_review()
         case.register("jobs", "Queue", Mock(side_effect=["42|PENDING", reasoning.Unavailable("Offline")]))
         ask = Mock(side_effect=[plan("Check queue", "jobs"), select("jobs"), finding(), judge(),
                                 "Pending.", ruling(result="investigate"), select("jobs")])
@@ -104,6 +107,7 @@ class ReviewContract(unittest.TestCase):
     def test_assistant_authority_is_limited_to_worker_bound_lookups(self):
         for token in ("job 42 from R1", "job 43 from R1", "job 99 from R1", "save"):
             case = turn("Austin", "Investigate the delay of job 42.")
+            case.enable_review()
             case.register("jobs", "Queue", lambda: capabilities.queue_page("42|PENDING\n43|RUNNING", 1))
             detail = Mock(return_value="42|PENDING|0|cpu|Priority")
             case.register("job", "Detail", detail, job_id=dict(type="string", required=True, pattern=r"\d+"))
@@ -123,6 +127,7 @@ class ReviewContract(unittest.TestCase):
 
     def test_an_assistant_can_request_a_page_but_cannot_edit_filters(self):
         case = turn("Jane", "Investigate the schedule")
+        case.enable_review()
         pages = Mock(side_effect=lambda start, page=1: dict(page=page, rows=[page], next_page=2 if page==1 else None))
         case.register("calendar", "Schedule", pages, start=capabilities.DAY, page=capabilities.PAGE)
         ask = Mock(side_effect=[plan("Check dates", "calendar"), read("calendar", start="2027-01-01"),
@@ -136,6 +141,7 @@ class ReviewContract(unittest.TestCase):
 class CurrencyCoverage(unittest.TestCase):
     def monthly(self, question):
         case = turn("Lorry", question)
+        case.enable_review()
         case.register("spending_overview", "Actuals", lambda **args: month(args["month"], args["currency"]),
                       month=capabilities.MONTH, currency=capabilities.CURRENCY)
         return case
@@ -157,7 +163,8 @@ class CurrencyCoverage(unittest.TestCase):
             case = turn("Lorry", question.replace("Savings", name))
             capabilities.finance(case, db, proposals=False)
             scope = json.loads(plan("Compare spending", "spending_overview", intent="compare"))["scope"]
-            case.apply_scope(scope, list(case.tools), "finish")
+            scope.update(months=["2025-01","2025-02"], accounts=["Main",name], categories=["housing","groceries"])
+            case.validate_assignments(scope, list(case.tools))
             for period in ("2025-01", "2025-02"):
                 case.read("spending_overview", dict(month=period, currency="RUB"))
             self.assertFalse(case.failures)
@@ -177,6 +184,7 @@ class CurrencyCoverage(unittest.TestCase):
     def test_unspecified_currency_still_requires_matching_endpoints(self):
         case = self.monthly("Compare spending in January and February 2025.")
         scope = json.loads(plan("Check spending", "spending_overview", intent="compare"))["scope"]
+        scope["months"] = ["2025-01", "2025-02"]
         case.apply_scope(scope, list(case.tools), "finish")
         case.read("spending_overview", dict(month="2025-01", currency="RUB"))
         case.read("spending_overview", dict(month="2025-02", currency="USD"))
@@ -188,6 +196,7 @@ class CurrencyCoverage(unittest.TestCase):
                          "Сравни расходы в рублях и долларах за январь и февраль 2025."]:
             for mode in ("partial", "missing citation", "complete"):
                 case = self.monthly(question)
+                case.comparison_units = {"USD","RUB"}
                 replies = [plan("Compare spending", "spending_overview", intent="compare",
                                 months=["2025-01","2025-02"])]
                 for cur, period in [("RUB","01"), ("USD","02"), ("USD","01"), ("RUB","02")]:

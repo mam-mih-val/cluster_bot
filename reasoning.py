@@ -15,11 +15,9 @@ import time
 
 import activity
 import delegation
-import investigation
-from investigation import comparison_months
 import records
-from evidence import (checked_facts, claim_gap, current_context, job_ids, page_conflicts,
-                      read_coverage, validate_report)
+from evidence import (checked_facts, claim_gap, current_context, excerpt_terms, known_jobs, literal,
+                      page_conflicts, read_coverage, validate_report)
 from monitor import diagnostics
 from supervisor import Supervisor
 
@@ -125,32 +123,10 @@ def excerpt(value, limit):
     return value[:limit - len(marker) - tail] + marker + value[-tail:]
 
 
-INVESTIGATION = re.compile(
-    r"\b(?:why|investigate|diagnose|troubleshoot|discrepanc\w*|root cause|what went wrong|"
-    r"почему|расслед\w*|причин\w*)\b", re.I)
-EXHAUSTIVE = re.compile(
-    r"\b(?:(?:list|show|find|check|inspect)\s+(?:me\s+)?(?:all|every|each)|"
-    r"(?:complete|full|entire) list|every page|all pages|"
-    r"(?:покажи|покажите|проверь|перечисли) (?:мне )?(?:все|каждую)|полный список|все страницы)\b", re.I)
-COMPARISON = re.compile(r"\b(?:compar\w*|versus|vs|difference|сравн\w*|разниц\w*)\b", re.I)
-
-
 def bounded_reply(text):
     if len(text) > 3200:
         diagnostics.context_count("clipped_answers")
     return excerpt(text, 3200)
-
-
-def comparison_currencies(question, available):
-    """Use only explicit owner currency names or symbols, never codes from model text."""
-    codes = set(available) | {"RUB", "USD", "EUR", "GBP", "CNY", "CAD", "JPY", "CHF", "INR"}
-    found = codes.intersection(re.findall(r"\b[A-Z]{3}\b", question.upper()))
-    for code, pattern in (("RUB", r"₽|\bруб(?:л[ьяею]\w*)?\b|\brou?bles?\b"),
-                          ("USD", r"\$|\b(?:dollars?|доллар\w*)\b"),
-                          ("EUR", r"€|\b(?:евро|euros?)\b"), ("GBP", "£")):
-        if re.search(pattern, question, re.I):
-            found.add(code)
-    return found
 
 
 def observed_months(value):
@@ -342,7 +318,8 @@ def _pack(data, budget, *, trim_evidence=True):
     """Keep source coverage. Drop historical hints and dialogue before current evidence."""
     if cost(data) <= budget:
         return dict(data, observations=dict(data["observations"]))
-    terms = set(re.findall(r"\b(?:\w{5,}|\d{2,})\b", data.get("question", "").casefold()))
+    terms = {word for word in excerpt_terms(data.get("question", ""))
+             if len(word) >= 5 or len(word) >= 2 and word.isdecimal()}
     context = dict(data["context"])
     recent = list(context.get("recent_exchanges", []))
     if recent:
@@ -529,6 +506,7 @@ class Turn:
     covered_months: set = field(default_factory=set)
     comparison_cells: set = field(default_factory=set)
     comparison_categories: set = field(default_factory=set)
+    comparison_units: set = field(default_factory=set)
     compare_accounts: bool = False
     named_accounts: set = field(default_factory=set)
     required_pages: set = field(default_factory=set)
@@ -555,7 +533,6 @@ class Turn:
     checked_answer: str = ""
     uncertainty: str = ""
     usable: set = field(default_factory=set)
-    merchant_reads: dict = field(default_factory=dict)
     planning_failed: bool = False
     review_capacity: int | None = None
     reviewed_input: dict | None = None
@@ -642,34 +619,13 @@ class Turn:
     def require_comparisons(self, plan):
         if not self.department or self.supervisor_role != "Lorry":
             return
-        original = self.context.get("investigation", {}).get("request", self.question)
-        if plan.intent != "compare" and not COMPARISON.search(original):
+        if plan.intent != "compare":
             return
-        currencies = comparison_currencies(original, self.context.get("available_currencies", []))
-        months = self.required_months | comparison_months(original, include_single=True)
-        # A plan may resolve an owner-specified month to an explicit year.
-        months = {m for m in months if not m.startswith("*") or not any(
-            not n.startswith("*") and n.endswith(m[1:]) for n in months)}
+        # Coverage can reject unsupported claims, never add an unassigned read.
+        currencies = self.comparison_units
+        months = self.required_months
         monthly = [k for k in self.dependencies if "month" in self.parameters.get(k, {})
-                   or k == "transactions"]
-        if "spending_overview" in self.tools:
-            self.comparison_categories = set(investigation.categories(original)) - {"other"}
-            self.compare_accounts = bool(re.search(r"\b(?:accounts?|сч[её]т\w*)\b", original, re.I))
-            if self.compare_accounts:
-                self.named_accounts = {name.casefold() for name in re.findall(r'["“«]([^"”»]{1,80})["”»]', original)}
-            # A grouped ledger can cover a single metric over several periods.
-            # Account partitions and multi-category comparisons still need the full breakdown.
-            if "aggregate" in self.dependencies and not self.compare_accounts and len(self.comparison_categories) <= 1:
-                monthly.append("aggregate")
-            # A filtered transaction or a budget alone cannot prove a spending breakdown.
-            if ((self.compare_accounts or self.comparison_categories) and
-                    not re.search(r"\b(?:plans?|targets?|budgets?|лимит\w*|бюджет\w*)\b", original, re.I)
-                    and not {"spending_overview", "aggregate"}.intersection(monthly)):
-                monthly.append("spending_overview")
-        if not monthly and months:
-            # A forecast or a list of payment candidates cannot establish monthly spending.
-            if "spending_overview" in self.tools and re.search(r"\b(?:spending|expenses|расход\w*|трат\w*)\b", original, re.I):
-                monthly = ["spending_overview"]
+                   or k in ("transactions", "aggregate")]
         for tool in monthly:
             for period in months or {""}:
                 for currency in currencies or {""}:
@@ -680,9 +636,6 @@ class Turn:
 
     def remaining(self):
         missing = [goal for goal, keys in self.requirements.items() if not keys & self.successful]
-        for i, labels in enumerate(self.merchant_reads.values(), 1):
-            if not labels.intersection(self.usable):
-                missing.append(f"merchant filter {i}")
         for key, _, page in sorted(self.required_pages - self.covered_pages):
             missing.append(f"{key} page {page} with the same filters")
         if self.comparison_cells:
@@ -693,27 +646,11 @@ class Turn:
     def configure(self):
         if self.actions or not self.tools:
             return
-        filters = self.context.get("constraints", {})
-        if not self.resolved_read:
-            if "group_by" in filters:
-                self.requirements["aggregate"] = {"aggregate"}
-            elif filters.get("merchants") or filters.get("year"):
-                self.requirements["filtered spending"] = {"aggregate", "transactions"}
-            for merchant in filters.get("merchants", []):
-                self.merchant_reads.setdefault(merchant, set())
-            if len(self.merchant_reads) > 1:
-                self.enable_review()
         if self.plan_first:
             return
-        prior = self.context.get("investigation")
-        scope = prior["request"] if prior else self.question
-        comparison = COMPARISON.search(scope)
-        if comparison and any("month" in fields for fields in self.parameters.values()):
-            self.required_months.update(comparison_months(scope))
-        investigate = INVESTIGATION.search(scope)
-        if (prior or self.context.get("consultation") or investigate or comparison or EXHAUSTIVE.search(self.question)
+        if (self.context.get("investigation") or self.context.get("consultation")
                 or len(self.requirements) > 1 or len(self.initial) > 1):
-            self.enable_review(10 if investigate or len(self.required_months) > 6 else 6)
+            self.enable_review()
 
     def enable_review(self, budget=6):
         self.review = True
@@ -761,19 +698,12 @@ class Turn:
         intent = plan.intent
         self.dependencies = dependencies = plan.dependencies
         exhaustive = {s.source for s in plan.steps if s.all_pages or intent == "count"}
-        if self.department:
-            goals = self.supervisor.goals if self.supervisor else None
-            counts = records.count_tools(self.question, goals)
-            exhaustive.update(name for name in counts if name in dependencies and
-                              "page" in self.parameters.get(name, {}))
         self.exhaustive_tools = exhaustive
         self.context["read_scope"] = plan.as_dict()
         for name in dependencies:
             self.requirements.setdefault(name, {name})
         if intent == "compare":
             self.required_months.update(plan.months)
-            if any("month" in p for p in self.parameters.values()):
-                self.required_months.update(comparison_months(self.question))
         if intent in ("investigate", "compare") or len(dependencies) > 1 or exhaustive or "aggregate" in dependencies:
             self.enable_review(10 if intent == "investigate" or len(self.required_months) > 6 else 6)
         self.require_comparisons(plan)
@@ -823,7 +753,7 @@ class Turn:
                                              if self.department.owner(k) == task.after})
                 binding["context"] = dict(delegation.intent(self.context))
                 binding["context"].pop("read_scope", None)
-                for name in ("available_currencies", "previous_job"):
+                for name in ("available_currencies", "previous_job", "previous_flo", "previous_currency", "pending"):
                     if name in self.context:
                         binding["context"][name] = self.context[name]
                 if self.feedback:
@@ -845,23 +775,21 @@ class Turn:
             validate_dates(key, args)
             if key == "job" and "job_id" in args:
                 # A valid-looking number alone cannot identify an owner's job.
-                ids = job_ids(self.question, {k: self.observations[k] for k in self.usable})
-                ids.add(self.context.get("previous_job"))
-                if args["job_id"] not in ids:
+                job = args["job_id"]
+                if (job != self.context.get("previous_job") and not literal(job, self.question)
+                        and job not in known_jobs({k: self.observations[k] for k in self.usable})):
                     raise InvalidArguments("Use an ID from the owner or a checked job list.", "invalid", "job_id")
-            # A literal series already has a closed schema. Reinterpreting
-            # merchant words here could turn "Gas Station" into a category.
-            exact_series = key == "aggregate" and "operation" in self.context.get("constraints", {})
-            if not exact_series and key in ("aggregate", "category_summary", "trace"):
-                named = set(investigation.categories(self.question)) - {"other"}
-                if len(named) == 1 and args["category"] not in named:
-                    raise InvalidArguments("Use the requested spending category.", "invalid", "category")
-            if key == "aggregate" and not exact_series:
-                currencies = comparison_currencies(self.question, self.context.get("available_currencies", []))
-                if len(currencies) == 1 and args.get("currency") not in currencies:
-                    raise InvalidArguments("Respect the requested currency.", "invalid", "currency")
-                if not currencies and len(self.context.get("available_currencies", [])) > 1 and "currency" in args:
-                    raise InvalidArguments("Omit currency when the owner didn't choose one.", "invalid", "currency")
+            if key == "aggregate" and "currency" in args:
+                codes = set(self.context.get("available_currencies", ())) | {"USD","RUB","EUR","GBP"}
+                stated = {c for c in codes if literal(c, self.question.upper())}
+                if stated and args["currency"] not in stated:
+                    raise InvalidArguments("Use the stated currency.", "invalid", "currency")
+            if key in ("build_log", "project_status", "flo_status", "propose_category"):
+                for name in ("project", "run", "entry"):
+                    if name == "entry" and str(args.get(name)) == self.context.get("pending"):
+                        continue
+                    if name in args and not literal(str(args[name]), self.question):
+                        raise InvalidArguments("Copy the exact owner identifier.", "invalid", name)
         except InvalidArguments as exc:
             # Only registered schema identifiers may reach diagnostics. Never
             # echo an unknown argument name, value or a dynamically bound tool.
@@ -1148,7 +1076,6 @@ class Turn:
                 or self.department.extra_reads >= 2 or len(self.observations) >= self.limit):
             return {}
         options = {}
-        owner_ids = job_ids(self.question, {})
 
         def offer(assignment, token, name, args):
             if name not in self.tools or name in self.stops or not self.ready(name):
@@ -1172,7 +1099,7 @@ class Turn:
             if (self.supervisor_role == "Austin" and name in ("jobs", "failed", "history")
                     and value.get("source") == "Slurm"):
                 for row in value.get("rows", []):
-                    if not isinstance(row, list) or not row or str(row[0]) not in owner_ids:
+                    if not isinstance(row, list) or not row or not literal(str(row[0]), self.question):
                         continue
                     job = str(row[0])
                     offer(self.department.owner(label), f"job {job} from {ref}", "job", {"job_id": job})
@@ -1201,7 +1128,7 @@ class Turn:
         """A request for missing input cannot serve as an unreviewed answer."""
         missing = [k for k in self.dependencies if k not in self.successful]
         target = self.retry_tool or (missing[0] if len(missing) == 1 else "")
-        if re.search(r"[а-яё]", self.question, re.I):
+        if any("а" <= c <= "я" or c == "ё" for c in self.question.casefold()):
             return "Уточните, пожалуйста, какие данные и за какой период нужно проверить?"
         return REPAIR_QUESTIONS.get(target, "Which source or time period should I check to continue?")
 
@@ -1337,16 +1264,11 @@ class Turn:
         else:
             self.successful.add(key)
             self.usable.add(label)
-            if args.get("merchant") in self.merchant_reads and (key == "aggregate" or
-                    key == "transactions" and "group_by" not in self.context["constraints"]):
-                self.merchant_reads[args["merchant"]].add(label)
             if paged:
                 filters = tuple(sorted((k, v) for k, v in args.items() if k != "page"))
                 self.pages.setdefault((key, filters), []).append(value)
                 self.conflicts = page_conflicts(self.pages)
-            if paged and (key in self.exhaustive_tools or EXHAUSTIVE.search(self.question) or
-                          self.department and key in records.count_tools(self.question) or
-                          EXHAUSTIVE.search(self.context.get("investigation", {}).get("request", ""))):
+            if paged and key in self.exhaustive_tools:
                 # Bind continuation to the original filters. Another query's page
                 # two cannot satisfy this one. Keep filter values out of fallback text.
                 more_pages = self.track_page(key, label, args, value)
@@ -1410,6 +1332,10 @@ class Turn:
         fields = schema["properties"]
         fields["intent"]["enum"].extend(["clarify", *sorted(self.stops)])
         fields["missing"] = dict(type="string", enum=list(MISSING_INPUT))
+        if self.supervisor_role == "Lorry":
+            for key in ("categories", "currencies", "accounts"):
+                fields[key] = dict(type="array", maxItems=12, items=dict(type="string", maxLength=80))
+            fields["compare_accounts"] = dict(type="boolean")
         step = fields["steps"]["items"]["properties"]
         step["after"]["enum"] = ["none", *[f"T{i}" for i in range(1, 6)]]
         step["focus"] = dict(type="string", maxLength=200)
@@ -1453,7 +1379,7 @@ class Turn:
     def validate_assignments(self, scope, sources):
         """Validate task dependencies separately from source-level evidence coverage."""
         if (not {"intent", "steps", "months"} <= scope.keys() or scope.keys() - {
-                "intent", "steps", "months", "missing"} or not isinstance(scope["intent"], str)
+                "intent", "steps", "months", "missing", "categories", "currencies", "accounts", "compare_accounts"} or not isinstance(scope["intent"], str)
                 or scope.get("missing", "source") not in list(MISSING_INPUT)):
             raise InvalidDecision("Specify intent, steps and months.")
         if scope["intent"] in {"clarify", "chat", *self.stops}:
@@ -1461,6 +1387,20 @@ class Turn:
                     scope["intent"] in self.stops and self.remaining()):
                 raise InvalidDecision("Drafts and questions cannot include or replace required reads.")
             return []
+        dimensions = {"categories", "currencies", "accounts", "compare_accounts"} & scope.keys()
+        if dimensions and self.supervisor_role != "Lorry":
+            raise InvalidDecision("Unsupported comparison fields.")
+        for key in dimensions - {"compare_accounts"}:
+            values = scope[key]
+            if (not isinstance(values, list) or len(values) > 12 or
+                    any(not isinstance(v, str) or not 0 < len(v) <= 80 for v in values)):
+                raise InvalidDecision("Invalid comparison dimensions.")
+        if type(scope.get("compare_accounts", False)) is not bool:
+            raise InvalidDecision("Specify whether to compare accounts.")
+        self.comparison_units = set(scope.get("currencies", []))
+        self.comparison_categories = set(scope.get("categories", []))
+        self.named_accounts = {name.casefold() for name in scope.get("accounts", [])}
+        self.compare_accounts = bool(self.named_accounts or scope.get("compare_accounts"))
         steps = scope["steps"]
         if not isinstance(steps, list) or not 1 <= len(steps) <= 6:
             raise InvalidDecision("Plan one to six assignments.")
@@ -1491,8 +1431,6 @@ class Turn:
             tasks[task.id] = task
             entry = coverage.setdefault(name, dict(source=name, after="none", all_pages=False))
             entry["all_pages"] |= task.all_pages
-        if len(self.merchant_reads) > sum(t.source in {"transactions", "aggregate"} for t in tasks.values()):
-            raise InvalidDecision("Assign a separate filtered lookup for every merchant.")
         self.apply_scope(dict(intent=scope["intent"], months=scope["months"], steps=list(coverage.values())),
                          list(sources), "finish")
         return list(tasks.values())
@@ -1672,7 +1610,6 @@ class Turn:
         for month in sorted(self.required_months):
             groups.append({label for label in self.usable
                            if any(month in (m, "*" + m[4:]) for m in observed_months(self.observations[label]))})
-        groups.extend(labels.intersection(self.usable) for labels in self.merchant_reads.values())
         groups.extend(self.comparison_groups().values())
         # A page-specific citation already covers its source. Avoid repeating
         # equivalent constraints in the verifier prompt on small contexts.
@@ -1974,7 +1911,8 @@ LEAD = (
     "Give a short focus with exact filters. Repeat a source for separate merchants, months or job IDs. "
     "Set after to a prior task ID only if its data is required, otherwise none. "
     "Use all_pages for complete lists only on paginated sources. List YYYY-MM months for monthly "
-    "comparisons, otherwise []. When mail_if_clear is set, schedule calendar first then mail_review "
+    "comparisons, otherwise []. For financial comparisons list requested categories, currencies and "
+    "accounts and set compare_accounts for account breakdowns. When mail_if_clear is set, schedule calendar first then mail_review "
     "after T1 with when=empty. Otherwise use always. Clarify any unsupported condition. "
     "For a draft choose the proposal name as intent. If unclear choose clarify and identify the "
     "missing input. Drafts, chat and clarification require empty steps and months. Never answer."

@@ -39,20 +39,20 @@ class Records(unittest.TestCase):
                    for r in p["rows"]}
         self.context = {"event_handles": handles, "now": "2027-02-01"}
 
-    def test_paging_is_reserved_for_unfiltered_counts(self):
-        self.assertEqual(records.count_tools(QUESTION, {"G1": GOAL}), {"tasks", "calendar"})
-        self.assertEqual(records.count_tools("How many tasks and calendar events?"), {"tasks", "calendar"})
-        self.assertEqual(records.count_tools("Сколько у меня заданий Slurm?"), {"jobs"})
-        self.assertEqual(records.count_tools("Compare the number of tasks and meetings."), {"tasks", "calendar"})
-        for question in ("Check task #42", "Check job 42", "Count tasks and list their titles",
-                         "How many tasks are due today?", "Count my failed jobs", "Compare all jobs"):
-            self.assertFalse(records.count_tools(question))
-        self.assertFalse(records.count_tools(QUESTION, {"G1": GOAL, "G2": "Find conflicting dates."}))
+        self.count = dict(self.context, read_scope=dict(intent="count", steps=[{"source":"tasks"},{"source":"calendar"}]))
+        self.jobs = dict(read_scope=dict(intent="count", steps=[{"source":"jobs"}]))
+
+    def test_paging_depends_on_the_model_plan(self):
+        for question in (QUESTION, "Сколько у меня заданий Slurm?", "Check task #42", "How many tasks?"):
+            self.assertEqual(self.store.view(question, self.pages, self.context)[0], self.pages)
+            projected = self.store.view(question, self.pages, self.count)[0]
+            self.assertEqual(projected["tasks"]["matched"], 45)
+            self.assertNotIn("rows", projected["tasks"])
 
     def test_compact_totals_do_not_change_evidence(self):
         saved = deepcopy(self.pages)
-        results, ctx = self.store.view(QUESTION, self.pages, self.context, goals={"G1": GOAL})
-        self.assertEqual(ctx, {"now": "2027-02-01"})
+        results, ctx = self.store.view(QUESTION, self.pages, self.count, goals={"G1": GOAL})
+        self.assertEqual(ctx, {"now": "2027-02-01", "read_scope": self.count["read_scope"]})
         self.assertEqual(set(results), set(saved))
         self.assertEqual(results["calendar"]["start"], "2027-02-01")
         self.assertEqual(results["calendar"]["end"], "2027-02-01")
@@ -94,38 +94,27 @@ class Records(unittest.TestCase):
                     page["rows"].pop()
                 if defect == "redirected":
                     pages['calendar {"page": 2, "start": "2027-01-01"}'] = pages.pop('calendar {"page": 2}')
-                self.store.view("How many tasks and calendar events?", pages, self.context)
+                self.store.view("How many tasks and calendar events?", pages, self.count)
                 self.assertTrue(self.store.claim_gap("45 tasks and 30 events."))
 
-    def test_detail_requests_keep_raw_rows_or_an_exact_id_subset(self):
-        for question in ("List all tasks and calendar events", "Check task #22 and any overlapping events",
-                         "How many of my tasks are overdue?", "Count tasks and list their titles"):
-            result = self.store.view(question, self.pages, self.context, goals={"G1": GOAL})
-            self.assertEqual(result, (self.pages, self.context))
-        result = self.store.view(QUESTION, self.pages, self.context, goals={"G1": "Find conflicts."})
-        self.assertEqual(result, (self.pages, self.context))
-        for question, key, field, expected in [("Compare tasks #1 and #22", "tasks", "id", [1, 22]),
-                                               ("Show event E24", "calendar", "handle", ["E24"])]:
-            compact, _ = self.store.view(question, self.pages, self.context)
-            self.assertEqual([row[field] for name, page in compact.items() if name.startswith(key)
-                              for row in page["rows"]], expected)
-        self.store.view("Show task #99", self.pages, self.context)
-        self.assertTrue(self.store.claim_gap("Task #99 is done."))
+    def test_detail_requests_keep_raw_rows(self):
+        for text in ("Show task #99", "List all tasks", "Show job 1", "Verify Slurm jobs"):
+            self.assertEqual(self.store.view(text, self.pages, self.context), (self.pages, self.context))
 
     def test_slurm_page_totals_and_single_row_lookup(self):
-        self.store.view("How many Slurm jobs?", {"jobs": "No records returned for /jobs."}, {})
+        self.store.view("How many Slurm jobs?", {"jobs": "No records returned for /jobs."}, self.jobs)
         self.assertFalse(self.store.claim_gap("No jobs."))
         self.assertTrue(self.store.claim_gap("Two jobs."))
         jobs = dict(jobs=capabilities.queue_page("42|RUNNING\n43|PENDING", 1))
-        view, _ = self.store.view("How many Slurm jobs?", jobs, {})
+        view, _ = self.store.view("How many Slurm jobs?", jobs, self.jobs)
         self.assertEqual(view["jobs"]["page_states"], {"RUNNING": 1, "PENDING": 1})
         self.assertFalse(self.store.claim_gap("Two jobs."))
         self.assertTrue(self.store.claim_gap("3 jobs."))
         view, _ = self.store.view("Check job 43", jobs, {})
-        self.assertEqual(view["jobs"]["rows"], [["43", "PENDING"]])
+        self.assertEqual(view["jobs"]["rows"], jobs["jobs"]["rows"])
         self.assertFalse(self.store.claim_gap("Job 43 is pending."))
         jobs["jobs"]["rows"][0][0] = "42_[1-20]"
-        self.store.view("How many Slurm jobs?", jobs, {})
+        self.store.view("How many Slurm jobs?", jobs, self.jobs)
         self.assertTrue(self.store.claim_gap("2 jobs."))
 
     def test_count_requires_every_page_even_when_the_selector_requests_one(self):
@@ -133,7 +122,9 @@ class Records(unittest.TestCase):
                               department=delegation.Department("Jane"), review_capacity=16384-3072)
         turn.register("tasks", "Tasks", task_page, page=capabilities.PAGE)
         refs = ["R1", "R2", "R3"]
-        ask = Mock(side_effect=[lookup("tasks", final_read=True), '{"goals":["Count all tasks"]}',
+        choice = json.loads(lookup("tasks", final_read=True))
+        choice["scope"]["intent"] = "count"
+        ask = Mock(side_effect=[json.dumps(choice), '{"goals":["Count all tasks"]}',
                                 finding(*refs), judge(*refs), "45 tasks.", ruling(*refs)])
         self.assertEqual(turn.run(ask, think=False), ("45 tasks.", "finish"))
         self.assertEqual(turn.department.store.counts, {"tasks": 45})
@@ -149,16 +140,17 @@ class Records(unittest.TestCase):
                                 judge(*refs), "45 tasks.", ruling(*refs)])
         self.assertEqual(turn.run(ask, think=False), ("45 tasks.", "finish"))
         self.assertTrue(turn.department.store.claim_gap("44 tasks."))
-        self.assertIn("rows", turn.department.view["tasks"])
+        self.assertIn("rows", turn.department.store.raw["tasks"])
 
     def test_count_comparison_passes_16k_review_and_preserves_raw_rows(self):
         turn = reasoning.Turn(QUESTION, "Jane", supervisor_role="Jane", context=self.context,
                               department=delegation.Department("Jane"), review_capacity=16384-3072)
         turn.register("tasks", "Tasks", task_page, page=capabilities.PAGE)
+        turn.enable_review()
         turn.register("calendar", "Events", event_page, page=capabilities.PAGE)
         refs = [f"R{i}" for i in range(1, 7)]
         draft = "45 tasks and 30 calendar events."
-        ask = Mock(side_effect=[plan(GOAL, "tasks", "calendar", intent="compare", pages=False),
+        ask = Mock(side_effect=[plan(GOAL, "tasks", "calendar", intent="count", pages=False),
                                 select("tasks"), select("calendar"), finding(*refs[:3]), finding(*refs[3:]),
                                 judge(*refs), draft, ruling(*refs)])
         text, status = turn.run(ask, think=False)

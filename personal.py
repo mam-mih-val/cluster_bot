@@ -28,7 +28,7 @@ import routing
 from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
-FINANCE = {"/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger", "/export",
+FINANCE = {"/plan", "/forget", "/needs", "/chart", "/vendors", "/forecast", "/recurring", "/classify", "/accounts", "/transfer", "/ledger", "/export",
            "/undostatement", "/clearaccount", "/confirmcleanup", "/transfers",
            "/accountant", "/statement", "/month", "/budget", "/entries", "/category"}
 COMMANDS = FINANCE | {
@@ -49,7 +49,8 @@ Calendar entries last 30 minutes. Use local time."""
 
 HELP = """Books open. Let’s see where every last penny went.
 Send /lorry, attach a PDF or .xlsx and choose an existing or new account.
-Use your currency and an account nickname. Telegram receives the entire file.
+/account RUB checking or /account new RUB savings · choose a destination after upload
+Telegram receives the entire file.
 /month 2026-12 USD · combined monthly totals and savings ideas
 /forecast RUB · bills, necessities and estimated free money
 /vendors · recheck purchases and review similar vendors by account
@@ -68,9 +69,10 @@ Use your currency and an account nickname. Telegram receives the entire file.
 /entries 2026-12 USD 1 · review transactions by page
 /category 17 groceries · correct one entry and recheck uncertain matches
 Lorry, what's my budget?
-Lorry, graph spending for the last 6 months
-Lorry, transport is essential
-Lorry, forget me · clear finance chat and preferences"""
+/chart RUB 6 · spending over six months
+/plan 40000 RUB housing monthly · confirm a target
+/needs transport essential
+/forget · clear finance chat and preferences"""
 CARD_CATEGORIES = {
     "5411": "groceries", "5499": "groceries", "5812": "dining", "5814": "dining",
     "4111": "public transport", "4112": "public transport", "4131": "public transport",
@@ -895,7 +897,7 @@ def account_choices(con, raw):
                  f"/undostatement {c} {a} and attach the file again.")
     existing = ", ".join(accounts)[:2800] or "None yet"
     return (f"{hint[:700]}\nWhere should I import this statement?\nExisting accounts · {existing}\n"
-            "Reply with an existing currency and nickname, or type new RUB savings to create one. "
+            "Reply /account RUB checking for an existing account or /account new RUB savings to create one. "
             "Use your own currency and nickname. Never send an account number. /cancel to stop.")
 
 
@@ -965,7 +967,7 @@ def preserve_entry_ids(con):
 
 
 def is_book_reset(prompt):
-    return prompt in ("/lorry reset", r"\lorry reset")
+    return prompt == "/lorry reset"
 
 
 def reset_books(con, job_id):
@@ -1011,10 +1013,10 @@ def confirm_cleanup(con, token):
         lorry.relearn(con, currency, account)
         providers.prune(con)
     return (f"Removed {removed} transactions and {len(files)} statement records from {currency} {account}. "
-            f"Existing exports and backups are unchanged.\nTo import again, send Lorry {currency} ACCOUNT with the correct nickname first.")
+            f"Existing exports and backups are unchanged.\nTo import again, send /lorry {currency} ACCOUNT with the correct nickname first.")
 
 
-def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None, scan=None):
+def import_statement(con, raw, currency, account, suggest=None, ask=None, *, undo=False, choice=None, scan=None, follow=None):
     if not re.fullmatch("[A-Z]{3}", currency) or not re.fullmatch("[a-zA-Z0-9_-]{1,32}", account):
         raise InputError(HELP)
     if len(raw) > 5 * 1024 * 1024:
@@ -1159,7 +1161,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     if holds:
         lines.append(f"Pending holds included in this statement: {holds}. Check for changes after settlement.")
     if inserted:
-        question = lorry.review(con, currency, account, vendors=True)
+        question = lorry.review(con, currency, account, vendors=True, follow=follow)
         if question:
             lines.append(question)
     projection = lorry.monthly(con, currency, compact=True)
@@ -1263,7 +1265,7 @@ def reclassify(con, scan=None):
     return f"Reclassified {changed} purchases across all accounts. {report}".rstrip()
 
 
-def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
+def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None, follow=None):
     cmd, *parts = args
     if cmd in ("/classify", "/category") and len(parts) >= 2:
         if [s.lower() for s in parts[1:3]] == ["public", "transport"]:
@@ -1296,12 +1298,12 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
             if changed:
                 lorry.reconcile_transfers(con)
         report = scan(con, tuple(accounts[0]) if parts else None) if scan else ""
-        question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True)
+        question = lorry.review(con, *(accounts[0] if parts else ()), vendors=True, follow=follow)
         return "\n".join(filter(None, [f"Checked {len(accounts)} account(s). Reclassified {changed} purchases.",
                             report,
                             question or "No unclear repeated vendors."]))
     if cmd == "/recurring" and len(parts) <= 1:
-        return lorry.review(con, parts[0].upper() if parts else None) or "No unclear recurring charges."
+        return lorry.review(con, parts[0].upper() if parts else None, follow=follow) or "No unclear recurring charges."
     if cmd == "/forecast":
         currencies = planning.currencies(con)
         if not currencies:
@@ -1313,16 +1315,16 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
         return "Choose a currency with /forecast " + " or /forecast ".join(currencies)
     if cmd == "/classify":
         if not parts:
-            return reclassify(con, scan) + "\n" + (lorry.review(con, vendors=True) or lorry.classification_help(con))
+            return reclassify(con, scan) + "\n" + (lorry.review(con, vendors=True, follow=follow) or lorry.classification_help(con, follow=follow))
         entry = parts[0] if parts and re.fullmatch(r"[0-9]{1,19}", parts[0]) else None
         if len(parts) not in (2, 3) or not entry:
-            return lorry.classification_help(con, entry)
+            return lorry.classification_help(con, entry, follow=follow)
         category = {"rent": "housing", "subscription": "subscriptions"}.get(parts[1].lower(), parts[1].lower())
         if category not in lorry.CHARGE_CATEGORIES:
-            return lorry.classification_help(con, entry)
+            return lorry.classification_help(con, entry, follow=follow)
         kind = parts[2].lower() if len(parts) == 3 else None
         if kind not in (None, "bill", "essential", "flexible"):
-            return lorry.classification_help(con, entry)
+            return lorry.classification_help(con, entry, follow=follow)
         if category == "transfer":
             # Transfers never enter the spending forecast, regardless of the supplied type.
             kind = "flexible"
@@ -1330,8 +1332,8 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
             kind = lorry.default_kind(con, category)
         reply = lorry.remember_charge(con, entry, category, kind)
         if not reply:
-            return lorry.classification_help(con, entry)
-        return "\n".join(filter(None, [reply, lorry.review(con, vendors=True)]))
+            return lorry.classification_help(con, entry, follow=follow)
+        return "\n".join(filter(None, [reply, lorry.review(con, vendors=True, follow=follow)]))
     if cmd == "/export":
         if len(parts) != 1 or not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", parts[0]):
             return "Use /export YYYY-MM, for example /export 2026-12."
@@ -1386,7 +1388,7 @@ def accountant(con, args, fetch, suggest=None, ask=None, *, scan=None):
             if not parts:
                 return account_choices(con, raw)
             return import_statement(con, raw, parts[0].upper(), parts[1], suggest, ask,
-                                    undo=cmd == "/undostatement", scan=scan, choice=parts[2] if len(parts) == 3 else None)
+                                    undo=cmd == "/undostatement", scan=scan, follow=follow, choice=parts[2] if len(parts) == 3 else None)
         except InputError:
             raise
         except zipfile.BadZipFile:
@@ -1472,80 +1474,53 @@ def read_finance(con, cmd, job_id, ask):
     if cmd == "/classify":
         return lorry.classification_help(con)
     if cmd == "budget":
-        prefs = dict(con.execute("SELECT category,essential FROM needs"))
-        return lorry.analyse(con, cmd, cmd, job_id, ask, [], prefs)
+        return lorry.budget_report(con, job_id)
     return accountant(con, cmd.split(), lambda: {})
 
 
-def finance_request(con, job, original, reference, question, personal_model, relay, on_issue, *, request):
-    words = job["prompt"].split()
+def finance_request(con, job, original, reference, question, personal_model, relay, on_issue):
+    if job["prompt"] != original or not routing.valid_command(original):
+        return "Invalid command. Nothing changed."
+    words = original.split()
 
     def scan(db, scope):
         return scan_vendors(job, db, scope, relay, personal_model, on_issue)
 
-    # Use only the literal owner's parsed fields for natural-language writes.
-    # Shortcuts and rewritten follow-ups have their own command handlers below.
-    intent = args = None
-    if job["prompt"] == request.text:
-        if request.plan:
-            return planning.handle(con, request.plan)
-        intent, args = request.ledger or (None, None)
-    elif not job["prompt"].startswith("/") and not (words[0] == "budget" and original == "/" + job["prompt"]):
-        return "Nothing changed. Please repeat the original request."
-    if intent == "reset_help":
-        return ("Nothing deleted. /lorry reset immediately removes all entries and import records "
-                "across every account and currency. It keeps budgets, rules, backups and exports. "
-                "For one account, use /clearaccount CURRENCY ACCOUNT to preview removal.")
-    if intent in {"correct_entry", "correction_preview"}:
-        entry, category = args
-        row = con.execute("SELECT category,day,currency,-cents FROM entries WHERE id=? AND cents<0",
-                          (entry,)).fetchone()
-        if not row:
-            return f"No debit #{entry}. Nothing changed."
-        detail = f"#{entry} · {row[1]} · {fmt(row[3])} {row[2]} · {row[0]}"
-        if intent != "correct_entry":
-            return detail + f". Nothing changed. To correct it, send /category {entry} {category}."
-        if row[0] == category:
-            return detail + ". Already classified."
-        result = accountant(con, ["/category", entry, category], None)
-        return detail + f" → {category}. " + result
-    if intent == "payments":
-        return lorry.payment_report(con, *args)
-    if intent == "payment_help":
-        return "Tell me the payee and amount, for example “Lorry, I pay Alex Smith 34000 RUB every month”."
-    if intent == "scan_help":
-        return "Send /classify to review spending across all accounts. Nothing changed."
-    if intent == "scan":
-        words = ["/classify"]
-        reply = accountant(con, words, None, scan=scan)
+    if words[0] == "/plan":
+        return planning.handle(con, planning.command(original))
+    if words[0] == "/forget":
+        with con:
+            con.execute("DELETE FROM needs")
+            con.execute("DELETE FROM merchant_rules")
+            if lorry.chat_history(con):
+                con.execute("DELETE FROM finance_chat")
+        return "Cleared my conversation, merchant rules and category preferences. Entries and limits are unchanged."
+    if words[0] == "/needs":
+        category = " ".join(words[1:-1])
+        if category not in lorry.CATEGORIES:
+            return "Unknown category. Nothing changed."
+        with con:
+            con.execute("INSERT OR REPLACE INTO needs VALUES(?,?)", (category, words[-1] == "essential"))
+        return f"I’ll remember {category} as {words[-1]}."
+    if words[0] in ("/chart", "/budget") and len(words) <= 3:
+        return lorry.budget_report(con, job["id"], words[1] if len(words)>1 else "",
+                                   int(words[2]) if len(words)>2 else 6, chart_request=words[0] == "/chart")
     elif filename := export_name(original):
         reply = send_export(con, job, filename, relay)
-    elif words[0] == "/classify" and len(words) > 1 and original.split()[0] != "/classify":
-        reply = lorry.charge_preview(con, words)
-    elif (words[0] == "/classify" and len(words) >= 4 and words[2] == "explain"
-            and re.fullmatch(r"[0-9]{1,19}", words[1])):
-        reply = lorry.suggest_charge(con, words[1], " ".join(words[3:]), personal_model)
-    elif words == ["/classify"] and original.lower() != "/classify":
-        reply = lorry.classification_help(con)
     elif words == ["/classify"] or words[0] == "/vendors":
-        reply = accountant(con, words, None, scan=scan)
+        reply = accountant(con, words, None, scan=scan, follow=question)
     elif words[0] in ("/statement", "/undostatement"):
         reply = accountant(con, words, lambda: relay("/statement", {
             "id": job["id"], "lease": job["lease"]}),
-            ask=personal_model, scan=scan)
+            ask=personal_model, scan=scan, follow=question)
     elif words[0] in FINANCE:
-        reply = accountant(con, words, lambda: {})
+        reply = accountant(con, words, lambda: {}, follow=question)
     else:
-        reply = lorry.answer(con, job["prompt"], job["id"], personal_model)
+        return "Invalid finance command. Nothing changed."
     if words[0] == "/month" and len(words) == 3 and reply != HELP:
         reference["month"] = words[2].upper()
     if words[0] == "/forecast" and reply.startswith("Choose a currency"):
         question["follow"] = "Lorry /forecast"
-    # Only deterministic ledger handlers may open a follow-up, never chat or mail.
-    if words[0] in {"/statement", "/vendors", "/recurring", "/classify"}:
-        match = re.search(r"(?m)^Reply /classify ([0-9]+) CATEGORY (?:TYPE )?", reply)
-        if match:
-            question["charge_id"] = int(match[1])
     return reply
 
 

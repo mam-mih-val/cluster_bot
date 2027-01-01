@@ -39,16 +39,16 @@ class AustinReads(unittest.TestCase):
         self.receipt()
         self.log.write_text("TOKEN=secret\nprivate words: undefined reference to very_private_symbol\n")
         question = "Why did the ncx-flo build fail?"
-        self.assertEqual(worker.route_voice("Austin, " + question), ("Austin", question))
+        self.assertEqual(worker.route_voice("Austin, " + question), (None, "Austin, " + question))
         turn = self.turn(question)
-        self.assertIn("build_log", turn.initial)
-        self.assertEqual(set(turn.tools), {"build_log", "quota"})
+        self.assertFalse(turn.initial)
+        self.assertIn("build_log", turn.tools)
         self.assertNotIn("current_flo", turn.context)
-        self.assertTrue(turn.review)
-        self.assertTrue(turn.remaining())
+        self.assertFalse(turn.review)
+        self.assertFalse(turn.remaining())
         with self.assertRaises(reasoning.InvalidDecision):
             reasoning.validate({"path": "/etc/passwd"}, turn.parameters.get("build_log", {}))
-        value = turn.read("build_log")
+        value = turn.read("build_log", {"project":"ncx-flo"})
         self.assertEqual(value["project"], "ncx-flo")
         self.assertEqual(value["scan"], "error")
         self.assertIn("Linking failed", value["diagnostic_hint"])
@@ -82,27 +82,28 @@ class AustinReads(unittest.TestCase):
                 "goal": dict(goals=["Find the build error"],
                              scope=dict(intent="investigate", steps=[step], months=[])),
                 "select": dict(tool="finish"),
+                "bind": dict(project="ncx-flo"),
                 "assistant": dict(finding="Quota error.", citations=["R1"], uncertainty=""),
                 "verify": dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Recorded failure."),
                 "final": dict(ruling="approve", score=90, citations=["R1"], reason="Supported."),
             }[stage])
 
         with patch.object(worker, "personal_model", model):
-            self.assertEqual(worker.agent_request(question, *worker.route_voice(question), 1), answer)
+            self.assertEqual(worker.agent_request("Austin", worker.intake.Request(question), 1), answer)
         self.assertEqual(stages.count("assistant"), 1)
         self.assertEqual(stages[-1], "final")
 
     def test_no_ambient_or_cross_project_log_access(self):
         for request in ("Why did job 42 fail?", "Do not investigate the ncx-flo build failure",
                         "Why did ../ncx-flo build fail?", "Explain build log for ncx-flo; id"):
-            self.assertNotIn("build_log", self.turn(request).tools)
+            self.assertFalse(self.turn(request).initial)
         self.log.write_text("arbitrary local log")
         with patch.object(production.subprocess, "run") as run:
             for filename, project in ((None, "ncx-flo"), ("../secret", "ncx-flo"), (self.log.name, "other")):
                 if filename:
                     self.receipt(filename)
                 turn = self.turn(f"Diagnose build failure for {project}")
-                self.assertIsInstance(turn.read("build_log"), reasoning.Unavailable)
+                self.assertIsInstance(turn.read("build_log", {"project":project}), reasoning.Unavailable)
                 self.assertFalse(turn.usable)
             run.assert_not_called()
 
@@ -112,11 +113,11 @@ class AustinReads(unittest.TestCase):
         other.write_text("private")
         self.log.symlink_to(other)
         turn = self.turn("Investigate build failure for ncx-flo")
-        self.assertIsInstance(turn.read("build_log"), reasoning.Unavailable)
+        self.assertIsInstance(turn.read("build_log", {"project":"ncx-flo"}), reasoning.Unavailable)
         self.log.unlink()
         self.log.write_bytes(b"x\n" * (production.LOG_LIMIT // 2 + 1))
         turn = self.turn("Почему упала сборка проекта ncx-flo?")
-        self.assertTrue(turn.read("build_log")["truncated"])
+        self.assertTrue(turn.read("build_log", {"project":"ncx-flo"})["truncated"])
         self.assertFalse(turn.usable)
 
     def queue(self, count):
@@ -125,6 +126,7 @@ class AustinReads(unittest.TestCase):
         program.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.base) + os.pathsep + os.environ["PATH"]):
             turn = self.turn("List all my jobs")
+            turn.exhaustive_tools.add("jobs")
             turn.read_scope("jobs")
         return turn
 
@@ -141,11 +143,13 @@ class AustinReads(unittest.TestCase):
         rows = "\n".join(f"{i}|RUNNING" for i in range(1, 12))
         with patch.object(worker, "cluster_read", side_effect=[rows, "12|RUNNING"]):
             turn = self.turn("List all jobs")
+            turn.exhaustive_tools.add("jobs")
             turn.read_scope("jobs")
             self.assertIn("jobs", turn.failures)
             self.assertTrue(turn.remaining())
         output = subprocess.CompletedProcess([], 0, "42|PENDING|" + "x"*175)
         with patch.object(worker.subprocess, "run", return_value=output):
             turn = self.turn("List all jobs")
+            turn.exhaustive_tools.add("jobs")
             turn.read_scope("jobs")
             self.assertFalse(turn.usable)

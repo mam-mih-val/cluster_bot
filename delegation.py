@@ -104,7 +104,7 @@ def valid_refs(refs, ids):
 def intent(context):
     """Carry the original objective across a continuation without replaying old results."""
     clean = evidence.current_context(context)
-    return {k: clean[k] for k in ("now", "consultation", "follow_up", "investigation", "open_task", "constraints", "read_scope")
+    return {k: clean[k] for k in ("now", "consultation", "follow_up", "investigation", "open_task", "read_scope")
             if k in clean}
 
 

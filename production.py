@@ -444,24 +444,6 @@ def _fetch_build_log(ssh, root, filename):
     return filename, int(size), verdict, raw
 
 
-def build_diagnosis_target(text):
-    """Bind a diagnosis exclusively to a project in the literal owner request."""
-    phrase = routing.phrase(text, preserve_case=True)
-    if routing.denied(phrase):
-        return None
-    project = rf"(?:the )?(?:project )?({NAME})"
-    for pattern in (
-        rf"why did (?:the )?(?:last |latest )?build (?:of |for ){project} fail",
-        rf"why did {project} build fail",
-        rf"(?:investigate|diagnose|explain) (?:the )?(?:last |latest )?build (?:log|failure) (?:of |for ){project}",
-        rf"(?:investigate|diagnose|explain) {project} build (?:log|failure)",
-        rf"почему (?:упала|не прошла|завершилась с ошибкой) сборка (?:проекта )?({NAME})",
-    ):
-        match = re.fullmatch(pattern, phrase, re.I)
-        if match:
-            return match[1]
-
-
 def build_evidence(name, ssh):
     """Check only the last saved build receipt. Never queue a log or pass log text to inference."""
     projects = profiles()
@@ -670,41 +652,6 @@ PROJECT_OPS = {"projects", "project", "scripts", "addproject", "removeproject"}
 ACTIONS.update("/" + op for op in PROJECT_OPS)
 
 
-def normalize(prompt):
-    # Match the whole owner request. Never interpret model output as a command.
-    text = " ".join(prompt.split()).rstrip(".!?")
-    text = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", text, flags=re.I)
-    project = rf"(?:the )?(?:project )?({NAME})(?: project)?"
-    cluster = r" on (?:the |my )?cluster"
-    git = r" from (?:git|github|origin)"
-    patterns = [
-        (rf"(?:update|pull|git pull|pull updates for) {project}(?:{cluster}(?:{git})?|{git}(?:{cluster})?)?", "pull"),
-        (rf"(?:check|read|show|send)(?: me)? (?:the )?(?:last |latest )?build log (?:of |for )?{project}", "buildlog"),
-        (rf"did {project} build(?: successfully)?", "buildlog"),
-        (rf"did (?:the )?(?:last |latest )?build (?:of |for ){project} (?:succeed|fail|finish)", "buildlog"),
-        (rf"(?:build|rebuild) {project}(?:{cluster})?", "build"),
-        (rf"(?:check |show )?(?:the )?git status (?:of |for )?{project}(?:{cluster})?", "gitstatus"),
-    ]
-    for pattern, action in patterns:
-        match = re.fullmatch(pattern, text, re.I)
-        if match and (match[1].lower() not in {"the", "project", "it", "me"}):
-            return f"/{action} {match[1]}"
-    match = re.fullmatch(
-        rf"(?:run|start) (?:the )?(?:full )?(?:flo_env |flo )?(?:pipeline|production|workflow) "
-        rf"for {project} (?:as |run |with run name )({NAME})(?: from ({NAME}))?", text, re.I)
-    if match:
-        name, run, source = match.groups()
-        return f"/flo {name} {run} auto" + (f" from {source}" if source else "")
-    match = re.fullmatch(
-        rf"(?:please )?(?:register|add) (?:a )?project (?:called |named )?({NAME}) (?:located )?at (/\S+?)(?: on my cluster)?[.]?",
-        prompt,
-        re.IGNORECASE,
-    )
-    if match:
-        return "/addproject " + " ".join(match.groups())
-    return prompt
-
-
 def profiles():
     if CONFIG.is_symlink():
         raise PreflightError("Refusing a symlinked projects.json.")
@@ -872,18 +819,9 @@ def project_command(words, host, ssh, plan=None):
 
 
 def handle(prompt, host, ssh):
-    normalized = normalize(prompt)
-    words = normalized.split()
-    if normalized != prompt and words[0] in ("/pull", "/build", "/buildlog", "/gitstatus", "/flo"):
-        # Prefer the exact registered spelling. Never guess between two aliases.
-        projects = profiles()
-        if words[1] not in projects:
-            key = words[1].lower().replace("-", "_")
-            matches = [n for n in projects if n.lower().replace("-", "_") == key]
-            if len(matches) == 1:
-                words[1] = matches[0]
-            elif matches:
-                raise PreflightError("Ambiguous project. Use /projects and specify the exact name.")
+    if not routing.valid_command(prompt) or prompt.partition(" ")[0] not in ACTIONS:
+        raise PreflightError("Use an exact project command.")
+    words = prompt.split()
     action = words[0][1:]
     if action == "unhealthy":
         nodes = unhealthy(ssh)
@@ -2354,28 +2292,14 @@ def austin_context():
         return {}
 
 
-def flo_status(text, reference, host, auth, ssh_args):
+def flo_status(request, reference, host, auth, ssh_args):
     """Resolve an explicit target uniquely. Only an unqualified read may use focus."""
     row = focused_run()
     if not row:
         return "No automation recorded on this worker. For a standalone job use /jobs ID."
-    request = text if isinstance(text, routing.FloRead) else routing.flo_reference(routing.phrase(text))
-    if request.ambiguous:
-        return "Which project and run? Use /flo PROJECT RUN status."
+    if not isinstance(request, routing.FloRead):
+        raise PreflightError("Supply a structured run reference.")
     targets = request.targets
-    if request.candidates:
-        # A bare name must occur in the owner's message and identify a saved
-        # run. Unrecognized prose or multiple matches cannot select focus.
-        words = tuple(dict.fromkeys(request.candidates))
-        if len(words) > 64:
-            return "Which project and run? Use /flo PROJECT RUN status."
-        with closing(chain_db()) as con:
-            placeholders = ",".join("?" for _ in words)
-            matches = con.execute(f"SELECT DISTINCT lower(run) FROM chains WHERE lower(run) IN ({placeholders}) LIMIT 2",
-                                  words).fetchall()
-        if len(matches) != 1:
-            return "Which project and run? Use /flo PROJECT RUN status."
-        targets = (matches[0][0],)
     if targets:
         if len(targets) > 2:
             return "Which project and run? Use /flo PROJECT RUN status."

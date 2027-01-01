@@ -2,21 +2,16 @@ import unittest
 import json
 import tempfile
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import worker
-from test_delegation import named_routes
+import relay
 import production
-from test_delegation import lookup, scripted
-
-
-def decision(tool, summary=""):
-    return json.dumps(dict(tool=tool, summary=summary))
+from test_delegation import scripted
 
 
 class IsolatedWorker(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(worker, "FILE", root / "history.json"))
         self.enterContext(patch.object(worker.personal, "DB", root / "personal.db"))
@@ -26,85 +21,116 @@ class IsolatedWorker(unittest.TestCase):
 class Voices(IsolatedWorker):
     def test_direct_requests(self):
         for prompt, expected in {
-            "/budget": ("Lorry", "budget"),
+            "/budget": ("Lorry", "/budget"),
             "/budget 2026-12 RUB 500": ("Lorry", "/budget 2026-12 RUB 500"),
             "/jobs": ("Austin", "/jobs"),
             "/entries 2026-12 EUR": ("Lorry", "/entries 2026-12 EUR"),
             "hello": (None, "hello"),
         }.items():
             self.assertEqual(worker.route_voice(prompt), expected)
-        self.assertEqual(worker.route_voice("Austin, /approve something"), ("Austin", ""))
 
-    def test_approval(self):
-        prompt = "Austin, update the ncx-flo project from git"
-        with (patch.object(worker, "AUTH", "key"),
-              patch.object(worker, "relay", return_value={"accepted":True}) as relay,
-              patch.object(production,"handle",return_value=("HEAD abc123\nApprove?", "token")) as handle):
-            worker.process({"id":1, "lease":"x", "prompt":prompt})
-            self.assertEqual(production.normalize(handle.call_args.args[0]), "/pull ncx-flo")
-            result = relay.call_args.args[1]
-            self.assertEqual(result["reply"], "Luv · HEAD abc123\nApprove?")
-            self.assertEqual(result["approval"], "token")
-        self.assertEqual(worker.routing.owner_reply("x"*4000), "x"*4000)
+    def test_every_wording_offers_the_identical_catalog_to_luv(self):
+        messages = (
+            "Jane", "Lorry, /approve something", "Austin, /lorry reset", "Lorry, hello",
+            "What were my spendings on gas in the previous months?", "команда Джейн",
+            "Luv, ask Jane to speak with Austin and Lorry", "Jane and Lorry, compare totals",
+            "I pay 34000 RUB each month for rent", "RUB", "🤡", "cancel", "resume",
+            "123_4", "What time is it?", "morning briefing", "health lorry", r"\lorry reset",
+            "Lorry, forget me", "Please build demo", "Austin, don't update demo",
+            "/Jane is Lorry busy?", "/austin check demo", "/luv ask Lorry", "Check my email",
+            "Show all jobs", "Lorry, 2 is shopping flexible", "transport is essential",
+        )
+        with patch.object(worker, "personal_model", return_value='{"source":"clarify"}') as model:
+            for index, text in enumerate(messages):
+                with self.subTest(text=text):
+                    self.assertEqual(worker.route_voice(text), (None, text))
+                    self.assertIsNone(relay.parallel_target(text))
+                    self.assertIsNone(worker.routing.fast_read(text))
+                    job = dict(id=index, prompt=text, chat_hint="Austin", pending="/build", voice="Jane")
+                    answer = worker.coordinate_request(job, text, None, {}, None)
+                    self.assertIn("Which records", answer)
+                    self.assertEqual(model.call_count, index+1)
+                    _, data, schema = model.call_args.args
+                    self.assertEqual(model.call_args.kwargs["stage"], "route")
+                    self.assertEqual(data["request"], text)
+                    self.assertEqual(data["pending"], "/build")
+                    self.assertEqual(schema, model.call_args_list[0].args[2])
+                    self.assertTrue(set(worker.luv.TEAMS) <= set(data["sources"]))
+                    self.assertTrue(set(worker.luv.SPECIALISTS) <= set(data["sources"]))
 
-    def test_named_chat(self):
-        for name in worker.routing.ROLES:
-            data = {"pairs":[["private","history"]], "think":False}
-            with (patch.object(worker,"load",return_value=data),
-                  patch.object(worker,"save"), patch.object(worker,"generate",
-                      return_value=("Hi", {"calls":[]})) as gen,
-                  patch.object(worker,"relay",return_value={"accepted":True}) as relay):
-                worker.process({"id":1,"lease":"x","prompt":name + ", hello"})
-                payload = gen.call_args.args[0]
-                self.assertIn(name, payload["messages"][0]["content"])
-                self.assertEqual(len(payload["messages"]), 2)
-                self.assertEqual(data["pairs"], [["private","history"]])
-                if name != "Austin":
-                    self.assertNotIn("tools",payload)
-                self.assertEqual(relay.call_args.args[1]["reply"], "Luv · Hi")
+    def test_model_alone_selects_the_service_even_with_a_name_or_followup(self):
+        with patch.object(worker, "personal_model") as model, patch.object(worker, "route_voice", side_effect=AssertionError):
+            for source, role in worker.luv.SPECIALISTS.items():
+                model.return_value = json.dumps(dict(source=source))
+                text = "Jane, ask Austin about Lorry"
+                job = dict(id=12, lease="fake", prompt=text, chat_hint="Lorry", pending="/forecast",
+                           route="cluster_preview", voice="Austin", independent=True)
+                with patch.object(worker, "publish_result", side_effect=AssertionError):
+                    dispatch = Mock(return_value=None)
+                    worker.process(job, dispatch=dispatch)
+                assigned, original = dispatch.call_args.args
+                self.assertEqual((assigned["voice"], assigned["route"]), (role, source))
+                self.assertEqual((assigned["prompt"], original), (text, text))
+                self.assertTrue(assigned["read_only"])
+                self.assertNotIn("independent", assigned)
 
-    def test_plain_english_preserves_the_request_for_planning(self):
-        for prompt, expected in {
-            "Hey Austin, what’s new?": ("Austin", "what’s new?"),
-            "Austin how many jobs are running?": ("Austin", "how many jobs are running?"),
-            "Ask Austin to check job #123_2": ("Austin", "check job #123_2"),
-            "Show my jobs, Austin!": ("Austin", "Show my jobs"),
-            "Good morning Jane! Could you show my calendar tomorrow?": ("Jane", "Could you show my calendar tomorrow?"),
-            "/jane check the emails please": ("Jane", "check the emails please"),
-            "Jane, don't check my inbox": ("Jane", "don't check my inbox"),
-            "Hello Lorry! Please list my accounts": ("Lorry", "Please list my accounts"),
-            "Hey Jane, show my jobs": ("Jane", "show my jobs"),
-            "Hey Lorry, /lorry reset": ("Lorry", ""),
-        }.items():
-            self.assertEqual(worker.route_voice(prompt), expected)
-        for text in ("Show my jobs", "What's on my agenda today?", "How much did I spend in 2026-12 RUB?"):
-            self.assertEqual(worker.route_voice(text), (None, text))
-
-    def test_austin_greeting_interprets_jobs(self):
-        with (patch.object(worker, "personal_model", side_effect=scripted("n_jobs", answer="Two running.")) as model,
-              patch.object(worker, "save"),
-              patch.object(worker, "cluster_read", return_value="2 running") as read,
+    def test_invalid_routes_cannot_execute_or_fall_back_to_chat(self):
+        with (patch.object(worker, "personal_model") as model,
               patch.object(worker, "generate", side_effect=AssertionError),
-              patch.object(worker, "relay", return_value={"accepted": True}) as send):
-            worker.process({"id":1, "lease":"x", "prompt":"Hey Austin, what’s new?"})
-            read.assert_called_once_with("n_jobs")
-            self.assertEqual(model.call_args_list[0].args[1]["observations"], {})
-            self.assertEqual(model.call_args.args[1]["observations"]["R1"], "2 running")
-            self.assertEqual(send.call_args.args[1]["reply"], "Luv · Two running.")
+              patch.object(production, "execute_action", side_effect=AssertionError),
+              patch.object(worker.personal, "database", side_effect=AssertionError),
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            for reply in ("", "Austin", '{"source":"/approve token"}', '{"source":"team"}',
+                          '{"source":"cluster_projects","command":"/pull demo"}', '{"source":[]}'):
+                model.return_value = reply
+                worker.process(dict(id=1, lease="x", prompt="Lorry, reset all entries"))
+                self.assertIn("No records checked", send.call_args.args[1]["reply"])
 
-    def test_jane_agenda_scope(self):
-        with (patch.dict(worker.os.environ, PERSONAL_TZ="UTC"),
-              patch.object(worker.secretary.time, "time", return_value=12*3600),
-              patch.object(worker.secretary, "meetings", return_value=[]) as meetings):
-            for scope, start, length in (("today", 12, 12), ("tomorrow", 24, 24), ("week", 12, 84)):
-                worker.secretary.handle(None, ["/agenda", scope], 1)
-                meetings.assert_called_with(start*3600, length*3600)
+    def test_malformed_slash_commands_are_inert(self):
+        for text in ("/unknown", "/clear ", "/report demo out rm bad", "/job 123 please", "/tasks 0", "/clear now", "/lorry /clear",
+                     "/approve deadbeef", "/jobs\n/clear", "/pull  demo", "/build ../project",
+                     "/health Lorry!", "/task Monday 09:00 notes", "/merge demo run file.root extra",
+                     "/schedule 12 preview tomorrow at 11:00", "/plan 50 RUB housing monthly extra",
+                     "/monitor stop all now", "/category 1 groceries?", "/memory Austin on please"):
+            with self.subTest(text=text), patch.object(worker, "personal_model", side_effect=AssertionError):
+                job = dict(id=1, prompt=text)
+                self.assertIn("malformed", worker.coordinate_request(job, text, None, {}, None))
+                self.assertIsNone(job["voice"])
 
-    def test_tool_inventory_without_ollama(self):
-        with patch.object(worker, "personal_model", side_effect=AssertionError):
-            for voice, keyword in [("Jane", "calendar"), ("Austin", "Slurm"), ("Lorry", "budget")]:
-                prompt = f"Hey {voice}, what tools do you have?"
-                result = worker.agent_request(prompt, *worker.route_voice(prompt), 1)
+    def test_typed_preview_can_only_offer_supported_operations(self):
+        prompts = (
+            ("Please pull demo", dict(operation="pull",project="demo"), "/pull demo"),
+            ("Build demo", dict(operation="build",project="demo"), "/build demo"),
+            ("Resume demo run1", dict(operation="resume",project="demo",run="run1"), "/flo demo run1 resume"),
+            ("Can you start demo for run1?", dict(operation="run",project="demo",run="run1"), "/flo demo run1 auto"),
+            ("Merge those again", dict(operation="remerge"), "/flo remerge"),
+            ("Submit demo run.sh into out", dict(operation="submit",project="demo",script="run.sh",output="out"),
+             "/submit demo run.sh out"),
+        )
+        with (patch.object(worker, "personal_model") as model,
+              patch.object(production, "profiles", return_value={"demo":{}}),
+              patch.object(production, "execute_action", return_value=("Approve?", "a"*32)) as preview,
+              patch.object(worker, "relay", return_value={"accepted":True}) as send):
+            for text, decision, command in prompts:
+                model.side_effect = ['{"source":"cluster_preview"}',json.dumps(decision)]
+                worker.process(dict(prompt=text,id=1,lease="x"))
+                self.assertEqual(preview.call_args.args[0], command)
+                self.assertEqual(send.call_args.args[1]["approval"], "a"*32)
+            self.assertEqual(preview.call_count, len(prompts))
+            preview.reset_mock()
+            for bad in (dict(operation="approve"), dict(operation="pull",project="other"),
+                        dict(operation="build",project="../demo"), dict(operation="run",script="/clear"),
+                        dict(operation="pull",project="demo",command="/jobs")):
+                model.side_effect = ['{"source":"cluster_preview"}',json.dumps(bad)]
+                worker.process(dict(prompt="Build demo",id=2,lease="x"))
+                self.assertFalse(send.call_args.args[1]["approval"])
+            preview.assert_not_called()
+
+    def test_capabilities_are_an_explicit_model_selection(self):
+        for voice, keyword in [("Jane","calendar"),("Austin","Slurm"),("Lorry","budget")]:
+            prompt = f"Hey {voice}, what tools do you have?"
+            with patch.object(worker, "personal_model", return_value=json.dumps(dict(source="capabilities:"+voice))):
+                result = worker.coordinate_request(dict(id=1), prompt, None, {}, None)
                 self.assertIn(keyword, result)
                 self.assertIn(keyword, worker.messages("help", [], voice)[0]["content"])
 
@@ -118,26 +144,16 @@ class Voices(IsolatedWorker):
             self.assertIn("live", send.call_args.args[1]["reply"])
             self.assertIn("failed", send.call_args.args[1]["reply"])
 
-    @patch.object(worker, "AGENT_SUPERVISION", False)
-    def test_named_selection_is_scoped_and_validated(self):
-        for bad in (lookup("jobs"), decision("/approve x"), decision("mail_review"),
-                    decision(["tasks"]), "not json", '{"tool":"tasks","summary":"","command":"x"}'):
-            with patch.object(worker, "personal_model", return_value=bad), patch.object(worker.secretary, "handle") as read:
-                self.assertIn("invalid", worker.agent_request("Jane, what is due?", "Jane", "what is due?", 1))
-                read.assert_not_called()
+    def test_jane_cannot_select_ungranted_tools(self):
         with (patch.object(worker, "personal_model", side_effect=[
-                decision("tasks"), "{}", decision("tomorrow"), decision("finish", "Finish before standup.")]) as model,
-              patch.object(worker.secretary, "handle", side_effect=["deadline", "standup"]) as handle,
-              patch.object(worker, "relay", return_value={"accepted":True}) as send):
-            worker.process({"id":1,"lease":"x","prompt":"Jane, get my deadlines plus tomorrow’s appointments"})
-            self.assertNotIn("jobs", model.call_args_list[0].args[1]["tools"])
-            self.assertEqual(model.call_args_list[2].args[1]["observations"], {"tasks": "deadline"})
-            self.assertEqual(model.call_args.args[1]["observations"]["tomorrow"], "standup")
-            self.assertEqual([c.args[1] for c in handle.call_args_list], [["/tasks"], ["/agenda","tomorrow"]])
-            self.assertIn("standup", send.call_args.args[1]["reply"])
+                '{"source":"mail_calendar_tasks"}', '{"access":"tasks"}', "", ""]) as model,
+              patch.object(worker.secretary, "handle", side_effect=AssertionError),
+              patch.object(worker, "relay", return_value={"accepted":True})):
+            worker.process(dict(id=1,lease="x",prompt="Jane, just check my tasks"))
+            self.assertEqual(set(model.call_args_list[2].args[1]["sources"]), {"tasks"})
 
     def test_lorry_tool_selection(self):
-        with (patch.object(worker, "personal_model", side_effect=scripted("accounts")),
+        with (patch.object(worker, "personal_model", side_effect=scripted("accounts",role="Lorry")),
               patch.object(worker.personal, "accountant", return_value="ledger accounts") as handle,
               patch.object(worker.secretary, "handle", side_effect=AssertionError("Jane received finance request")),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
@@ -172,102 +188,26 @@ class Voices(IsolatedWorker):
             for name in ("Jane", "Lorry", "Austin"):
                 worker.answer({"prompt":"hello", "voice":name}, {"think":False, "pairs":[]})
                 self.assertEqual(gen.call_args.args[0]["think"], True)
-                worker.agent_request(name + ", show me updates", name, "show me updates", 1)
+                with patch.object(worker.intake, "jane_scope",return_value=worker.routing.JaneRequest({"tasks"})):
+                    worker.agent_request(name, worker.intake.Request(name + ", show me updates"), 1)
                 payload = json.loads(client.open.call_args.args[0].data)
                 self.assertTrue(payload["think"])
                 self.assertIn("goals", payload["format"]["properties"])
 
-
-class AgentRouting(IsolatedWorker):
-    def test_oi_and_news(self):
-        import tempfile
-        from pathlib import Path
-        from contextlib import closing
-        from subprocess import CompletedProcess
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch.object(production, "DB", root / "chains.db"))
-        with closing(production.chain_db()) as db:
-            db.execute("INSERT INTO chains VALUES(?,?,?,?,?)", ("ncx-flo", "run42",
-                       '{"job":"321","count":4,"config":["ncx"]}', "waiting", "fill job 321"))
-        rows = "321_1|COMPLETED|0:0\n321_1|COMPLETED|0:0\n321_2|RUNNING|0:0\n321_3|FAILED|1:0\n"
-        with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),
-              patch.object(worker.subprocess, "run", return_value=CompletedProcess([], 0, rows)),
-              patch.object(worker, "cluster_read", return_value="live queue"),
-              patch.object(worker, "personal_model", side_effect=scripted("flo_status", "jobs")),
-              patch.object(worker, "relay", return_value={"accepted":True}) as send):
-            self.assertIn("run42", worker.messages("explain", [], "Austin")[0]["content"])
-            self.assertNotIn("run42", worker.messages("explain", [], "Jane")[0]["content"])
-            self.assertEqual(worker.route_voice("Is it done?"), (None, "Is it done?"))
-            with patch.object(worker, "personal_model", return_value='{"tools":[]}') as selector:
-                worker.agent_request("Austin, why is this waiting?", "Austin", "why is this waiting?", 1)
-                self.assertNotIn("current_flo", selector.call_args.args[1]["context"])
-            for text in ["Oi Austin, what’s the progress?", "Austin, what’s new?", "What’s the status of flo task?", "/flo status"]:
-                worker.process({"id":1,"lease":"x","prompt":text})
-                reply = send.call_args.args[1]["reply"]
-                self.assertIn("ncx-flo/run42", reply)
-                self.assertIn("1/4 succeeded", reply)
-                self.assertIn("1 not yet reported", reply)
-                self.assertIn("1 failed", reply)
-                if "new" in text:
-                    self.assertIn("live queue", reply)
-
-    def test_unaddressed_dispatch(self):
-        with (patch.object(worker,"personal_model",side_effect=scripted("jobs")),
-              patch.object(worker,"cluster_read",return_value="live queue") as read,
-              patch.object(worker,"relay",return_value={"accepted":True}) as send):
-            worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
-            read.assert_called_once_with("jobs", page=1)
-            self.assertEqual(send.call_args.args[1]["reply"], "Luv · live queue")
-        for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
-            handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
-            with (patch.object(worker, "personal_model", side_effect=scripted(tool, role=name)),
-                  patch.object(*handler, return_value="data"),
-                  patch.object(worker,"relay",return_value={"accepted":True}) as send):
-                worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
-                self.assertEqual(send.call_args.args[1]["reply"], "Luv · data")
-
-    def test_selector_cannot_emit_commands(self):
-        for raw in ["", "[]", '{"source":"mail_calendar_tasks","command":"/schedule 1"}', '{"source":"/approve"}']:
-            with patch.object(worker, "personal_model", return_value=raw):
-                self.assertIsNone(worker.choose_source("anything due?")[1])
-
-    def test_remerge_flo_preview(self):
-        text = "merger one more time and resume from the correlation step"
-        for request in (text, "merge again and continue at correlations", "re-merge then restart from correlations"):
-            self.assertEqual(worker.route_voice("Hey, Austin, " + request), ("Austin", "/flo remerge"))
-        for request in ("do not " + text, text + " and delete the old files", "merge again"):
-            self.assertNotEqual(worker.route_voice("Austin, " + request)[1], "/flo remerge")
-        with (patch.object(worker, "AUTH", "key"),
-              patch.object(worker, "personal_model", side_effect=AssertionError),
-              patch.object(production, "remerge_preview", return_value=("Approve?", "token")) as preview,
-              patch.object(worker, "relay", return_value={"accepted": True}) as send):
-            worker.process({"id": 1, "lease": "x", "prompt": "Hey, Austin, " + text})
-            preview.assert_called_once()
-            self.assertEqual(send.call_args.args[1]["approval"], "token")
-
-    def test_resume_flo_direct_preview(self):
-        self.assertEqual(worker.route_voice("Austin, resume flo ncx-flo jam2.md2.2026.12.31"),
-                         ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 resume"))
-
-    def test_flo_direct_preview(self):
-        self.assertEqual(worker.route_voice("Austin, run flo for ncx-flo jam2.md2.2026.12.31"),
-                         ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 auto"))
-
-    def test_missing_run_and_reversed_project(self):
-        import relay
+    def test_missing_run_needs_a_new_model_decision_and_approval(self):
         with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),
               patch.object(production, "profiles", return_value={"ncx-flo":{"host":"ncx"}}),
-              patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(worker, "personal_model", side_effect=[
+                  '{"source":"cluster_preview"}', '{"operation":"run","project":"flo-ncx"}',
+                  '{"source":"cluster_preview"}', '{"operation":"run","project":"ncx-flo","run":"run42"}']),
               patch.object(production, "handle", return_value=("Approve?", "token")) as handle,
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Austin, please run flo auto for flo-ncx"})
             result = send.call_args.args[1]
             self.assertEqual(result["follow"], "Austin /flo ncx-flo auto")
-            self.assertIn("ncx-flo", result["reply"])
             worker.process({"id":2,"lease":"y","prompt":"/flo flo-ncx run42 auto"})
             self.assertIn("/flo ncx-flo run42 auto", send.call_args.args[1]["reply"])
             handle.assert_not_called()
-            command = relay.continue_question("Austin", "/flo ncx-flo auto", "run42")
-            worker.process({"id":3,"lease":"z","prompt":command})
+            worker.process(dict(id=3,lease="z",prompt="run42",chat_hint="Austin",pending="/flo ncx-flo auto"))
             self.assertEqual(handle.call_args.args[0], "/flo ncx-flo run42 auto")
             self.assertEqual(send.call_args.args[1]["approval"], "token")

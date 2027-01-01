@@ -1,13 +1,11 @@
 """Private budget analysis for the single Telegram owner."""
 import io
-import routing
 import json
 import re
-from calendar import monthrange, month_name, month_abbr
+from calendar import monthrange
 from collections import Counter, defaultdict
 from contextlib import closing
 from decimal import Decimal
-from dataclasses import dataclass
 from datetime import date, timedelta
 from hashlib import sha256
 from statistics import median_low
@@ -313,7 +311,7 @@ def review_groups(con, currency, account=None):
         yield (name, key), sorted(rows, key=lambda r: (r["day"], r["id"]))
 
 
-def review(con, currency=None, account=None, *, vendors=False):
+def review(con, currency=None, account=None, *, vendors=False, follow=None):
     """Show a single unresolved merchant. Its entry ID remains valid across restarts."""
     pending = []
     currencies = [currency] if currency else [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries")]
@@ -328,6 +326,8 @@ def review(con, currency=None, account=None, *, vendors=False):
     if not pending:
         return ""
     amount, cur, entry, (name, text), count, rows = max(pending, key=lambda p: (p[1], p[0]))
+    if follow is not None:
+        follow["charge_id"] = entry
     examples = {}
     for row in reversed(rows):
         example = label(re.sub(r"\d+", "…", merchant_text(row["description"])))
@@ -340,7 +340,7 @@ def review(con, currency=None, account=None, *, vendors=False):
             f"{len(rows)} charges totaling {fmt(total)} {cur} · {count} recorded month(s).\n"
             f"Dates · {rows[0]['day']} to {rows[-1]['day']}\n"
             f"Examples · {samples}\n"
-            "Just send the category, for example groceries, transport or transfer.\n"
+            "Choose a category such as groceries, transport or transfer.\n"
             f"Reply /classify {entry} CATEGORY to apply it to past and future matches on {name}.")
 
 
@@ -371,14 +371,14 @@ def suggest_charge(con, entry, text, ask):
             f"Reply /classify {entry} CATEGORY to set a rule for past and future matches.")
 
 
-def classification_help(con, entry=None):
+def classification_help(con, entry=None, *, follow=None):
     """Keep a supplied debit in focus, even if another merchant is next for review."""
     lines = []
     if entry and not con.execute("SELECT 1 FROM entries WHERE id=? AND cents<0", (entry,)).fetchone():
         lines.append(f"#{entry} is not a recorded debit. Nothing changed.")
         entry = None
     rows = []
-    question = review(con) if not entry else ""
+    question = review(con, follow=follow) if not entry else ""
     if question:
         lines.append(question)
     elif not entry:
@@ -636,63 +636,6 @@ def chart(job, currency, months, spending, groups):
     return "Spending charts queued for Telegram."
 
 
-def ledger_request(text):
-    """Exact owner intents. Only a direct classification imperative may start a scan."""
-    q = routing.phrase(text)
-    if re.fullmatch(r"(?:re)?classify (?:all )?(?:my |the )?(?:spendings?|expenses|purchases|transactions|charges)", q):
-        if re.search(r"[?？]", text) or re.match(r"(?i)^(?:can|could|would) you ", text):
-            return "scan_help", None
-        return "scan", None
-    if re.fullmatch(r"(?:clear|reset|delete|remove)(?: (?:all )?(?:the |my )?"
-                    r"(?:ledger|books|transactions|entries)(?: (?:in|from) (?:the |my )?ledger)?)?", q):
-        return "reset_help", None
-
-    # Require explicit transaction language for a correction. Short vendor
-    # shortcuts still preview a recurring rule.
-    literal = " ".join(text.lower().split()).rstrip(".!")
-    correction = re.fullmatch(
-        r"(?:please )?(?:(?:re)?classify |mark )?(?:(transaction|charge|payment|entry) )?"
-        r"#?([1-9][0-9]{0,17}) (?:is|as) (?:a |an )?(public transport|[a-z]+)( payment| expense| charge)?",
-        literal.rstrip("?？"))
-    if correction and (correction[1] or correction[4]):
-        category = "housing" if correction[3] == "rent" else correction[3]
-        if category in CHARGE_CATEGORIES:
-            return ("correction_preview" if re.search("[?？]", text) else "correct_entry",
-                    (correction[2], category))
-
-    # Preserve the full name and amount even in a conversational correction.
-    due = re.search(r" (?:on|around|near) (?:the )?([0-9]{1,2})(?:st|nd|rd|th)?"
-                    r"(?: of (?:each|every|the) month| every month| monthly)?$", q)
-    if due:
-        q = q[:due.start()]
-    amount = r"([0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:[.]([0-9]{2}))?"
-    repeat = r"(?:each month|every month|monthly|a month|per month)"
-    purpose = r"(?:for|on) (?:my )?(?:rent|housing)"
-    rent = re.fullmatch(r"i (?:pay|spend) " + amount + r"(?: ([a-z]{3})| ₽)? (?:"
-                        + repeat + " " + purpose + "|" + purpose + " " + repeat + ")", q)
-    if rent:
-        integer, fraction, currency = rent.groups()
-        cents = int(integer.replace(",", "").replace(" ", "")) * 100 + int(fraction or 0)
-        if not cents or (due and not 1 <= int(due[1]) <= 31):
-            return "payment_help", None
-        return "payments", (None, cents, "RUB" if "₽" in q else (currency or "").upper(),
-                            int(due[1]) if due else None)
-    match = re.fullmatch(
-        r"(?:(?:check|double[- ]check|recheck)(?: (?:once )?again)?[, ]+(?:because |as )?)?"
-        r"(?:i (?:pay|paid|send|sent|transfer|transferred)(?: to)?|(?:check|find|show) (?:my )?payments to)"
-        r" (.{2,100}?) (?:of )?" + amount + r"(?: ([a-z]{3})| ₽)?(?: every month| monthly| a month| per month)?", q)
-    if match:
-        name, integer, fraction, currency = match.groups()
-        cents = int(integer.replace(",", "").replace(" ", "")) * 100 + int(fraction or 0)
-        if cents and re.search(r"[^\W\d_]{2}", name):
-            if due and not 1 <= int(due[1]) <= 31:
-                return "payment_help", None
-            return "payments", (name, cents, "RUB" if "₽" in q else (currency or "").upper(),
-                                int(due[1]) if due else None)
-    if re.fullmatch(r"(?:check|double[- ]check|recheck)(?: (?:once )?again)?", q):
-        return "payment_help", None
-
-
 def payment_distance(day, due):
     """Closest monthly due date, including early or late month-boundary postings."""
     first = day.replace(day=1)
@@ -826,134 +769,6 @@ def payment_report(con, name, cents, currency, due=None):
     return "\n".join(lines)
 
 
-CATEGORY_ALIASES = {"rent": "housing", "petrol": "gas", "fuel": "gas", "restaurants": "dining"}
-MONTH_NUMBER = {name.casefold(): n for n in range(1, 13) for name in (month_name[n], month_abbr[n])}
-CURRENCY_CODES = frozenset("rub usd eur gbp cad aud jpy cny chf inr kzt gel aed".split())
-
-
-def period_text(text):
-    """Normalize date references for read and draft parsing only."""
-    words = text.casefold().split()
-    # The English modal introduces a question. Keep an actual month in the
-    # same request ("May I check my budget for May?").
-    if len(words) > 1 and words[0] == "may" and words[1] in {"i", "we", "you"}:
-        words = words[2:]
-    return " ".join(words)
-
-
-@dataclass(frozen=True)
-class Spending:
-    """A complete, literal read. Unconsumed words go back to the specialist."""
-    category: str = ""
-    merchants: tuple = ()
-    month: str = ""
-    year: str = ""
-    currency: str = ""
-    group_by: str = ""
-
-    @property
-    def category_read(self):
-        if self.category and not (self.group_by or self.year or self.merchants):
-            return self.category, self.month or None, self.currency or None
-
-    @property
-    def total_read(self):
-        if not (self.category or self.group_by or self.year) and len(self.merchants) <= 1:
-            return self.month or None, self.currency or None, next(iter(self.merchants), None)
-
-
-# The same grouping field applies to exact and model-interpreted requests.
-INTERVAL = re.compile(r"\b(?:(?:each|every|per|by) (week|month|year)|(week|month|year)ly)\b")
-
-
-def intervals(text):
-    # Quoted merchant names are literal values, never grouping instructions.
-    for match in INTERVAL.finditer(routing.unquoted(text)):
-        yield match[1] or match[2], match.span()
-
-
-def parse_spending(text):
-    """Recognize exact totals and series using the same suffix grammar."""
-    q = routing.phrase(text).removeprefix("check ")
-    category, merchants = "", ()
-    group = ""
-    # A grouping is independent of its position relative to the date.
-    units = list(intervals(q))
-    if len(units) == 1 and "average" not in q:
-        group, (start, end) = units[0]
-        q = " ".join((q[:start] + q[end:]).split())
-    for stem in ("show me my spending", "show my spending", "how much did i spend",
-                 "how much have i spent", "how much do i spend", "what did i spend",
-                 "what have i spent", "how did i do"):
-        if q.startswith(stem + " ") or group and q == stem:
-            words = q[len(stem):].split()
-            break
-    else:
-        match = re.fullmatch(
-            r"(?:what are|what is|what's|show(?: me)?) (?:my )?(?:average (?:monthly )?)?"
-            r"(public transport|[a-z]+) (?:costs?|expenses?|spending|payments?|charges?)(?: (.+))?", q)
-        if not match or match[1] not in CATEGORIES:
-            return None
-        category, words = match[1], (match[2] or "").split()
-
-    currency = month = year = ""
-    # Consume complete fields from the right. A three-letter merchant word
-    # alone never establishes a currency. Quoted names are a single value.
-    while words:
-        if not currency and words[-1] in CURRENCY_CODES and words[-2:-1] != ["at"]:
-            currency = words.pop().upper()
-        elif not month and not year and words[-2:] in (["this", "month"], ["last", "month"]):
-            first = date.today().replace(day=1)
-            month = (first - timedelta(days=int(words[-2] == "last"))).isoformat()[:7]
-            del words[-2:]
-        elif not month and not year and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", words[-1]):
-            month = words.pop()
-        elif not month and not year and re.fullmatch(r"[1-9]\d{3}", words[-1]):
-            if len(words) > 1 and words[-2] in MONTH_NUMBER:
-                month = f"{words[-1]}-{MONTH_NUMBER[words[-2]]:02d}"
-                del words[-2:]
-            elif len(words) > 1 and words[-2] in {"in", "for", "during"}:
-                year = words.pop()
-            else:
-                break
-        else:
-            break
-        if words and words[-1] in {"in", "for", "during"}:
-            words.pop()
-
-    if words[:1] == ["on"] and not category:
-        category = " ".join(words[1:])
-        category = CATEGORY_ALIASES.get(category, category)
-        if category not in CATEGORIES:
-            return None
-    elif words[:1] == ["at"]:
-        labels = []
-        names = " ".join(words[1:])
-        if not names:
-            return None
-        # Preserve quoted names containing conjunctions. For an unquoted
-        # multi-word name, require a literal proper name in the original.
-        parts = [names] if names.count('"') == 2 and names.startswith('"') and names.endswith('"') else names.split(" and ")
-        original = " ".join(text.split())
-        for part in parts:
-            name = part.removeprefix("at ")
-            if name.startswith('"') and name.endswith('"') and len(name) > 2:
-                name = name[1:-1]
-            elif not re.fullmatch(r"[\w.&+-]+", name) and name.title() not in original:
-                return None
-            labels.append(name)
-        merchants = tuple(dict.fromkeys(labels))
-    elif words:
-        return None
-    if category or merchants or month or currency or group or year:
-        return Spending(category, merchants, month, year, currency, group)
-
-
-def spending_request(text):
-    request = parse_spending(text)
-    return request and request.total_read
-
-
 def category_brief(con, category, currency, target, months, totals, counts, previous):
     """Summarize posted amounts, keeping potential miscategorizations separate."""
     amount = totals[target]
@@ -1075,67 +890,18 @@ def remember(con, question, reply):
         con.execute("DELETE FROM finance_chat WHERE id NOT IN (SELECT id FROM finance_chat ORDER BY id DESC LIMIT 8)")
 
 
-def answer(con, question, job, ask):
-    q = question.lower().strip().rstrip(".!?")
-    question_mark = "?" in question or "？" in question
-    if q == "forget me" and question_mark:
-        return "Nothing changed. Use Lorry, forget me to clear preferences, merchant rules and finance chat."
-    if q == "forget me":
-        with con:
-            con.execute("DELETE FROM needs")
-            con.execute("DELETE FROM merchant_rules")
-            if chat_history(con):
-                con.execute("DELETE FROM finance_chat")
-        return "Cleared my conversation, merchant rules and category preferences. Entries and limits are unchanged."
-    # This legacy conversational path runs only on the worker. The relay
-    # imports the ledger helpers without any of the specialist modules.
-    import budgets
-    import reasoning
-    budget = budgets.Budget(budgets.context_size(), budgets.setting("AGENT_MAX_TOKENS")).history()
-    history = reasoning.recent_history(chat_history(con), budget)
-    prefs = dict(con.execute("SELECT category,essential FROM needs"))
-    match = re.fullmatch(r"(?:remember (?:that )?)?(public transport|\w+) (?:is|are) (essential|flexible|optional)", q)
-    if match and match[1] in CATEGORIES:
-        category, need = match[1], match[2] == "essential"
-        if question_mark:
-            return f"Nothing changed. To set this preference, say “Lorry, remember {category} is {match[2]}”."
-        with con:
-            con.execute("INSERT OR REPLACE INTO needs VALUES(?,?)", (category, need))
-        return f"I’ll remember {category} as {'essential' if need else 'flexible'}."
-    reply = analyse(con, question, q, job, ask, history, prefs)
-    if pairs := reasoning.recent_history([(question, reply)], budget):
-        remember(con, *pairs[0])
-    return reply
-
-
-def analyse(con, question, q, job, ask, history, prefs):
-    now = date.today().isoformat()[:7]
+def budget_report(con, job, currency="", limit=6, *, chart_request=False):
     import planning
+    now = date.today().isoformat()[:7]
     currencies = planning.currencies(con)
     if not currencies:
-        return "Send Lorry, then upload a statement so I can calculate your budget."
-    selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
-    if request := parse_spending(question):
-        if request.category_read:
-            return category_report(con, *request.category_read, now)
-        if request.total_read:
-            return spending_total(con, request.total_read)
-    explicit = re.search(r"\b(?:budget|forecast|spending|in) ([A-Z]{3})$", question.rstrip(".!?"))
-    if explicit:
-        selected.add(explicit[1])
-    if len(selected) > 1 or (not selected and len(currencies) > 1) or selected - set(currencies):
+        return "Send /lorry, then upload a statement so I can calculate your budget."
+    cur = currency.upper() or (currencies[0] if len(currencies) == 1 else "")
+    if cur not in currencies:
         return "Include one currency in your question. Available currencies include " + ", ".join(currencies)
-    cur = next(iter(selected), currencies[0])
-    span = re.search(r"\b(\d+) months?\b", q)
-    limit = int(span[1]) if span else 6
     if not 1 <= limit <= 24:
         return "Choose 1 to 24 recorded months."
-    chart_request = re.search(r"\b(graphs?|charts?|plot|visuali[sz]e)\b", q)
-    if not chart_request and re.search(
-            r"\b(forecast|extrapolate|free money|spare money|disposable|left over|left to spend|"
-            r"have left|can i spend|can i afford|left after|bills?|pay for|need to pay|recurring|necessities|"
-            r"monthly plan|summari[sz]e|summary|прогноз|обязательные|останется)\b", q):
-        return monthly(con, cur, now, limit)
+    prefs = dict(con.execute("SELECT category,essential FROM needs"))
     rows = con.execute("""SELECT substr(day,1,7) AS m, category, cents FROM entries
         WHERE currency=? AND category!='transfer' AND substr(day,1,7)<=?
         ORDER BY m DESC""", (cur, now))
@@ -1196,9 +962,9 @@ def analyse(con, question, q, job, ask, history, prefs):
     if prefs:
         lines.append("Your choices · " + ", ".join(
             f"{k} {'essential' if v else 'flexible'}" for k, v in sorted(prefs.items())))
-    lines.append("Partial statements can skew averages. Tell me e.g. “Lorry, transport is flexible”.")
+    lines.append("Partial statements can skew averages. Use /needs transport flexible to adjust preferences.")
     if chart_request:
         lines.append(chart(job, cur, months, spending, totals) if spent else "No expenses to plot.")
-    elif re.fullmatch(r"(?:what(?:'s|’s| is) my |my )?budget(?: [a-z]{3})?", q):
+    else:
         lines.append(monthly(con, cur, now, limit))
     return "\n".join(lines)

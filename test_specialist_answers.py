@@ -61,7 +61,7 @@ def final(text):
 
 class Answers(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
+        self.enterContext(named_routes("Lorry"))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5,
@@ -110,15 +110,15 @@ class Answers(unittest.TestCase):
         self.assertEqual(overview["largest"]["id"], 2)
         self.assertNotIn("hidden", str(lorry.chat_history(self.db)))
         self.assertEqual(diagnostics.snapshot()["last"]["generations"][-2], ("answer", 456, 23, 16384))
-        self.process("And what did housing cost?", response({"message": {"content": '{"source":"financial_records"}'}}),
+        self.process("And what did housing cost?",
                      *first_read("category_summary", category="housing"), *inspected(), final("Housing is 1,500 RUB."), approval())
         result = self.process("But I paid roughly 25000 RUB a month in rent",
-                              response({"message": {"content": '{"source":"financial_records"}'}}),
+
                               *first_read("payment_matches", amount=25000, currency="RUB"),
                               *inspected(), final("Check transfer #4. The amount alone cannot confirm rent."), approval())
         self.assertIn("transfer #4", result)
-        self.assertIn("1,500 RUB", str(self.inputs[1]["context"]["recent_exchanges"]))
-        self.assertNotIn("record_rent", self.inputs[1]["sources"])
+        self.assertIn("1,500 RUB", str(self.inputs[0]["context"]["recent_exchanges"]))
+        self.assertNotIn("record_rent", self.inputs[0]["sources"])
         self.assertNotIn("rent_history", self.inputs[-2]["observations"])
         evidence = next(iter(self.inputs[-1]["observations"].values()))
         self.assertEqual(evidence["months"][str(self.day)[:7]]["closest"][0]["id"], 4)
@@ -131,7 +131,7 @@ class Answers(unittest.TestCase):
         request, = self.requests
         self.assertTrue(request["stream"])
         self.assertIn("scope", request["format"]["properties"])
-        self.assertIn("category", self.inputs[0]["sources"])
+        self.assertIn("category_summary", self.inputs[0]["sources"])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("Private label", str(request))
         self.assertNotIn("1,500", reply)
@@ -161,8 +161,9 @@ class Answers(unittest.TestCase):
                 [(self.last.isoformat(), "RUB"), (earlier.isoformat(), "USD")])
         for question, excluded in [("what are my housing expenses in RUB?", "#4"),
                                    ("how much did I spend on housing last month in RUB?", "1,500.00")]:
-            self.process("Lorry, " + question, final(lead("category")), *inspected(), final("Checked."), approval())
-            category = self.inputs[-1]["observations"]["R1"]
+            self.process("Lorry, " + question, *first_read("category_summary", category="housing", currency="RUB",
+                              month=str(self.day if excluded=="#4" else self.last)[:7]), *inspected(), final("Checked."), approval())
+            category = self.inputs[-1]["observations"]["R1"]["category_detail"]
             self.assertIn("50,000.00 RUB", category)
             self.assertNotIn(excluded, category)
 
@@ -216,7 +217,7 @@ class Answers(unittest.TestCase):
         self.assertEqual(trace["calls"], 9)
 
     def test_selector_timeout_does_not_disable_verification_or_replay_reads(self):
-        turn = reasoning.Turn("Why did the job fail?", "", supervisor_role="Austin")
+        turn = reasoning.Turn("Why did the job fail?", "", supervisor_role="Austin", review=True)
         with patch.object(worker, "personal_model", side_effect=[
                 '{"goals":["Check failure"]}', worker.ThinkingLimit,
                 '{"tool":"detail","final_read":true}',
@@ -282,7 +283,9 @@ class Answers(unittest.TestCase):
 
     @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_repeated_read_can_finish_without_another_query(self):
-        result = self.process("Lorry, compare my expenses", final(lookup("spending_overview")), structured({}),
+        scope = json.loads(lookup("spending_overview"))
+        scope["scope"]["intent"] = "compare"
+        result = self.process("Lorry, compare my expenses", structured(scope), structured({}),
                               select("spending_overview"), structured({}), final("Essential categories total 9,600 RUB."))
         self.assertIn("9,600", result)
         self.assertNotIn("format", self.requests[-1])
@@ -309,7 +312,7 @@ class Answers(unittest.TestCase):
                                       "message": {"content": "private partial"}}), "model_output_limit"),
                            (final('{"rows":[{"label":"private partial"}]}'), "unsafe_answer"),
                            (final("I saved private partial"), "unsafe_answer")]:
-            reply = self.process("Lorry, what are my housing expenses?", final(lead("category")),
+            reply = self.process("Lorry, what are my housing expenses?", *first_read("category_summary", category="housing"),
                                  *inspected(), bad, TimeoutError())
             self.assertNotIn("1,500.00", reply)
             self.assertNotIn("Private label", reply)

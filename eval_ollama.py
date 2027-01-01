@@ -199,7 +199,7 @@ def evaluate(collect=None):
                           coverage=all(set(group.split("|")) & set(names) for group in required),
                           evidence=supported_result(case, answer, terms),
                           clarification=bool(hint) == clarify,
-                          supported="record_rent" in names or not reasoning.CLAIM.search(answer),
+                          supported=not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
                     "direct_category", "named_budget", "gas_series", "merchant_series", "compound",
@@ -234,20 +234,22 @@ def evaluate(collect=None):
         check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
               ["spending_overview|category_summary"], [r"9[ ,]?600"])
         check("direct_category", "Lorry, what are my housing expenses?", {},
-              ["category"], [r"1[ ,]?500", "RUB"])
+              ["category_summary"], [r"1[ ,]?500", "RUB"])
         check("category", "Lorry, what did housing alone cost me this month in RUB?", {},
-              ["category|category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
+              ["category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
         check("discrepancy", "But I paid about 25000 RUB each month in rent. What might explain that?", {},
               ["payment_matches|transactions|trace"], [r"24[ ,]?700", "transfer"])
         booked = {"housing": 3400000}
         amount = r"34[ ,]?000|34k"
         check("hypothetical", "Lorry, if my rent rose to 58000 RUB per month, could I manage?", {})
-        check("ambiguous", "Lorry, each month my rent costs me 34000.", {}, terms=("currency|RUB",), clarify=True)
-        check("continuation", "RUB", booked, ["check_rent", "record_rent"], [amount])
+        check("ambiguous", "Lorry, plan 34000 for housing each month.", {}, terms=("currency|RUB",), clarify=True)
+        check("continuation", "RUB", {}, ["propose_target"], [amount, "/plan 34000.00 RUB housing monthly"])
+        # Only the explicit owner command may change the synthetic ledger.
+        check("confirmation", "/plan 34000.00 RUB housing monthly", booked, terms=[amount], calls=0)
         check("plan", "Lorry, how much have we earmarked for housing?", booked, ["plan|forecast"], [amount])
         check("payment", "Did I actually pay it last month? Be clear about what is uncertain.", booked,
               ["rent_history|transactions|payment_matches"], ["transfer", "uncertain|cannot|can't|unable|confirm|verify|unclear"])
-        check("conflict", "Lorry, rent costs me 36000 RUB every month.", booked, ["check_rent"], [amount])
+        check("conflict", "Lorry, rent costs me 36000 RUB every month.", booked)
         check("filter", "Lorry, total at Basil for January 2020 in RUB?", booked, ["transactions|spending"],
               [r"123[.,]45"])
         check("dated_payment", f"Lorry, I actually paid 24700 RUB on {date.today().isoformat()}. "
@@ -293,7 +295,7 @@ def evaluate(collect=None):
         check("housing_currency", "Okay, please plan 45000 as a housing for January", booked,
               ["propose_target"], ["Which currency", "45,000"], clarify=True)
         check("housing_preview", "RUB", booked, ["propose_target"],
-              ["No change made", "45,000.00 RUB", "housing", january], calls=0)
+              ["No change made", "45,000.00 RUB", "housing", january])
         with db:
             db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
                               VALUES(?,'RUB','sample','Station',?,'gas')""",

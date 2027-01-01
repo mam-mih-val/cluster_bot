@@ -28,16 +28,9 @@ def reviewed(tool, answer, *bindings):
 SOURCES = {"Lorry": "financial_records", "Jane": "mail_calendar_tasks", "Austin": "cluster_projects"}
 
 
-def named_routes():
-    """Supply Luv's decision in tests scripting only the downstream specialist calls."""
-    select = worker.luv.select
-
-    def decide(ask, data, choices, scope):
-        if data.get("addressed") and not scope:
-            ask = Mock(return_value=json.dumps(dict(source=SOURCES[data["addressed"]])))
-        return select(ask, data, choices, scope)
-
-    return patch.object(worker.luv, "select", decide)
+def named_routes(role="Lorry"):
+    """Pin the coordinator's response for specialist-only tests."""
+    return patch.object(worker.luv, "select", return_value=SOURCES[role])
 
 
 def scripted(*sources, role="Austin", arguments=None, answer=None):
@@ -87,6 +80,7 @@ class Departments(unittest.TestCase):
     def turn(self, role="Austin"):
         turn = reasoning.Turn("Investigate the delay", "Lead", supervisor_role=role,
                               department=delegation.Department(role), review_capacity=13312)
+        turn.enable_review()
         turn.context["recent_exchanges"] = [["Private history", "Old answer"]]
         return turn
 
@@ -213,6 +207,7 @@ class Departments(unittest.TestCase):
 
     def test_missing_scope_requires_repair_before_first_read(self):
         turn = self.turn()
+        turn.review = False
         turn.question = "What's waiting?"
         read = Mock(return_value="Pending")
         turn.register("jobs", "Queue", read)
@@ -239,6 +234,7 @@ class Departments(unittest.TestCase):
 
     def test_short_lookups_require_approval_and_actions_keep_receipts(self):
         turn = self.turn()
+        turn.review = False
         turn.question = "Lookup"
         turn.bind_read("jobs", "Queue", lambda: "Pending.")
         ask = Mock(side_effect=["Pending.", ruling()])

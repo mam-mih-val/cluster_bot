@@ -83,7 +83,8 @@ class ProductionTest(unittest.TestCase):
             "/submit bmn run.sh ../oops",
             "/submit bmn *.sh out",
         ):
-            self.assertIsNone(self.request(prompt)[1])
+            with self.assertRaises(prod.PreflightError):
+                self.request(prompt)
 
     def test_changed(self):
         _, token = self.request(self.submit)
@@ -148,7 +149,7 @@ class ProductionTest(unittest.TestCase):
         latest.write_text("[100%] Built target flo\n")
         (build / "ornith-build.secret12").symlink_to(self.script)
         (build / "ornith-build.bad.name").write_text("private\n")
-        reply, _ = self.request("Did BMN build successfully?")
+        reply, _ = self.request("/buildlog bmn")
         self.assertIn(latest.name, reply)
         self.assertIn("appears successful", reply)
         sent = []
@@ -244,7 +245,7 @@ class ProductionTest(unittest.TestCase):
     def test_registration(self):
         prod.CONFIG.unlink()
         text, token = self.request(
-            f"Register a project called bmn located at {self.repo} on my cluster."
+            f"/addproject bmn {self.repo}"
         )
         self.assertIn("1 batch", text)
         self.assertFalse(prod.CONFIG.exists())
@@ -451,8 +452,9 @@ class ProductionTest(unittest.TestCase):
         prod.CONFIG.write_text(json.dumps({"ncx_flo": prod.profiles()["bmn"]}))
         old = self.git("rev-parse", "HEAD")
         text = "Update the ncx-flo project on the cluster from git"
-        self.assertEqual(prod.normalize(text), "/pull ncx-flo")
-        reply, token = self.request(text)
+        with self.assertRaises(prod.PreflightError):
+            self.request(text)
+        reply, token = self.request("/pull ncx_flo")
         self.assertIn("Fast-forward", reply)
         self.assertTrue(token)
         self.assertEqual(old, self.git("rev-parse", "HEAD"))
@@ -460,11 +462,6 @@ class ProductionTest(unittest.TestCase):
         self.assertNotEqual(old, self.git("rev-parse", "HEAD"))
 
     def test_english_requests(self):
-        self.assertEqual(prod.normalize("Please rebuild the bmn project."), "/build bmn")
-        for prompt in ("Read the latest build log for ncx-flo", "Did ncx-flo build successfully?",
-                       "Did the build for ncx-flo succeed?"):
-            self.assertEqual(prod.normalize(prompt), "/buildlog ncx-flo")
-        self.assertEqual(prod.normalize("Start the full pipeline for bmn as run43 from run42"),
-                         "/flo bmn run43 auto from run42")
         for prompt in ("Don't update bmn", "Update bmn and delete files", "How do I pull bmn?"):
-            self.assertEqual(prod.normalize(prompt), prompt)
+            with self.assertRaises(prod.PreflightError):
+                self.request(prompt)

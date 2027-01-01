@@ -16,7 +16,7 @@ import time
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 
-from evidence import ReadResult
+from evidence import ReadResult, excerpt_terms
 import personal
 import routing
 
@@ -332,13 +332,17 @@ def preview(msg, question):
     text = msg["text"]
     if len(text) <= 800:
         return text
-    words = [re.escape(w) for w in re.findall(r"\w{2,}", question.casefold())
-             if w not in {"do", "did", "have", "any", "about", "the", "my", "from", "mail", "email", "emails"}]
-    match = re.search(r"deadline|due by|please submit|дедлайн|до \d|\d{4}-\d\d-\d\d"
-                      + "".join("|" + w for w in words), text[400:], re.I)
-    if not match:
+    words = {w for w in excerpt_terms(question) if len(w) >= 2
+             and w not in {"do", "did", "have", "any", "about", "the", "my", "from", "mail", "email", "emails"}}
+    tail = text[400:].casefold()
+    deadline = re.search(r"deadline|due by|please submit|дедлайн|до \d|\d{4}-\d\d-\d\d", tail)
+    first = min((pos for word in words if (pos := tail.find(word)) >= 0),
+                default=len(tail))
+    if deadline:
+        first = min(first, deadline.start())
+    if first == len(tail):
         return text[:800]
-    start = 400 + max(0, match.start() - 100)
+    start = 400 + max(0, first - 100)
     return text[:390] + " … " + text[start:start+400]
 
 
@@ -430,9 +434,7 @@ def scan(con, ask=None, *, recheck=False):
 def review(ask, question, *, search=None):
     if question == SCAN:
         question = REVIEW
-    search = search or routing.mail_filters(question)
-    if search.ambiguous:
-        raise personal.InputError(MAIL_CLARIFICATION)
+    search = search or routing.MailSearch(topic="" if question == REVIEW else question)
     query = INCOMING
     if search.sender:
         query += f' from:"{search.sender}"'
@@ -554,15 +556,14 @@ def meetings(now, horizon):
         yield event["id"], ts, start.get("date"), title, until
 
 
-def organizer(event_ids, question):
+def organizer(event_ids, position=None):
     if not event_ids:
         return "Which event? Ask for your agenda first, for example /agenda tomorrow."
-    position = next((i for i, word in enumerate(("first", "second", "third")) if word in question), None)
     if position is None and len(event_ids) > 1:
         return "Which event on the last agenda? Try “Who organized the first one?”"
-    if (position or 0) >= len(event_ids):
+    if position is not None and not 1 <= position <= len(event_ids):
         return "That event isn't on the last agenda. Try /agenda."
-    event = api(EVENTS + "/" + quote(event_ids[position or 0], safe=""),
+    event = api(EVENTS + "/" + quote(event_ids[(position or 1)-1], safe=""),
                 {"fields": "summary,organizer(displayName,email),status"})
     info = event.get("organizer", {})
     name = info.get("displayName") or info.get("email")

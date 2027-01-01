@@ -35,8 +35,8 @@ class Luv(unittest.TestCase):
     def send(self, uid, text, **extra):
         relay.ingest({"update_id": uid, "message": {"from": {"id": 7}, "chat": self.chat, "text": text, **extra}}, 7)
 
-    def ask(self, uid, text):
-        self.send(uid, text)
+    def ask(self, uid, text, **extra):
+        self.send(uid, text, **extra)
         job = self.client.post("/poll").json()
         self.assertEqual(job["id"], uid)
         worker.process(job)
@@ -79,14 +79,15 @@ class Luv(unittest.TestCase):
         self.assertIn(f"{previous:%Y-%m} · 12.00 RUB", answer)
         self.assertNotIn("999.00 RUB", answer)
         asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 100}), 7, 1, answer, "", None))
-        self.send(2, "🤡")
+        self.model.side_effect = ['{"source":"feedback"}']
+        self.ask(2, "🤡")
         trace = self.ask(3, "/trace")
         self.assertIn("Request #1", trace)
         self.assertIn("financial records → Lorry", trace)
         self.assertIn("Lorry · aggregate", trace)
         self.assertEqual(trace.count("🤡"), 2)
         self.assertNotIn("gas", trace)
-        self.assertEqual(self.model.call_count, 7)
+        self.assertEqual(self.model.call_count, 8)
 
     def test_named_requests_are_decided_by_luv(self):
         self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
@@ -97,7 +98,7 @@ class Luv(unittest.TestCase):
         route, goal = self.model.call_args_list[:2]
         self.assertEqual(route.kwargs["stage"], "route")
         self.assertEqual(route.args[1]["request"], text)
-        self.assertEqual(route.args[1]["addressed"], "Lorry")
+        self.assertNotIn("addressed", route.args[1])
         self.assertEqual(goal.args[1]["specialist"], "Lorry")
         self.assertIn("financial records → Lorry", self.ask(2, "/trace"))
         self.model.side_effect = ['{"source":"health:Lorry"}', '{"source":"clarify"}']
@@ -108,7 +109,7 @@ class Luv(unittest.TestCase):
     def test_unavailable_or_malformed_route_never_becomes_chat(self):
         self.model.side_effect = ["", '{"agent":"Lorry","target":"Lorry"}',
                                   '{"source":"financial_records","command":"/lorry reset"}',
-                                  '{"source":"team"}', '{"source":"cluster_projects"}']
+                                  '{"source":"team"}', '{"source":"unknown"}']
         with patch.object(worker, "generate", side_effect=AssertionError), \
              patch.object(worker, "agent_request", side_effect=AssertionError):
             for i in range(5):
@@ -129,8 +130,8 @@ class Luv(unittest.TestCase):
         self.assertIn("conversation only", self.ask(2, "/trace"))
 
     def test_name_alone_does_not_start_a_statement_upload(self):
-        self.model.side_effect = ['{"source":"financial_records"}']
-        self.assertIn("Luv · I can ask Lorry", self.ask(1, "Lorry"))
+        self.model.side_effect = ['{"source":"capabilities:Lorry"}']
+        self.assertIn("Import Excel", self.ask(1, "Lorry"))
         self.assertEqual(self.model.call_args.args[1]["request"], "Lorry")
         with closing(relay.db()) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM statement_wait").fetchone())
@@ -199,9 +200,10 @@ class Luv(unittest.TestCase):
         job = self.client.post("/poll").json()
         self.client.post("/result", json=dict(**job, reply="When?", follow="Jane chat", rateable=True))
         asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 300}), 7, 1, "When?", "", None))
-        self.send(2, "🤡", reply_to_message={"message_id": 301})
-        self.send(3, "❤️", reply_to_message={"message_id": 300})
-        self.send(4, "👎", reply_to_message={"message_id": 302})
+        self.model.side_effect = ['{"source":"feedback"}'] * 3
+        self.ask(2, "🤡", reply_to_message={"message_id": 301})
+        self.ask(3, "❤️", reply_to_message={"message_id": 300})
+        self.ask(4, "👎", reply_to_message={"message_id": 302})
         self.send(5, "tomorrow")
         next_job = self.client.post("/poll").json()
         self.assertEqual(next_job["chat_hint"], "Jane")
@@ -236,7 +238,7 @@ class Luv(unittest.TestCase):
 
     def test_management_and_nested_commands(self):
         self.model.side_effect = ['{"source":"health:Jane"}',
-                                  '{"source":"memory:Jane"}', '{"source":"cluster_projects"}']
+                                  '{"source":"memory:Jane"}', '{"source":"clarify"}', '{"source":"clarify"}']
         health = Mock(return_value="Jane ready")
         self.send(1, "Luv, how is Jane doing?")
         worker.process(self.client.post("/poll").json(), health=health)
@@ -244,10 +246,13 @@ class Luv(unittest.TestCase):
         self.assertIn("Jane · memory", self.ask(2, "What has Jane saved?"))
         with patch.object(worker.production, "execute_action", side_effect=AssertionError), \
              patch.object(worker.personal, "reset_books", side_effect=AssertionError):
-            self.assertIn("No changes made", self.ask(3, "Luv, build project demo"))
-            for uid, text in enumerate(("Luv, /lorry reset", "/luv /clear", "/luv /approve bad"), 4):
-                self.assertIn("I coordinate", self.ask(uid, text))
-        self.assertEqual(self.model.call_count, 3)
+            self.assertIn("Which records", self.ask(3, "Luv, build project demo"))
+            self.assertIn("Which records", self.ask(4, "Luv, /lorry reset"))
+            for uid, text in enumerate(("/luv /clear", "/luv /approve bad"), 5):
+                self.send(uid, text)
+                with closing(relay.db()) as db:
+                    self.assertIn("malformed", db.execute("SELECT reply FROM jobs WHERE id=?", (uid,)).fetchone()[0])
+        self.assertEqual(self.model.call_count, 4)
         self.model.side_effect = ['{"source":"time"}']
         with patch.object(worker, "read_tool", return_value="12:34") as tool:
             self.assertEqual(self.ask(7, "Luv, what time is it?"), "Luv · 12:34")
@@ -261,7 +266,7 @@ class Luv(unittest.TestCase):
         reviews = {}
         self.assertEqual(worker.collaborate(ROLES, QUESTION, 1, read, reviews=reviews), "Resolved.")
         self.assertEqual(read.call_count, 3)
-        read.assert_called_with("Jane", QUESTION, 1, focus="timing")
+        read.assert_called_with("Jane", QUESTION, 1, focus="timing", scope=ROLES)
         book = worker.performance()
         book.save(1, reviews)
         book.sync([[1, 2, "👎"]])

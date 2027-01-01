@@ -14,7 +14,7 @@ from test_teamwork import QUESTION, ROLES, decision as team_decision, result
 
 class Integrity(unittest.TestCase):
     def test_review_cannot_certify_a_later_contradiction(self):
-        turn = reasoning.Turn("Why did job 42 fail?", "", supervisor_role="Austin")
+        turn = reasoning.Turn("Why did job 42 fail?", "", review=True, supervisor_role="Austin")
         detail = Mock(return_value="Job 42 OUT_OF_MEMORY. Memory limit exceeded.")
         turn.register("detail", "Job detail", detail)
         ask = Mock(side_effect=[PLAN, decision("detail", final_read=True),
@@ -93,6 +93,7 @@ class Integrity(unittest.TestCase):
             turn = reasoning.Turn(question, "")
             turn.register("jobs", "Queue", lambda page=1: dict(page=page, rows=[page],
                           next_page=2 if page == 1 else None), page=dict(type="integer", minimum=1, maximum=10))
+            turn.exhaustive_tools.add("jobs")
             turn.read_scope("jobs")
             self.assertEqual(len(turn.exhaustive_labels), 2)
             self.assertFalse(turn.remaining())

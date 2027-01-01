@@ -64,30 +64,20 @@ class Investigation(unittest.TestCase):
             def run(text):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
-            model.side_effect = ['{"source":"financial_records"}', plan("Find candidates", "trace"),
-                                 '{"category":"housing"}',
+            model.side_effect = [plan("Find candidates", "trace"), '{"category":"housing"}',
                                  finding(), judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
-            self.assertIn("#4030", model.call_args_list[3].args[1]["observations"]["R1"])
-            model.reset_mock(side_effect=True)
-            model.side_effect = ['{"source":"financial_records"}', '{"source":"financial_records"}', ""]
-            self.assertIn("Nothing changed", run("4030 is a housing payment?"))
-            correction = "4030 is a housing payment"
-            worker.process({"id": 404, "lease": "fake", "voice": "Lorry", "prompt": correction},
-                           original_prompt="Lorry, " + correction + "?")
-            self.assertIn("Nothing changed", send.call_args.args[1]["reply"])
-            with patch.object(worker.lorry, "ledger_request", wraps=worker.lorry.ledger_request) as parse:
-                self.assertIn("other → housing", run(correction))
-                parse.assert_called_once_with(correction)
-            self.assertIn("Already classified", run("Lorry, classify transaction 4030 as housing payment"))
-            report = run("Lorry, I pay 34000 each month for rent")
-            self.assertIn("#4030", report)
-            self.assertIn("transfer", report)
+            self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])
+            for correction in ("4030 is a housing payment?", "4030 is a housing payment"):
+                model.side_effect = [plan("Correct", intent="propose_category"),
+                                     '{"entry":4030,"category":"housing"}']
+                self.assertIn("/category 4030 housing", run(correction))
+                self.assertEqual(self.db.execute("SELECT category FROM entries WHERE id=4030").fetchone()[0], "other")
+            run("/category 4030 housing")
+            self.assertEqual(self.db.execute("SELECT category FROM entries WHERE id=4030").fetchone()[0], "housing")
             self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
             self.assertFalse(self.db.execute("SELECT * FROM merchant_rules").fetchall())
-            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["route", "route", "select"])
-            self.assertIn("record_rent", model.call_args.args[1]["tools"])
 
     def test_bound(self):
         def select(system, data, schema, **kwargs):

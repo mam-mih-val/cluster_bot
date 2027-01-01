@@ -42,7 +42,7 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("Estimated free money · 920.00 RUB", result)
         self.cmd("/budget 2026-02 RUB 1000")
         self.assertIn("shortfall · 80.00", lorry.monthly(self.con, "RUB", "2026-02"))
-        lorry.answer(self.con, "Transport is flexible", 1, Mock())
+        personal.finance_request(self.con, dict(prompt="/needs transport flexible", id=1), "/needs transport flexible", {}, {}, Mock(), None, None)
         self.assertIn("free money · 20.00", lorry.monthly(self.con, "RUB", "2026-02"))
 
     def test_learn_past_and_future_and_protect_overrides(self):
@@ -75,12 +75,12 @@ class ForecastTests(unittest.TestCase):
         self.upload([("2025-12-03", "Unclear", -90), ("2026-01-03", "Unclear", -90)])
         self.cmd("/classify 2 shopping flexible")
         model = Mock()
-        reply = lorry.answer(self.con, "How much free money do I have?", 1, model)
+        reply = self.cmd("/forecast RUB")
         model.assert_not_called()
         self.assertIn("No income history", reply)
         self.assertNotIn("unconfirmed charges", reply)
         self.assertEqual(worker.route_voice("Lorry, 2 is shopping flexible"),
-                         ("Lorry", "/classify 2 shopping flexible"))
+                         (None, "Lorry, 2 is shopping flexible"))
 
     def test_charge_ids_across_review_forecast_and_followup(self):
         receipt = self.upload([("2026-01-08", "Bright", -60), ("2025-12-08", "Bright", -60),
@@ -95,7 +95,7 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("#4 · “cloud”", self.cmd("/classify #1 utilities bill"))
         self.assertIn("Updated 2 charges", self.cmd("/classify #4 shopping flexible"))
         self.assertIn("No unclear", self.cmd("/recurring"))
-        self.assertEqual(worker.route_voice("Lorry, show spending IDs"), ("Lorry", "show spending IDs"))
+        self.assertEqual(worker.route_voice("Lorry, show spending IDs"), (None, "Lorry, show spending IDs"))
 
     def test_classification_help_without_recurring_charges(self):
         self.assertIn("No spending", self.cmd("/classify"))
@@ -147,9 +147,9 @@ class ForecastTests(unittest.TestCase):
         self.assertNotIn("1234", result)
         self.assertIn("Updated 2 charges", self.cmd("/classify 2 rent"))
         self.assertIn("bills still to cover 100.00", self.cmd("/forecast RUB"))
-        self.assertIn("Forecast", lorry.answer(self.con, "What's my budget?", 1, Mock()))
+        self.assertIn("Forecast", personal.finance_request(self.con, dict(prompt="/budget", id=1), "/budget", {}, {}, Mock(), None, None))
         self.assertEqual(worker.route_voice("Lorry what bills are coming up?"),
-                         ("Lorry", "what bills are coming up?"))
+                         (None, "Lorry what bills are coming up?"))
 
     def test_single_correction_does_not_cancel_bill(self):
         self.upload([("2025-12-04", "Provider", -70), ("2026-01-04", "Provider", -70),
@@ -174,7 +174,7 @@ class ForecastTests(unittest.TestCase):
                           ("fees", "flexible"), ("other", "flexible"), ("shopping", "flexible")]:
             self.assertIn(f"{cat} · {kind}", self.cmd("/classify 1 " + cat))
         self.assertIn("fees · essential", self.cmd("/classify 1 fees essential"))
-        lorry.answer(self.con, "fees are essential", 1, Mock())
+        personal.finance_request(self.con, dict(prompt="/needs fees essential", id=1), "/needs fees essential", {}, {}, Mock(), None, None)
         self.assertIn("fees · essential", self.cmd("/classify 1 fees"))
 
     def test_vendor_noise_and_old_rule(self):
@@ -238,7 +238,7 @@ class ForecastTests(unittest.TestCase):
         self.assertEqual([r[0] for r in self.con.execute("SELECT category FROM entries ORDER BY id")],
                          ["transport", "transport", "other", "gas", "transport"])
         self.assertIn("No unclear", self.cmd("/vendors"))
-        self.assertEqual(worker.route_voice("Lorry, please review similar vendors"), ("Lorry", "/vendors"))
+        self.assertEqual(worker.route_voice("Lorry, please review similar vendors"), (None, "Lorry, please review similar vendors"))
 
     def test_corrections_revisit_guesses_and_stop_on_conflict(self):
         self.upload([("2026-01-01", "North*012*Market Moskva RUS", -50),

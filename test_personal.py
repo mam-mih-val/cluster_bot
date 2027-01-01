@@ -285,9 +285,9 @@ class Assistants(unittest.TestCase):
             self.assertEqual(mock.call_count, 102)
             self.assertEqual(self.con.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
         self.assertEqual(worker.route_voice("Jane, did I miss anything?"),
-                         ("Jane", "did I miss anything?"))
+                         (None, "Jane, did I miss anything?"))
         self.assertEqual(worker.route_voice("Jane, did I miss anything in Gmail?"),
-                         ("Jane", "did I miss anything in Gmail?"))
+                         (None, "Jane, did I miss anything in Gmail?"))
 
     def test_mail_suggestions(self):
         ids = {"messages":[{"id":"abc"},{"id":"def"}]}
@@ -796,7 +796,7 @@ class CaptionlessStatements(unittest.TestCase):
     def test_recurring_reply(self):
         original = {"from":{"id":123, "is_bot":True}, "text":"Lorry · Question\nReply /classify 26 CATEGORY TYPE here"}
         with patch.dict(os.environ, BOT_TOKEN="123:test"):
-            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "/classify 26 utilities bill")
+            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "utilities bill")
             self.assertEqual(self.send("utilities bill")[0], "utilities bill")
             original["from"]["id"] = 99
             self.assertEqual(self.send("utilities bill", reply_to=original)[0], "utilities bill")
@@ -810,12 +810,13 @@ class CaptionlessStatements(unittest.TestCase):
             text = worker.routing.owner_reply(personal.accountant(con, ["/classify"], None))
             original = {"from": {"id": 123, "is_bot": True}, "text": text}
             self.assertIn("#2 ·", text)
-            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "/classify 2 utilities bill")
+            self.assertEqual(self.send("utilities bill", reply_to=original)[0], "utilities bill")
 
     def test_ledger_with_spaces(self):
-        self.assertIn("Books open", self.send(r"\lorry")[2])
+        self.assertIn("Books open", self.send("/lorry")[2])
         self.send(file="one.xlsx")
-        self.assertEqual(self.send("RUB main alfa")[0], "/statement RUB main-alfa existing")
+        self.assertEqual(self.send("RUB main alfa")[0], "RUB main alfa")
+        self.assertEqual(self.send("/account RUB main-alfa")[0], "/statement RUB main-alfa existing")
 
     def test_undo_upload_and_cancellation(self):
         self.assertIn("preview", self.send("/undostatement RUB main-alfa")[2])
@@ -824,7 +825,7 @@ class CaptionlessStatements(unittest.TestCase):
         self.send("/lorry")
         self.send(file="wrong.pdf")
         self.send("/cancel")
-        self.assertIsNone(self.send("new RUB checking")[1])
+        self.assertIsNone(self.send("/account new RUB checking")[1])
 
     def test_owner_reset_is_a_standalone_command(self):
         self.enterContext(patch.object(personal, "DB", Path(os.environ["QUEUE_DB"]).with_name("personal.db")))
@@ -837,13 +838,14 @@ class CaptionlessStatements(unittest.TestCase):
         for near in ("Lorry reset", "Lorry, reset", "/lorry reset?", "/lorry reset RUB", "please /lorry reset"):
             self.assertFalse(personal.is_book_reset(near))
         client = TestClient(relay.app, headers={"Authorization":"Bearer secret"})
-        for command, count in [(r"\lorry reset", 1), ("/lorry reset", 0)]:
+        self.assertFalse(personal.is_book_reset(r"\lorry reset"))
+        for command, count in [("/lorry reset", 1), ("/lorry reset", 0)]:
             self.send("/lorry")
             self.assertEqual(self.send(command)[0], "/lorry reset")
             self.assertIsNone(self.send(file="after.xlsx")[1])
             job = client.post("/poll").json()
             with patch.object(worker, "relay", side_effect=lambda path, data: client.post(path, json=data).json()), \
-                    patch.object(worker.lorry, "answer") as chat:
+                    patch.object(worker, "personal_model") as chat:
                 worker.process(job)
                 chat.assert_not_called()
             with closing(relay.db()) as db:
@@ -871,7 +873,7 @@ class CaptionlessStatements(unittest.TestCase):
         self.assertIn("Where should I import", process())
         with closing(personal.database()) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone()[0], 0)
-        self.send("new RUB checking")
+        self.send("/account new RUB checking")
         self.assertIn("Added 1", process())
         self.send("/lorry")
         self.send(file="bank.xlsx")
@@ -885,13 +887,13 @@ class CaptionlessStatements(unittest.TestCase):
         self.send("/lorry")
         self.send(file="bank.xlsx")
         self.assertIn("no saved match", process())
-        self.send("new RUB savings")
+        self.send("/account new RUB savings")
         self.assertIn("Account savings", process())
 
     def test_first_import_and_switch(self):
         self.assertIn("without a caption", self.send("/lorry")[2])
         self.assertEqual(self.send(file="one.pdf"), ("/statement","id2",None))
-        self.assertEqual(self.send("new RUB bank1"), ("/statement RUB bank1 new","id2",None))
+        self.assertEqual(self.send("/account new RUB bank1"), ("/statement RUB bank1 new","id2",None))
         self.assertIsNone(self.send(file="extra.pdf")[1])
         relay.initialize()
         self.assertIn("ask where", self.send("/lorry")[2])

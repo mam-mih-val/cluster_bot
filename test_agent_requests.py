@@ -1,5 +1,6 @@
 """Regression coverage for agent routing, follow-ups and read isolation."""
 import asyncio
+import json
 from contextlib import closing
 import os
 from pathlib import Path
@@ -21,7 +22,7 @@ FLO = "What’s the status of flo task?"
 
 class AgentRequests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
+        self.route = self.enterContext(named_routes("Austin"))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, QUEUE_DB=str(root / "relay.db"),
                                     PERSONAL_TZ="UTC", WORKER_TOKEN="probe", BOT_TOKEN="123:probe"))
@@ -61,6 +62,8 @@ class AgentRequests(unittest.TestCase):
             db.execute("INSERT INTO chains VALUES('demo','run42','{}','ready','waiting to start')")
 
     def test_resume_with_flo_reference(self):
+        self.route.return_value = "cluster_preview"
+        self.model.return_value = '{"operation":"resume","project":"ncx-flo","run":"jam2.md2.2026.12.31"}'
         text = "Austin, please resume the flo run on ncx-flo with /flo ncx-flo jam2.md2.2026.12.31"
         with (patch.object(worker, "AUTH", "key"),
               patch.object(production, "resume_chain", return_value=("Review?", "token")) as preview):
@@ -70,12 +73,13 @@ class AgentRequests(unittest.TestCase):
             self.assertEqual(preview.call_args.args[1:], ("ncx-flo", "jam2.md2.2026.12.31"))
             self.assertFalse(preview.call_args.kwargs)
         with patch.object(production, "execute_action", side_effect=AssertionError):
+            self.model.return_value = '{"operation":"none"}'
             for unsafe in (text.replace("on ncx-flo", "on other"), text + " stop",
                            text.replace("please", "do not"), text + " and /approve abc"):
                 result = self.process(unsafe)
                 self.assertIn("No action taken", result["reply"])
                 self.assertFalse(result.get("approval"))
-        self.model.assert_not_called()
+        self.model.assert_called()
         self.chat.assert_not_called()
 
     def test_mixed_flo_request_is_status_only(self):
@@ -83,15 +87,16 @@ class AgentRequests(unittest.TestCase):
             db.execute("""INSERT INTO chains VALUES('ncx-flo','jam2.md2.2026.12.31','{}','failed',
                          'calibrate · SSH connection lost.')""")
         with patch.object(production, "execute_action", side_effect=AssertionError):
+            self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"project":"ncx-flo","run":"jam2.md2.2026.12.31"}})
             result = self.process("Austin, run ncx-flo into the /flo ncx-flo jam2.md2.2026.12.31")
             self.assertIn("calibrate · SSH connection lost", result["reply"])
-            self.assertIn("No action taken", result["reply"])
             self.assertFalse(result.get("approval"))
             self.assertNotIn("follow", result)
+            self.route.return_value = "clarify"
             mismatch = self.process("Austin, run other into the /flo ncx-flo jam2.md2.2026.12.31")
             self.assertNotIn("SSH", mismatch["reply"])
             self.assertIn("single worker", self.process("/austin health")["reply"])
-        self.model.assert_not_called()
+        self.model.assert_called()
         self.chat.assert_not_called()
 
     def test_plain_flo_during_jane_chat(self):
@@ -130,7 +135,7 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         self.assertNotIn("active_investigation", worker.previous_read("Austin"))
 
-    def test_independent_status_is_planned_and_failure_never_preloads(self):
+    def test_prose_ignores_independent_flag_and_failure_never_preloads(self):
         worker.cluster_read.return_value = "42|PENDING|00:00|cpu|Priority"
         self.model.side_effect = scripted("jobs", answer="1 pending")
         worker.process({"id": 1, "lease": "fake", "independent": True, "prompt": "Austin, how are my jobs?"})
@@ -162,7 +167,6 @@ class AgentRequests(unittest.TestCase):
             "\n".join(f"{i}|PENDING|0:00|cpu|Priority" for i in range(100, 111)),
             "110|PENDING|0:00|cpu|Priority"]
         self.model.side_effect = [
-            '{"source":"cluster_projects"}',
             investigation_plan("Read the whole queue", "jobs", pages=True), "{}",
             finding("R1", "R2"),
             '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
@@ -171,7 +175,7 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("110", reply)
         self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
-                         ["route", "goal", "bind", "assistant", "verify", "answer", "final"])
+                         ["goal", "bind", "assistant", "verify", "answer", "final"])
         self.chat.assert_not_called()
 
     def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):
@@ -185,18 +189,18 @@ class AgentRequests(unittest.TestCase):
                 db.execute("UPDATE chains SET detail=? WHERE run='older'", (stage + " · SSH timeout",))
             self.model.reset_mock()
             self.model.side_effect = [
-                *(['{"source":"cluster_projects"}'] if stage == "calibrate" else []),
-                investigation_plan("Identify failed stage", "flo_status"), finding(),
+                investigation_plan("Identify failed stage", "flo_status"),
+                '{"previous":"yes"}' if stage == "calibrate" else '{"run":"older"}', finding(),
                 '{"verdict":"complete","reason":"Stage recorded.","coverage":{"G1":["R1"]}}',
                 f"The {stage} step timed out.", ruling()]
             self.assertIn(stage, self.process(question)["reply"])
             selector = self.model.call_args_list[-4].args[1]
             self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["R1"])
             self.assertNotIn("current_flo", selector["context"])
-            self.assertEqual(self.model.call_args_list[-2].args[1]["support"], {"G1": ["flo_status"]})
+            self.assertEqual(len(self.model.call_args_list[-2].args[1]["support"]["G1"]), 1)
         worker.cluster_read.assert_not_called()
         self.model.reset_mock()
-        self.model.side_effect = scripted("flo_status")
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"project":"demo","run":"missing"}})
         self.assertIn("No recorded", self.process("Austin, why did FLO demo/missing fail?")["reply"])
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
 
@@ -218,8 +222,9 @@ class AgentRequests(unittest.TestCase):
         reply = self.process("Austin, what's the status of flo jobs?")["reply"]
         self.assertIn("demo/run42", reply)
         self.assertIn("demo/run42", self.process("Is it done?")["reply"])
-        for text in ("Austin, status of flo jobs for demo/run99?",
-                     "Austin, status of flo run called jobs?"):
+        for text, args in (("Austin, status of flo jobs for demo/run99?", {"project":"demo","run":"run99"}),
+                           ("Austin, status of flo run called jobs?", {"run":"jobs"})):
+            self.model.side_effect = scripted("flo_status", arguments={"flo_status":args})
             self.assertIn("No recorded FLO run matching", self.process(text)["reply"])
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         worker.cluster_read.assert_not_called()
@@ -238,15 +243,20 @@ class AgentRequests(unittest.TestCase):
     def test_explicit_run_must_match(self):
         self.model.side_effect = scripted("flo_status")
         self.record_run()
-        for request in ("/flo demo run99 status", "Austin, is flo run99 done?",
-                        "Is FLO run Zeta finished?", "How is FLO other/run42 going?"):
+        for request, args in (("/flo demo run99 status", {}), ("Austin, is flo run99 done?", {"run":"run99"}),
+                              ("Is FLO run Zeta finished?", {"run":"Zeta"}),
+                              ("How is FLO other/run42 going?", {"project":"other","run":"run42"})):
+            self.model.side_effect = scripted("flo_status", arguments={"flo_status":args})
             reply = self.process(request)["reply"]
             self.assertNotIn("demo/run42", reply)
             self.assertIn("No ", reply)
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('other','run42','{}','complete','finished')")
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"run":"run42"}})
         self.assertIn("More than one", self.process("Austin, is FLO run42 done?")["reply"])
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"project":"other","run":"run42"}})
         self.assertIn("other/run42", self.process("Austin, is FLO other/run42 done?")["reply"])
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"previous":"yes"}})
         self.assertIn("other/run42", self.process("Is it done?")["reply"])
 
     def test_compound_request_executes_both_reads(self):
@@ -254,45 +264,45 @@ class AgentRequests(unittest.TestCase):
         self.record_run()
         with patch.object(worker, "route_voice", wraps=worker.route_voice) as route:
             reply = self.process("Austin, show flo status and check my quota")["reply"]
-            route.assert_called_once()
+            route.assert_not_called()
         self.assertIn("demo/run42", reply)
         self.assertIn("fake queue", reply)
         worker.cluster_read.assert_called_once_with("quota")
         self.assertEqual(set(self.model.call_args.args[1]["sources"].values()), {"flo_status", "quota"})
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','run99','{}','complete','done')")
+        self.model.side_effect = scripted("flo_status","quota",arguments={"flo_status":{"project":"demo","run":"run42"}})
         reply = self.process("Austin, check my quota and show FLO demo/run42 status")["reply"]
         self.assertIn("demo/run42", reply)
         self.assertNotIn("demo/run99", reply)
+        self.route.return_value = "clarify"
         with patch.object(worker, "flo_status") as read:
             reply = self.process("Austin, show FLO run42 status and show FLO run99 status")["reply"]
-            self.assertIn("Which project and FLO run", reply)
+            self.assertIn("Which records", reply)
             read.assert_not_called()
 
     def test_team_is_known_to_all_agents(self):
-        self.model.return_value = '{"source":"directory"}'
+        self.route.return_value = "directory"
         for name in worker.routing.ROLES:
             self.assertIn(name, self.process(f"Who is {name}?")["reply"])
             self.assertIn(name, self.process("Who are your assistants?")["reply"])
             for agent in [None, *worker.routing.ROLES]:
                 self.assertIn(name, worker.messages("hello", [], agent)[0]["content"])
         self.assertIn("cluster", self.process("Jane, who is Austin?")["reply"])
-        self.assertTrue(all(c.kwargs["stage"] == "route" for c in self.model.call_args_list))
+        self.route.assert_called()
         self.chat.assert_not_called()
 
     def test_failed_selection_distinct_from_unsupported(self):
-        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), (lead(intent="chat"), "match")]:
-            self.model.return_value = raw
-            reply = self.process("Jane, am I free on Friday?")["reply"]
-            self.assertIn(expected, reply)
-            self.assertIn("/help jane", reply)
+        for source in ("unavailable", "invalid"):
+            self.route.return_value = source
+            self.assertIn(source, self.process("Jane, am I free on Friday?")["reply"])
         self.chat.assert_not_called()
 
     def test_address_shared_between_relay_and_worker(self):
         self.pending("Austin", "/job")
-        self.assertEqual(self.ingest("Oi Austin, 123")[0], "/job 123")
-        self.assertEqual(self.ingest("/Jane show my tasks"), ("/jane show my tasks", None))
-        self.assertEqual(worker.route_voice("Jane, /schedule 3"), ("Jane", ""))
+        self.assertEqual(self.ingest("Oi Austin, 123")[0], "Oi Austin, 123")
+        self.assertEqual(self.ingest("/Jane show my tasks"), ("/Jane show my tasks", None))
+        self.assertEqual(worker.route_voice("Jane, /schedule 3"), (None, "Jane, /schedule 3"))
 
     def test_active_chat_cannot_take_other_agent_request(self):
         self.model.side_effect = scripted("jobs")
@@ -307,12 +317,15 @@ class AgentRequests(unittest.TestCase):
         with closing(relay.db()) as db:
             db.execute("INSERT INTO statement_wait VALUES(7,NULL,'example',?)", (int(time.time())+600,))
         self.assertEqual(self.ingest("Jane, show my tasks"), ("Jane, show my tasks", None))
-        self.assertEqual(self.ingest("RUB checking")[0], "/statement RUB checking existing")
+        self.assertEqual(self.ingest("RUB checking")[0], "RUB checking")
+        self.assertEqual(self.ingest("/account RUB checking")[0], "/statement RUB checking existing")
 
     def test_currency_answer_is_bound_to_live_relay_question(self):
         self.seed()
         with closing(personal.database()) as db, db:
             db.execute("INSERT INTO budgets VALUES('2020-01', 'RUB', 50000)")
+        self.route.return_value = "financial_records"
+        self.model.side_effect = [lead(intent="propose_target"), '{"amount":34000,"period":"monthly","category":"housing"}']
         self.ingest("Lorry, my rent is 34k a month")
         auth = "Bearer probe"
         worker.process(asyncio.run(relay.poll(auth)))
@@ -323,9 +336,9 @@ class AgentRequests(unittest.TestCase):
         self.ingest("RUB")
         continuation = asyncio.run(relay.poll(auth))
         self.assertEqual(continuation["chat_hint"], "Lorry")
-        self.model.side_effect = ['{"tool":"record_rent","summary":""}', ""]
+        self.model.side_effect = [lead(intent="propose_target"), '{"amount":34000,"period":"monthly","category":"housing","currency":"RUB"}']
         worker.process(continuation)
-        self.assertIn("Saved 34,000.00 RUB", self.send.call_args.args[1]["reply"])
+        self.assertIn("/plan 34000.00 RUB housing monthly", self.send.call_args.args[1]["reply"])
 
     def test_intervening_status_keeps_explicit_reply(self):
         self.ingest("/build")
@@ -334,9 +347,11 @@ class AgentRequests(unittest.TestCase):
         self.ingest("/status")
         asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 9}), 7, 1, "Which project?", None, None))
         reply_ref = {"from": {"id": 123, "is_bot": True}, "message_id": 9}
-        self.assertEqual(self.ingest("demo", reply_to_message=reply_ref)[0], "/build demo")
+        self.assertEqual(self.ingest("demo", reply_to_message=reply_ref)[0], "demo")
 
     def test_calendar_reference_is_scoped_and_expires(self):
+        self.route.return_value = "mail_calendar_tasks"
+        self.enterContext(patch.object(worker.intake,"jane_scope",return_value=worker.routing.JaneRequest({"calendar"})))
         self.model.side_effect = scripted("tomorrow", role="Jane")
         with patch.object(secretary, "meetings", return_value=[("e", None, "2030-01-02", "Orbit seminar")]):
             self.assertIn("Orbit seminar", self.process("Jane, show my calendar tomorrow")["reply"])
@@ -353,6 +368,8 @@ class AgentRequests(unittest.TestCase):
         self.chat.assert_not_called()
 
     def test_missed_meeting_checks_elapsed_day(self):
+        self.route.return_value = "mail_calendar_tasks"
+        self.enterContext(patch.object(worker.intake,"jane_scope",return_value=worker.routing.JaneRequest({"calendar"})))
         self.model.side_effect = scripted("earlier", role="Jane")
         with patch.object(secretary.time, "time", return_value=43200), patch.object(
                 secretary, "meetings", return_value=[]) as meetings:
@@ -361,6 +378,8 @@ class AgentRequests(unittest.TestCase):
             meetings.assert_called_once_with(0, 43200)
 
     def test_short_mail_name_and_sender(self):
+        self.route.return_value = "mail_calendar_tasks"
+        self.enterContext(patch.object(worker.intake,"jane_scope",return_value=worker.routing.JaneRequest({"mail"}, worker.routing.MailSearch(sender="Sam"))))
         self.model.side_effect = scripted("mail_review", role="Jane")
         self.assertIn("Sam", secretary.preview({"text": "x" * 950 + " Sam sent a note."}, "Any emails about Sam?"))
         for text in ["Jane, any emails from Sam?", "Any emails from Sam?"]:
@@ -370,6 +389,8 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("Sam", self.model.call_args.args[1]["observations"]["R1"])
 
     def test_model_mail_selection_preserves_filter(self):
+        self.route.return_value = "mail_calendar_tasks"
+        self.enterContext(patch.object(worker.intake,"jane_scope",return_value=worker.routing.JaneRequest({"mail"}, worker.routing.MailSearch(sender="Sam"))))
         self.model.side_effect = scripted("mail_review", role="Jane")
         with patch.object(secretary, "review", return_value="results") as review:
             self.process("Was there an email concerning Sam?")
@@ -383,12 +404,12 @@ class AgentRequests(unittest.TestCase):
 
     def test_ledger_clear_is_guidance_only(self):
         self.seed()
+        self.route.return_value = "clarify"
         for text in ("Lorry, clear all the entries in the ledger", "/lorry clear", "/lorry reset?"):
             prompt, reply = self.ingest(text)
             self.assertIsNone(reply)
             result = self.process(prompt)["reply"]
-            self.assertIn("Nothing deleted", result)
-            self.assertIn("/lorry reset", result)
+            self.assertIn("Which records", result)
         with closing(personal.database()) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
         self.model.assert_not_called()
@@ -396,7 +417,8 @@ class AgentRequests(unittest.TestCase):
     def test_explicit_scan_intent(self):
         self.seed()
         with patch.object(personal, "scan_vendors", return_value="Reviewed all vendors") as scan:
-            answer = self.process("Lorry, classify my spendings")
+            self.route.return_value = "clarify"
+            answer = self.process("/classify")
             self.assertIn("Reviewed all vendors", answer["reply"])
             self.assertEqual(answer["charge_id"], 2)
             self.process("Lorry, classify my expenses?")
@@ -405,7 +427,8 @@ class AgentRequests(unittest.TestCase):
             scan.assert_called_once()
 
     def test_check_monthly_payment(self):
-        self.model.side_effect = scripted("payments", role="Lorry")
+        self.route.return_value = "financial_records"
+        self.model.side_effect = scripted("payments", role="Lorry", arguments={"payments":{"payee":"В. Анна Петровна","amount":34000}})
         from datetime import date
         with closing(personal.database()) as db, db:
             db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
@@ -434,10 +457,11 @@ class AgentRequests(unittest.TestCase):
             self.assertNotIn("Combined budget", answer)
         with closing(personal.database()) as db:
             self.assertEqual(before, list(db.iterdump()))
-        self.assertIn("payments", self.model.call_args.args[1]["sources"].values())
+        self.assertIn("payments", {key.partition(" ")[0] for key in self.model.call_args.args[1]["sources"].values()})
 
     def test_payment_amount_and_date_ranking(self):
-        self.model.side_effect = scripted("payments", role="Lorry")
+        self.route.return_value = "financial_records"
+        self.model.side_effect = scripted("payments", role="Lorry", arguments={"payments":{"payee":"Alex Smith","amount":34000}})
         from datetime import date
         with closing(personal.database()) as db, db:
             db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
@@ -459,6 +483,7 @@ class AgentRequests(unittest.TestCase):
             self.assertIn("#5 ·", result)
             for key in ("#3 ·", "#6 ·", "#7 ·"):
                 self.assertNotIn(key, result)
+            self.model.side_effect = scripted("payments", role="Lorry", arguments={"payments":{"payee":"Alex Smith","amount":34000,"due":25}})
             explicit = self.process(prompt + " around the 25th")["reply"]
             self.assertIn("Day 25 ±3 days · specified", explicit)
             self.assertIn("#3 ·", explicit)
@@ -474,6 +499,7 @@ class AgentRequests(unittest.TestCase):
         self.assertIsNone(worker.lorry.usual_payment_day([date(2026,2,3), date(2026,2,4)]))
 
     def test_question_cannot_create_merchant_rule(self):
+        self.route.return_value = "financial_records"
         self.seed()
         for text in ["#1 is groceries?", "classify #1 as groceries?", "maybe #1 is groceries",
                      "don't classify #1 as groceries", "transport is flexible?"]:
@@ -484,20 +510,24 @@ class AgentRequests(unittest.TestCase):
             self.assertFalse(db.execute("SELECT * FROM needs").fetchall())
 
     def test_spending_keeps_month_and_merchant(self):
-        self.model.side_effect = scripted("spending", role="Lorry")
         self.seed()
-        for text in ["Lorry, how much did I spend in 2020-01 USD?",
-                     "What did I spend in January 2020 USD?", "Lorry, what did I spend in Jan 2020?"]:
-            self.assertIn("12.34", self.process(text)["reply"])
-        self.assertIn("46.90", self.process("Lorry, what did I spend at ABC in USD?")["reply"])
-        self.assertIn("12.34", self.process("Lorry, what did I spend at ABC in January 2020 USD?")["reply"])
-        self.assertIn("No matching", self.process("Lorry, what did I spend at XYZ in USD?")["reply"])
+        self.route.return_value = "financial_records"
+        for text, args, expected in [
+            ("Lorry, how much did I spend in 2020-01 USD?", dict(month="2020-01", currency="USD"), "12.34"),
+            ("What did I spend in January 2020 USD?", dict(month="2020-01"), "12.34"),
+            ("Lorry, what did I spend at ABC in USD?", dict(merchant="ABC"), "46.90"),
+            ("What did I spend at ABC in January 2020 USD?", dict(merchant="ABC",month="2020-01"), "12.34"),
+            ("What did I spend at XYZ?", dict(merchant="XYZ"), "No matching")]:
+            self.model.side_effect = scripted("spending", role="Lorry", arguments={"spending":args})
+            self.assertIn(expected, self.process(text)["reply"])
 
     def test_previous_month_and_job_references(self):
-        self.model.side_effect = scripted("spending", role="Lorry")
+        self.route.return_value = "financial_records"
+        self.model.side_effect = scripted("spending", role="Lorry",arguments={"spending":dict(month="2020-02",currency="USD")})
         self.seed()
         self.process("/month 2020-01 USD")
         self.assertIn("34.56", self.process("And February 2020?")["reply"])
+        self.route.return_value = "cluster_projects"
         self.model.side_effect = scripted("job", arguments={"job": {"job_id": "456"}})
         self.process("/job 456")
         self.process("Is it done?")
@@ -509,7 +539,7 @@ class AgentRequests(unittest.TestCase):
         self.model.side_effect = scripted("flo_status")
         self.record_run()
         self.ingest("Jane, check my inbox")
-        self.ingest(FLO)
+        self.ingest("/flo status")
         self.assertEqual(asyncio.run(relay.poll("Bearer probe"))["id"], 1)
         self.assertEqual(asyncio.run(relay.poll("Bearer probe")), {})
         read = asyncio.run(relay.poll_read("Bearer probe"))
@@ -518,7 +548,7 @@ class AgentRequests(unittest.TestCase):
         worker.process({**read, "independent": True})
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
         self.assertFalse(worker.FILE.exists())
-        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+        self.model.assert_not_called()
 
     def test_read_cannot_skip_queued_write(self):
         for text in ["/mail", "/schedule 1", "/jobs"]:
@@ -535,7 +565,7 @@ class AgentRequests(unittest.TestCase):
 
         self.record_run()
         self.ingest("/mail")
-        self.ingest(FLO)
+        self.ingest("/flo status")
         started = threading.Event()
         release = threading.Event()
         complete = {1: threading.Event(), 2: threading.Event()}
@@ -597,14 +627,15 @@ class AgentRequests(unittest.TestCase):
 
     def test_plain_classification_previews_scope_and_preserves_explicit_command(self):
         self.seed()
-        result = self.process("Lorry, #1 is groceries")["reply"]
-        self.assertIn("2 matching charges", result)
-        self.assertIn("/classify 1 groceries", result)
+        self.route.return_value = "financial_records"
+        self.model.side_effect = [lead(intent="propose_category"), '{"entry":1,"category":"groceries"}']
+        self.assertIn("/category 1 groceries", self.process("1 is groceries")["reply"])
         with closing(personal.database()) as db:
             self.assertFalse(db.execute("SELECT * FROM merchant_rules").fetchall())
         self.assertIn("Updated 2 charges", self.process("/classify 1 groceries")["reply"])
 
     def test_failed_agent_routing_is_explicit_for_lookups(self):
+        self.route.return_value = "unavailable"
         self.assertIn("No records checked", self.process("Find my appointments this afternoon")["reply"])
         self.chat.assert_not_called()
 
@@ -615,6 +646,8 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(set(self.model.call_args.args[1]["sources"].values()), {"jobs", "quota"})
 
     def test_sender_search_requests_only_metadata(self):
+        self.route.return_value = "mail_calendar_tasks"
+        self.enterContext(patch.object(worker.intake,"jane_scope",return_value=worker.routing.JaneRequest({"mail"}, worker.routing.MailSearch(sender="Sam"))))
         self.model.side_effect = scripted("mail_review", role="Jane")
         results = [{"messages":[{"id":"abc"}]}, {"payload":{"headers":[
             {"name":"Subject","value":"Project review"},{"name":"From","value":"Sam"}]}}]
@@ -631,5 +664,7 @@ class AgentRequests(unittest.TestCase):
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','older','{}','complete','finished')")
         self.process("/flo demo older status")
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"previous":"yes"}})
         self.assertIn("demo/older", self.process("Is it done?")["reply"])
+        self.model.side_effect = scripted("flo_status", arguments={"flo_status":{"run":"run99"}})
         self.assertIn("No recorded", self.process("Austin, is run99 done?")["reply"])

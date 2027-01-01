@@ -158,7 +158,7 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
                         "commit", "--allow-empty", "-qm", "new"], cwd=root/"upstream", check=True)
 
     def automate(self, run, mode=""):
-        preview, token = self.request(f"/flo flo {run} auto {mode}")
+        preview, token = self.request(f"/flo flo {run} auto {mode}".rstrip())
         self.assertIn("cmake --build build -- -j4", preview)
         self.assertIn("Queued", self.request("/approve " + token)[0])
 

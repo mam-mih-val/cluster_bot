@@ -46,7 +46,7 @@ class AdaptiveBudgets(unittest.TestCase):
                     budgets.context_size()
 
     def test_32k_investigation_through_ollama_transport(self):
-        case = reasoning.Turn("Investigate job 42", "Lead", supervisor_role="Austin",
+        case = reasoning.Turn("Investigate job 42", "Lead", review=True, supervisor_role="Austin",
                               department=delegation.Department("Austin"))
         case.register("jobs", "Queue", lambda: "42|PENDING")
         case.context["recent_exchanges"] = [["private dialogue", "old reply"]]

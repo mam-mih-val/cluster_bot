@@ -17,7 +17,7 @@ QUESTION = "Jane and Lorry, check my calendar and my spending for the same month
 ROLES = ("Jane", "Lorry")
 
 
-def result(role, text, uid, *, focus="", age=0, peer="", month="2026-01"):
+def result(role, text, uid, *, scope=(), focus="", age=0, peer="", month="2026-01"):
     checked = datetime.now(timezone.utc) - timedelta(seconds=age)
     source = dict(tool="calendar" if role == "Jane" else "spending_overview", month=month)
     facts = dict(answer_checked=True, final_approved=True, status="finish", checked_at=checked.isoformat(), failed=[], outstanding=[],
@@ -28,7 +28,7 @@ def result(role, text, uid, *, focus="", age=0, peer="", month="2026-01"):
 
 
 def decision(kind="combine", follow="none", summary="Both checked.", **kwargs):
-    data = dict(decision=kind, follow_up=follow, summary=summary,
+    data = dict(shared_period="month", decision=kind, follow_up=follow, summary=summary,
                 citations={"Jane": ["R1"], "Lorry": ["R1"]})
     data.update(kwargs)
     return json.dumps(data)
@@ -46,7 +46,7 @@ class JointChecks(unittest.TestCase):
 
     def test_concurrent_checks_ordered_results_and_independent_metrics(self):
         barrier = threading.Barrier(2)
-        def read(role, text, uid):
+        def read(role, text, uid, *, scope=(), focus=""):
             with diagnostics.inference("select"):
                 self.assertLessEqual(reasoning.seconds_left(), 360)
                 barrier.wait(timeout=3)
@@ -58,7 +58,7 @@ class JointChecks(unittest.TestCase):
         self.assertEqual(tuple(self.ask.call_args.args[1]["observations"]), ROLES)
 
     def test_missing_specialist_approval_blocks_combination(self):
-        def read(role, text, uid):
+        def read(role, text, uid, *, scope=(), focus=""):
             report = result(role, text, uid)
             if role == "Jane":
                 if marker is None:
@@ -83,12 +83,12 @@ class JointChecks(unittest.TestCase):
         self.assertIn("Lorry checked", text)
 
     def test_peer_check_sends_only_original_question_and_fixed_focus(self):
-        def read(role, text, uid, *, focus=""):
+        def read(role, text, uid, *, scope=(), focus=""):
             return result(role, text, uid, focus=focus, peer="Lorry:totals" if role == "Jane" else "")
         calls = Mock(side_effect=read)
         self.assertEqual(self.combine(calls), "Both checked.")
         self.assertEqual(calls.call_count, 3)
-        calls.assert_called_with("Lorry", QUESTION, 17, focus="totals")
+        calls.assert_called_with("Lorry", QUESTION, 17, focus="totals", scope=ROLES)
         self.assertEqual(self.ask.call_count, 2)
         self.assertEqual(self.ask.call_args_list[-2].args[1]["context"]["rechecked"], "Lorry:totals")
 
@@ -105,20 +105,20 @@ class JointChecks(unittest.TestCase):
                          ["none", "Lorry:totals"])
 
     def test_conflict_rechecked_once_and_old_report_replaced(self):
-        def read(role, text, uid, *, focus=""):
+        def read(role, text, uid, *, scope=(), focus=""):
             month = "2026-02" if role == "Jane" and not focus else "2026-01"
             return result(role, text, uid, focus=focus, month=month)
         self.ask.side_effect = [decision("recheck", "Jane:timing", "Untrusted extra text."), decision(), ruling(*ROLES)]
         calls = Mock(side_effect=read)
         self.assertEqual(self.combine(calls), "Both checked.")
-        calls.assert_called_with("Jane", QUESTION, 17, focus="timing")
-        self.assertTrue(self.ask.call_args_list[0].args[1]["context"]["requested_periods_disjoint"])
+        calls.assert_called_with("Jane", QUESTION, 17, focus="timing", scope=ROLES)
+        self.assertTrue(self.ask.call_args_list[0].args[1]["context"]["disjoint"]["month"])
         self.assertNotIn("2026-02", str(self.ask.call_args.args[1]))
         self.assertNotIn("Untrusted extra text", str(calls.call_args_list))
         self.assertEqual(self.ask.call_args_list[-2].args[2]["properties"]["follow_up"]["enum"], ["none"])
 
     def test_period_conflict_overrides_unsupported_combination(self):
-        def read(role, text, uid):
+        def read(role, text, uid, *, scope=(), focus=""):
             return result(role, text, uid, month="2026-01" if role == "Jane" else "2026-02")
         reply = self.combine(read)
         self.assertIn("conflict", reply)
@@ -126,10 +126,12 @@ class JointChecks(unittest.TestCase):
         self.assertIn("Jane ·", reply)
         self.assertIn("Lorry ·", reply)
         reports = self.ask.call_args.args[1]["observations"]
-        self.assertFalse(teamwork.disjoint_periods("Compare January and February", reports))
+        self.assertTrue(teamwork.disjoint_periods("month", reports))
+        self.ask.side_effect = [decision(shared_period="none"), ruling(*ROLES)]
+        self.assertIn("Both checked.", self.combine(read))
 
     def test_stale_report_gets_one_refresh_or_is_hidden(self):
-        def read(role, text, uid, *, focus=""):
+        def read(role, text, uid, *, scope=(), focus=""):
             return result(role, text, uid, age=700 if role == "Jane" else 0, focus=focus)
         calls = Mock(side_effect=read)
         reply = self.combine(calls)
@@ -139,7 +141,7 @@ class JointChecks(unittest.TestCase):
         self.ask.assert_not_called()
 
     def test_unavailable_peer_preserves_verified_answer_without_synthesis(self):
-        def read(role, text, uid):
+        def read(role, text, uid, *, scope=(), focus=""):
             if role == "Lorry":
                 raise OSError("Private details")
             return result(role, text, uid)
@@ -154,7 +156,7 @@ class JointChecks(unittest.TestCase):
                     dict(peer_check="Austin:status"), dict(peer_check="Jane:timing"),
                     dict(peer_check="Lorry:/approve"), dict(verified=False)):
             with self.subTest(bad=bad):
-                def read(role, text, uid):
+                def read(role, text, uid, *, scope=(), focus=""):
                     return dict(result(role, text, uid), **(bad if role == "Jane" else {}))
                 reader = Mock(side_effect=read)
                 self.assertIn("incomplete", self.combine(reader))
@@ -190,6 +192,5 @@ class JointChecks(unittest.TestCase):
         read = Mock()
         worker.collaborate(["Jane", "Austin"], QUESTION, 17, read)
         read.assert_not_called()
-        self.assertFalse(routing.consultation_scope("Jane and Lorry, do not check my spending"))
-        self.assertEqual(routing.consultation_scope("Can my production run finish before my presentation?"),
-                         ("Austin", "Jane"))
+        with self.assertRaises(ValueError):
+            worker.consult("Austin", QUESTION, 17, scope=ROLES)

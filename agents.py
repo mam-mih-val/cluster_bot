@@ -333,19 +333,20 @@ class Handler(LocalHandler):
             if "consultation" in payload:
                 text, uid = payload["consultation"], payload["id"]
                 focus = payload.get("focus", "")
+                scope = tuple(payload.get("scope", ()))
                 end = payload.get("deadline", time.monotonic() + worker.AGENT_TURN_SECONDS)
                 if (not isinstance(text, str) or type(uid) is not int
-                        or set(payload) - {"consultation", "id", "focus", "deadline"}
+                        or set(payload) - {"consultation", "id", "focus", "scope", "deadline"}
                         or type(end) not in (int, float) or not 0 < end < math.inf
                         or focus not in ("", *teamwork.PURPOSES[self.server.role])
-                        or self.server.role not in routing.consultation_scope(text)):
+                        or scope not in worker.luv.TEAMS.values() or self.server.role not in scope):
                     return self.send_error(400)
                 if not self.server.lock.acquire(blocking=False):
                     return self.respond({"answer": "Busy. Try again shortly.", "verified": False})
                 token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
                 try:
                     with self.trace(uid):
-                        return self.respond(worker.consult(self.server.role, text, uid, focus=focus))
+                        return self.respond(worker.consult(self.server.role, text, uid, focus=focus, scope=scope))
                 except reasoning.BudgetExpired:
                     return self.send_error(408)
                 finally:
@@ -359,7 +360,7 @@ class Handler(LocalHandler):
                 finally:
                     self.server.lock.release()
             job, original = payload["job"], payload["original"]
-            if (job["voice"] != self.server.role or not isinstance(job["id"], int)
+            if (job["voice"] != self.server.role or job["prompt"] != original or type(job["id"]) is not int
                     or not all(isinstance(x, str) for x in (original, job["lease"], job["prompt"]))):
                 return self.send_error(400)
         except (TypeError, ValueError, KeyError):
@@ -434,16 +435,16 @@ def run(job, busy):
         finally:
             delegated.pop(job["id"], None)
 
-    def read_specialist(role, text, uid, *, focus=""):
+    def read_specialist(role, text, uid, *, focus="", scope=()):
         with diagnostics.specialist():
-            return request(role, {"consultation": text, "id": uid, "focus": focus,
+            return request(role, {"consultation": text, "id": uid, "focus": focus, "scope": scope,
                                   "deadline": reasoning.deadline.get()})
 
-    prompt = routing.phrase(job["prompt"])
+    prompt = job["prompt"]
     if query := routing.diagnostics_request(job["prompt"]):
         text = report(*query)
         worker.publish_result(dict(id=job["id"], lease=job["lease"], reply=text))
-    elif prompt in ("/agents", "/briefing", "give me a morning briefing", "morning briefing"):
+    elif prompt in ("/agents", "/briefing"):
         reply = status() if prompt == "/agents" else briefing()
         worker.publish_result(dict(id=job["id"], lease=job["lease"], reply=reply))
     else:

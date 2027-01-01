@@ -7,12 +7,8 @@ import re
 
 import lorry
 
-HELP = ("Nothing changed. Try “Lorry, plan 40000 RUB for housing”, "
-        "“Lorry, set my budget to 200000 RUB for this month” or “Lorry, show my plan”.")
+HELP = "Nothing changed. Use /plan AMOUNT CURRENCY CATEGORY monthly or /plan AMOUNT CURRENCY CATEGORY YYYY-MM."
 NUMBER = r"(?P<amount>(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:\.[0-9]{1,2})?k?)"
-AMOUNT = NUMBER + r"(?: (?P<cur>[a-z]{3}|₽))?"
-CATEGORY = r"(?P<category>public transport|[a-z]+)"
-PERIOD = r"(?: (?:for |in )?((?:this|next) month|[0-9]{4}-(?:0[1-9]|1[0-2])|monthly|every month|per month))$"
 
 
 @dataclass(frozen=True)
@@ -37,45 +33,20 @@ def stated_amounts(text):
     return {amount_cents(match["amount"]) for match in numeric_literals(text.rstrip(".!"))}
 
 
-def parse(text):
-    q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!")
-    q = q.removeprefix("please ")
-    period = ""
-    if suffix := re.search(PERIOD, q.rstrip("?")):
-        period = suffix[1]
-        q = q[:suffix.start()]
-    read = re.fullmatch(r"(?:(?:show(?: me)?|what is|what's|review) (?:my )?)?"
-                        r"(?:monthly |spending )?plan(?: ([a-z]{3}))?", q.rstrip("?"))
-    if read:
-        return Request("show", (read[1] or "").upper(), period=period)
-    if "?" in text or "？" in text:
-        return None
-    match = re.fullmatch(r"plan " + AMOUNT + " for " + CATEGORY, q)
-    if not match:
-        match = re.fullmatch(r"(?:set|change|update|correct|adjust) (?:my |the )?(?:monthly )?"
-                             r"(?:" + CATEGORY + r" )?(?:budget|plan|limit) (?:to|at) " + AMOUNT, q)
-    if not match:
-        match = re.fullmatch(r"plan " + CATEGORY + r" (?:at |for )?" + AMOUNT, q)
-    action = "set"
-    if not match:
-        action = "remove"
-        match = re.fullmatch(r"remove (?:my |the )?(?:monthly )?(?:" + CATEGORY +
-                             r" )?(?:plan|budget|limit)(?: ([a-z]{3}))?", q)
-    if not match:
-        if re.match(r"^(?:plan |(?:set|adjust|update|change|correct|remove) (?:my |the )?.*\b(?:budget|plan|limit)\b)", q):
-            return Request("help")
-        return None
-    category = match["category"] or "total"
-    if category not in lorry.CATEGORIES | {"total", "overall"}:
-        return Request("help")
-    if category == "overall":
-        category = "total"
-    if action == "remove":
-        return Request(action, (match[2] or "").upper(), category, period=period)
-    cents = amount_cents(match["amount"])
-    if not 0 < cents <= 10**14:
-        return Request("help")
-    return Request(action, (match["cur"] or "").upper().replace("₽", "RUB"), category, cents, period)
+def command(text):
+    import routing
+    if not routing.valid_command(text) or not text.startswith("/plan "):
+        raise ValueError("Invalid plan command")
+    _, amount, currency, *parts, period = text.split()
+    category = " ".join(parts)
+    if category not in lorry.CATEGORIES | {"total"}:
+        return Request("invalid")
+    if amount == "remove":
+        return Request("remove", currency, category, period=period)
+    cents = amount_cents(amount)
+    if not 0 < cents < 10**14:
+        return Request("invalid")
+    return Request("set", currency, category, cents, period)
 
 
 def draft_period(period, today):
@@ -98,68 +69,6 @@ def draft_period(period, today):
         return f"{today.year + (month < today.month):04d}-{month:02d}"
 
 
-def month_request(text, today=None, *, literal=...):
-    """Bind unambiguous month, money and category slots for reads and drafts only."""
-    # Keep the literal write grammar separate. In particular, normalizing a
-    # conversational prefix must never turn the resulting text into a write.
-    q = lorry.period_text(text.replace("’", "'")).strip(" .!?")
-    tokens = q.replace(",", " ").split()
-    if not {"budget", "plan", "allocate", "reserve"}.intersection(tokens):
-        return None
-    if literal is ...:
-        literal = parse(text)
-    if literal and literal.action in ("set", "remove"):
-        return None
-    today = today or date.today()
-    names = lorry.MONTH_NUMBER
-    periods = []
-    words = q.replace("public transport", "public_transport").split()
-    rest = []
-    while words:
-        word = words.pop(0).strip(",")
-        if word in names:
-            if words and re.fullmatch(r"[12][0-9]{3}", words[0].strip(",")):
-                periods.append(f"{words.pop(0).strip(',')}-{names[word]:02d}")
-            else:
-                periods.append(draft_period(word, today))
-        elif word in ("this", "next") and words and words[0] == "month":
-            periods.append(draft_period(word + " " + words.pop(0), today))
-        elif re.fullmatch(r"[12][0-9]{3}-(?:0[1-9]|1[0-2])", word):
-            periods.append(word)
-        else:
-            rest.append(word)
-    if len(periods) != 1:
-        return None
-    # Consume only known slots. Unknown modifiers, negations, comparisons,
-    # multiple amounts and additional instructions stay with the selector.
-    remaining = " ".join(rest)
-    amounts = list(numeric_literals(remaining))
-    if len(amounts) > 1:
-        return None
-    if amounts:
-        amount = amounts[0]
-        remaining = remaining[:amount.start()] + " " + remaining[amount.end():]
-    terms = set(remaining.split())
-    currencies_found = terms & {"rub", "₽", "usd", "eur", "gbp", "cny", "inr", "cad", "jpy", "chf"}
-    if len(currencies_found) > 1:
-        return None
-    currency = next(iter(currencies_found), "").upper().replace("₽", "RUB")
-    terms -= currencies_found
-    terms -= set("okay ok please could can would you me i my a an the as for in on to of".split())
-    if not amounts:
-        if terms & {"plan", "budget"} and terms <= set("plan budget show tell review check what what's is saved".split()):
-            return Request("show", currency, period=periods[0])
-        return None
-    categories = terms & (lorry.CATEGORIES | {"public_transport", "total"})
-    if len(categories) != 1 or not terms & {"plan", "allocate", "reserve", "budget"}:
-        return None
-    if terms - categories - {"plan", "allocate", "reserve", "budget", "towards", "expense", "expenses"}:
-        return None
-    cents = amount_cents(amounts[0]["amount"])
-    if 0 < cents <= 10**14:
-        return Request("draft", currency, categories.pop().replace("_", " "), cents, periods[0])
-
-
 def draft(con, category, cents, currency="", period="", today=None):
     """Return a copyable owner instruction. Model interpretations never edit a plan."""
     available = currencies(con)
@@ -171,12 +80,11 @@ def draft(con, category, cents, currency="", period="", today=None):
     amount = f"{lorry.fmt(cents)} {currency}"
     if not scope:
         return f"No change made. Should I budget {amount} for {category} every month or for one specific month?"
-    command = f"plan {amount} for {category} {scope}"
-    # The displayed instruction must round-trip through the literal owner parser.
-    if parse(command) != Request("set", currency, category, cents, scope):
+    instruction = f"/plan {cents//100}.{cents%100:02d} {currency} {category} {scope}"
+    if not 0 < cents < 10**14 or category not in lorry.CATEGORIES | {"total"}:
         return "No change made. What amount, category, currency and month should I use?"
     label = "every month" if scope == "monthly" else f"{scope} only"
-    return f"No change made. To confirm {amount} for {category} ({label}), send the following message.\nLorry, {command}"
+    return f"No change made. To confirm {amount} for {category} ({label}), send the following message.\n{instruction}"
 
 
 def currencies(con):
@@ -268,50 +176,11 @@ def handle(con, req, today=None):
     return f"{change} {label} · {scope}. Month-specific amounts take priority.\n" + overview(con, currency, month)
 
 
-def rent_declaration(text):
-    """Restrict automatic saves to a single, unqualified owner declaration.
-
-    Other statements can still produce a proposal requiring owner confirmation.
-    """
-    q = " ".join(text.strip().rstrip(".!").split())
-    amounts = numeric_literals(q)
-    if len(amounts) != 1:
-        return None
-    amount = amounts[0]
-    rest = q[:amount.start()] + " " + q[amount.end():]
-    words = rest.casefold().replace(",", " ").split()
-    # Inverted questions can arrive without punctuation, especially in dictated text.
-    if not words or words[0] in {"is", "pay", "spend"}:
-        return None
-    allowed = set("i my me pay spend rent housing cost costs is each every monthly per a month for on in".split())
-    extra = [word for word in words if word not in allowed]
-    # Never interpret a stray word such as "not", "may" or "was" as currency.
-    if extra and (len(extra) != 1 or extra[0] not in {
-            "rub", "₽", "usd", "eur", "gbp", "cad", "aud", "jpy", "cny", "chf", "inr", "kzt", "gel", "aed"}
-            or not q[amount.end():].strip().casefold().startswith(extra[0])):
-        return None
-    tokens = set(words)
-    recurring = "monthly" in tokens or ("month" in tokens and {"each", "every", "per", "a"} & tokens)
-    if not (recurring and {"rent", "housing"} & tokens and {"i", "my", "me"} & tokens
-            and {"pay", "spend", "costs", "is"} & tokens):
-        return None
-    value = amount["amount"] + (" " + extra[0] if extra else "")
-    request = parse(f"plan {value} for housing")
-    if request and request.action == "set":
-        return request
-
-
-def rent_check(con, request, *, save, today=None, job_id=None):
-    """Audit recent payments, then atomically add a missing recurring target."""
+def rent_check(con, request, *, today=None):
+    """Audit recent payments against a saved recurring target."""
     today = today or date.today()
     month = today.isoformat()[:7]
     with con:
-        if save:
-            con.execute("BEGIN IMMEDIATE")
-            if job_id is not None:
-                prior_result = con.execute("SELECT receipt FROM plan_receipts WHERE message=?", (job_id,)).fetchone()
-                if prior_result:
-                    return prior_result[0]
         available = currencies(con)
         cur = request.currency or (available[0] if len(available) == 1 else "")
         if not cur or (available and cur not in available):
@@ -333,25 +202,13 @@ def rent_check(con, request, *, save, today=None, job_id=None):
         prior = con.execute("""SELECT cents FROM spending_plans WHERE currency=? AND category='housing'
             AND recurring=1 AND month<=? ORDER BY month DESC LIMIT 1""", (cur, month)).fetchone()
         current = prior[0] if prior else 0
-        if not save:
-            receipt = "No plan changes."
-            if current:
-                receipt += f" Existing recurring housing target: {lorry.fmt(current)} {cur}."
-        elif current == request.cents:
-            receipt = f"Already planned · {amount} monthly for housing."
-        elif current:
-            receipt = (f"Kept the existing {lorry.fmt(current)} {cur} monthly housing target. "
-                       f"Replace it with {amount}? To confirm, send “Lorry, plan {amount} for housing”.")
-        else:
-            con.execute("""INSERT OR REPLACE INTO spending_plans(currency,month,category,recurring,cents)
-                VALUES(?,?,'housing',1,?)""", (cur, month, request.cents))
-            receipt = f"Saved {amount} monthly for housing from {month}."
+        receipt = "No plan changes."
+        if current:
+            receipt += f" Existing recurring housing target: {lorry.fmt(current)} {cur}."
         override = con.execute("""SELECT cents FROM spending_plans WHERE currency=? AND category='housing'
             AND recurring=0 AND month=?""", (cur, month)).fetchone()
         if override:
             receipt += f" This month's override still applies ({lorry.fmt(override[0])} {cur})."
-        if save and job_id is not None:
-            con.execute("INSERT INTO plan_receipts VALUES(?,?)", (job_id, receipt))
     return "\n".join([receipt, *evidence])
 
 
@@ -362,5 +219,5 @@ def rent_history(con):
     for cur in currencies(con):
         target = saved(con, cur, month).get("housing")
         if target:
-            plans.append(rent_check(con, Request("show", cur, "housing", target), save=False))
+            plans.append(rent_check(con, Request("show", cur, "housing", target)))
     return "\n".join(plans) or "No saved housing target. Payments may still appear in the ledger."

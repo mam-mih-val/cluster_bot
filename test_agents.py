@@ -147,10 +147,14 @@ class Split(unittest.TestCase):
                         turns.append(data)
                         role = data["specialist"]
                         source = ("tasks" if role == "Jane" else "accounts" if data["context"].get("consultation")
-                                  else "category" if "category" in data["sources"] else "rent_history")
+                                  else "rent_history" if data["question"] == "Lorry, did I pay it last month?" else "category_summary")
                         answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"],
                                       scope=dict(intent="lookup", steps=[dict(source=source, after="none",
                                                                               all_pages=False)], months=[]))
+                    if "access" in properties:
+                        answer = dict(access="tasks")
+                    if "category" in properties:
+                        answer = dict(category="housing")
                     if "page" in properties:
                         answer = {}
                     if "finding" in properties:
@@ -163,12 +167,13 @@ class Split(unittest.TestCase):
                     if "verdict" in properties:
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "source" in properties and "enum" in properties["source"]:
-                        answer = dict(source="team" if "team" in properties["source"]["enum"] else "financial_records")
+                        text = json.loads(payload["messages"][1]["content"])["request"]
+                        answer = dict(source="team:Jane+Lorry" if text == "Jane and Lorry, check my tasks and my spending." else "financial_records")
                     if "decision" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
                         repeat = not data["context"]["rechecked"]
-                        answer = dict(decision="recheck" if repeat else "combine",
+                        answer = dict(shared_period="none", decision="recheck" if repeat else "combine",
                                       follow_up="Jane:timing" if repeat else "none",
                                       citations={"Jane": ["R1"], "Lorry": ["R1"]},
                                       summary="" if repeat else "Both sources checked.")
@@ -191,8 +196,9 @@ class Split(unittest.TestCase):
                     if payload.get("stream") and not payload.get("format"):
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
-                        content = data["observations"].get("category", "No matching debit in the imported months."
-                                                          if "rent_history" in data["observations"] else "Checked my source.")
+                        content = ("Housing 100.00 RUB." if "category_detail" in str(data["observations"]) else
+                                   "No matching debit in the imported months." if "rent_history" in str(data["observations"])
+                                   else "Checked my source.")
                     raw = json.dumps({"message": {"content": content}, "done": True}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))
@@ -260,12 +266,12 @@ class Split(unittest.TestCase):
         self.send(8, "/errors Jane")
         self.assertIn("No recorded request issues", reply(8))
         self.send(9, "/health bogus")
-        self.assertIn("Use /health", reply(9))
-        self.send(10, "Lorry, I pay 34000 each month for rent")
-        self.assertIn("Saved 34,000.00 RUB monthly for housing", reply(10))
+        self.assertIn("malformed", reply(9))
+        self.send(10, "/plan 34000 RUB housing monthly")
+        self.assertIn("Saved 34,000.00 RUB for housing", reply(10))
         self.send(11, "Lorry, did I pay it last month?")
         self.assertIn("No matching debit", reply(11))
-        self.assertIn("34000", str(turns[-1]["context"]["recent_exchanges"]))
+        self.assertNotIn("/plan", str(turns[-1]["context"]["recent_exchanges"]))
         self.assertIn("rent_history", turns[-1]["observations"])
         self.assertNotIn("Dentist", str(turns))
         self.send(12, "Jane and Lorry, check my tasks and my spending.")

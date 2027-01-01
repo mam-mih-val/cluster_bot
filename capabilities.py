@@ -301,7 +301,7 @@ def finance(turn, con, *, proposals=True):
     turn.register("spending_overview",
                   "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
                   lambda month=None, **args: spending_overview(
-                      con, month=month or turn.context.get("constraints", {}).get("month"),
+                      con, month=month,
                       categories=turn.comparison_categories, by_account=turn.compare_accounts, **args),
                   currency=CURRENCY,
                   month=MONTH)

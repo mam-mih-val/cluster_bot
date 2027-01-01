@@ -98,8 +98,7 @@ context with `AGENT_DELEGATION=false` for a separate comparison.
 Three consecutive cases read the January
 budget, ask for a currency for a housing allocation, and show a preview
 after the currency reply. The lookup must pass review with delegation
-enabled. A currency reply completes the preview without an extra model
-call. The saved plan must remain unchanged. The last case checks a monthly fuel breakdown against two
+enabled. A currency reply goes through Luv and the specialist planner again. The saved plan must remain unchanged. The last case checks a monthly fuel breakdown against two
 known totals, verifies the period range and checks final approval when
 delegation is enabled. Keyword checks can miss paraphrases or
 accept misleading answers. Inspect the answers before drawing conclusions.

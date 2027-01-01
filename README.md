@@ -333,10 +333,9 @@ Luv checks the active request and lease before publishing. Specialists save
 memory and scores only after the relay accepts the reply. A specialist sends
 the draft, question, execution summary and relevant evidence to Luv’s
 private `luv.sock` for final review. The reviewer has no tool access.
-If the socket is unavailable, the draft stays private. The relay allows an
-independently targeted request for a different specialist while work is in
-flight. A queued request for the same specialist or an ambiguous continuation
-waits in order. A slow model call already in progress cannot be preempted.
+If the socket is unavailable, the draft stays private. Only explicit slash commands with known destinations
+can run alongside a leased request. Prose and follow-ups wait for Luv
+in queue order. A slow model call already in progress cannot be preempted.
 By default the worker serializes local inference, including classification,
 with a process lock or the shared lock file in split mode. Database and
 cluster reads can still overlap. Set `SERIAL_INFERENCE=false` on all workers
@@ -458,8 +457,8 @@ Luv is your point of contact. Ask in plain English, start with “Luv, …” or
 send `/luv QUESTION`. Try “Luv, how much did I spend on gas each month?”
 or “Luv, check my tasks and my spending.” The local model can choose a
 laptop reading, an inspection, a specialist, an authorized joint check
-or general chat. A name tells Luv whom you want to involve. Luv still
-decides what to check and answers in her own voice. Progress updates show
+or general chat. Luv interprets names in context. For example, “Jane,
+ask Austin about my queue” can reach Austin. Luv answers in her own voice. Progress updates show
 who is working. Explicit Luv requests support lookups and previews.
 Use the existing owner commands for changes and confirmations.
 
@@ -477,6 +476,8 @@ React with ❤️ excellent (100), 👍 good (80), 👎 poor (20) or 🤡 missed
 point (0). You can also send one of these emoji as a separate message to
 rate the latest published, rateable answer. Reply to a specific answer
 with the emoji, `/rate 👍` or `/rate clear` to target that answer.
+Luv uses the model to interpret a standalone emoji. Native Telegram
+reactions and exact /rate commands work without inference.
 Changing or removing a rating replaces the earlier result. The worker
 receives changes on the next queued request, including `/scores`.
 Unrated answers do not change the owner average. A single delegated
@@ -499,13 +500,13 @@ Ask “Who are your assistants?” or “Who is Austin?” for the built-in dire
 Each agent knows the team’s public roles. Their private records stay separate.
 Use the agent's name with or without a comma. You can also say
 “Ask Austin to show my jobs”, “Hey Jane, what’s on my calendar tomorrow?”
-or “Show my spending for 2026-12 RUB, Lorry”. “Hey Austin, what’s new?”
-checks the live Slurm queue. All original slash commands still work.
+or “Show my spending for 2026-12 RUB, Lorry”. Luv interprets these messages in context.
+Use the exact command `/jobs` for a queue snapshot without Ollama.
 
 You can omit the name for common requests such as “Show my jobs”,
 “Check my inbox”, “Show my tasks” or “What’s my budget?”.
 Ask “Jane, what tools do you have?” or use Austin’s or Lorry’s name to
-see that assistant’s capabilities. You can combine up to three supported
+see that assistant’s capabilities. You can combine supported
 lookups for one assistant in a message.
 
 - “Austin, please show my jobs and check my quota.”
@@ -514,32 +515,31 @@ lookups for one assistant in a message.
 
 ### How the specialists answer
 
-Luv asks local Ollama which source the question needs. The model sees the
-message, the available sources, any addressed or recent specialist and
-optional performance guidance. It receives no previous replies or personal
-records. Each valid choice has a single destination. For example,
-`financial_records` sends the original question to Lorry. Only an explicit
-`conversation_only` decision opens general chat. If routing fails, Luv
-reports the failure and `/trace` shows whether the model was unavailable
-or the decision was invalid. A failed route opens no personal records.
-Slash commands and literal replies to pending currency questions keep
-their existing authorization checks.
+Every plain-language message goes to the same Luv decision, including
+names, greetings, follow-ups and messages that quote commands. The relay
+passes the message unchanged with any pending question as a hint. Luv sees
+the same allowed sources for every wording. The local model chooses a
+source, a specific team, a preview, conversation, feedback or clarification.
+For example, `financial_records` sends the original question to Lorry.
+Invalid or missing choices stop the request. Check `/trace` for the outcome.
 
-Each worker keeps one request object in `intake.py` for the current message.
-Routing and tool setup share its parsed fields. For example, “Lorry, how
-much did I spend on gas each month in 2022?” fixes the category, monthly
-totals and year. Jane treats “email me the list” as a delivery request.
-It gives her no permission to open Gmail. For “check my unread emails
-from Sam about invoices”, Jane applies the sender, unread and topic
-filters in Gmail before reading messages. If a sender restriction is
-ambiguous, she asks for clarification.
+Only complete slash commands use the command grammar in `routing.py`.
+The slash must be the first character. The relay preserves leading
+whitespace and passes such a message to Luv as ordinary text.
+An address such as `/jane QUESTION` goes to Luv. A nested slash command
+or an unknown command gets a usage error. A backslash has no special meaning.
+Use `/briefing` for the combined report. For a list of commands send `/help`.
 
-A question naming several personal data sources can go to a team. “Check
-my calendar and spending” and “check my calendar and my spending” both
-offer Jane and Lorry. The relay still recognizes some common questions to
-schedule work while a different specialist is busy.
+After Luv selects Jane, a separate model call identifies the requested
+sources and mail filters from the current message. The worker checks
+that a mail request and any sender or topic occur in that message before
+offering Gmail. Missing or invalid scope stops the lookup. This check
+depends on the model interpreting permission correctly. For an exact
+task or calendar read, use `/tasks` or `/agenda`.
 
-The specialist's first model call combines the goals and the read plan.
+The specialist's lead model sets goals and chooses the tools, assignments,
+dependencies, comparison dimensions and pagination. The worker validates
+the plan and binds the model's arguments to registered handlers.
 For example, “Austin, show my jobs and check my quota” can produce two
 assignments. The worker checks the entire plan before running either
 lookup. Conversation history, saved references and available currency
@@ -567,8 +567,7 @@ The default read budget is six, increasing to ten for investigations.
 Each page counts. During review, progress on required months or pages
 can extend the budget one read at a time up to 12.
 An error or a request for missing inputs does not satisfy a required check. For monthly comparisons,
-Lorry tracks planned periods, English and Russian month names, YYYY-MM
-dates and explicit currencies. For example, comparing January and February
+Lorry checks the months, categories, accounts and currencies in the plan. For example, comparing January and February
 in RUB and USD requires four supported month and currency pairs. Each pair
 needs a citation. If no currency is specified, January in RUB and February
 in USD still leave two gaps. Lorry computes changes within each currency.
@@ -585,7 +584,7 @@ binding retry exposes only the assigned tool's fields. A missing input
 can prompt a focused question, such as which merchant to check. No
 proposed read, draft or clarification can authorize a write.
 
-For explicit requests such as “list all my jobs”, the worker follows
+When the plan requests every page, the worker follows
 consecutive pages of a structured result with the same filters. Each page
 uses one read from the existing budget. A missing required page keeps the
 request incomplete. Ordinary snapshots and native count tools can use one
@@ -674,9 +673,10 @@ hint, status and scope. Raw log text and arbitrary paths stay outside
 inference. Other job queries still depend on Slurm and recorded run data.
 
 Exact slash commands and worker-generated receipts stay deterministic.
-Use `/jobs` or `/flo status` for a quick status without Ollama. A named
-plain-English lookup typically takes five model calls, plus one for
-binding if it needs inputs. The analyst and binder use thinking off.
+Use `/jobs` or `/flo status` for a quick status without Ollama. A single
+plain-English lookup typically takes six calls including Luv’s routing
+decision, plus one for binding if it needs inputs. Jane adds a scope
+check before planning. The analyst and binder use thinking off.
 The [specialist token budgets](#specialist-token-budgets)
 allow more space for analysis on larger windows. Check `/health jane` in
 split mode for timings, verdicts and reductions in output limits.
@@ -686,7 +686,7 @@ worker or specialist services after changing the environment.
 
 #### Specialist replies
 
-Lorry offers fixed queries for fully specified spending and plan requests.
+Lorry offers typed spending, forecast and plan queries.
 The lead must still select the read and get approval for the reply. If
 planning fails, the worker withholds the answer. There is no free-form
 budget advice fallback.
@@ -960,30 +960,24 @@ Memory commands and replies pass through the VPS and Telegram. Deleting an
 entry leaves separate recent chat and 30-minute follow-up records intact.
 Use `/clear` to remove all persistent entries, turn off all three archives
 and clear the usual conversation state. Lorry's separate finance dialogue
-has its own controls. `Lorry, forget me` and `/lorry reset` also clear and
+has its own controls. `/forget` and `/lorry reset` also clear and
 disable Lorry's archive. Setting `HISTORY_MESSAGES=0` suspends archive
 saving and recall without erasing existing entries. The controls do not
 remove Telegram messages or backup copies.
 
 #### Reply to a pending question
 
-The relay remembers one delivered question per agent for 30 minutes, even
-after a restart. Answer the latest question directly. If you switch topics,
-use the agent’s name or Telegram **Reply** on the pending question. A new
-question from that agent replaces the previous one. Use `/memory` to check
-the topic and time left. Use `/cancel` to drop all questions and queued work.
+The relay remembers one delivered question per agent for 30 minutes,
+including across restarts. Telegram **Reply** identifies the pending
+question. Luv receives the agent and question type as context and decides
+whether your new message continues it. A reply like “RUB” or “8” stays
+plain text. Use `/memory` to see pending questions and `/cancel` to clear them.
 
-| Agent | Example | What happens |
-| --- | --- | --- |
-| Austin | Send `/build`, then `ncx-flo` | Austin prepares the usual approval preview. He also accepts missing project names, job IDs and flo stages. |
-| Jane | Send `/schedule`, then `8`, then `tomorrow at 14:00` if asked | Jane shows the exact command for the task in local time. Send that command to confirm the calendar entry. |
-| Lorry | Send `/forecast`, then `RUB` if asked | Lorry calculates the forecast in that currency. He also accepts replies to merchant questions. |
-
-Austin and Jane can continue an ordinary chat when their reply ends in a
-question mark. A chat answer cannot replace the approval buttons. Statement
-uploads and cluster approvals still use their own ten-minute windows.
-The relay stores the question type, Telegram message ID, expiry and any
-needed identifiers such as the project, run or task number.
+For predictable results, send the full command. For example, use
+`/build ncx-flo` for a build preview, `/schedule 8 preview tomorrow 14:00`
+to check a calendar entry or `/forecast RUB` for a forecast. Use the
+approval buttons for cluster changes. Uploads and approvals expire after
+ten minutes.
 
 ## Accountant and secretary
 
@@ -1033,8 +1027,8 @@ To import in Telegram without a caption, follow these steps.
 1. Send `/lorry` in your private bot chat. A name alone goes to Luv.
 2. Send one PDF or Excel document within ten minutes. Leave the caption empty.
 3. Lorry checks for an account number and lists the accounts on the worker.
-   Reply within ten minutes. Send `RUB checking` to use that existing account
-   or `new RUB savings` to create one. Use your currency and a nickname.
+   Reply within ten minutes. Send `/account RUB checking` to use that existing account
+   or `/account new RUB savings` to create one. Use your currency and a nickname.
    Never type your bank account number into chat.
 
 Plain `/lorry` asks every time. To choose the destination in advance, send
@@ -1144,7 +1138,7 @@ Only the latest preview works. Changes to the account invalidate it.
 
 ### Reset all transactions
 
-Send `\lorry reset` or `/lorry reset` as a standalone message in your private
+Send `/lorry reset` as a standalone message in your private
 bot chat. **This immediately clears every account and currency without a
 confirmation step.** It removes transactions, account number matches and
 import records. It cancels pending account selection and cleanup previews.
@@ -1297,36 +1291,15 @@ for lookups and cannot reclassify transactions or edit plans.
 
 ### Declare monthly rent
 
-“Lorry, I pay 34000 each month for rent” lets Lorry check imported debits
-and book a recurring housing target starting this month. The amount comes
-from your message. The payment check covers this month and the six
-preceding calendar months, including transfers. Equal amounts alone cannot
-identify a landlord. Lorry can save a target even if statement coverage is
-incomplete. The receipt shows the actual outcome. Check it with “Lorry,
-show my plan”.
-
-Only a direct, affirmative declaration addressed to Lorry enables this
-action. Lorry sees the evidence before choosing whether to book it.
-If the model is unavailable before the decision, the check stays read-only.
-If several currencies are present, answer the pending question with a code
-such as “RUB”. The worker revalidates the original declaration. If context
-is disabled or the question expired, repeat the declaration with its currency.
-Other phrasings can produce a proposed plan for you to confirm explicitly.
-The ledger stores the receipt by Telegram update ID to prevent repeat writes.
-A different recurring housing target stays in place until you explicitly replace it. Month-specific
-overrides still apply. A plan never moves money or changes past categories.
-
-Confirm the transaction ID before correcting a past payment.
-“4030 is a housing payment” and “Lorry, classify transaction 4030 as
-housing payment” apply the same correction as `/category 4030 housing`.
-This can update related guesses. A question ending with “?” previews
-the correction. Use `/classify 4030 housing` for a recurring merchant rule.
+Ask Luv to investigate a rent payment or draft a housing target. To
+save a recurring target, send `/plan 34000 RUB housing monthly`. A plain
+statement about your rent leaves the plan unchanged. Use `/category 4030 housing`
+for a verified payment or `/classify 4030 housing` for a merchant rule.
 
 ### Refresh merchant categories
 
-Send `/classify` without an ID or say “Lorry, classify my spending” to check
-all accounts. “Lorry, clear all the entries in the ledger” and `/lorry clear`
-show reset instructions without deleting anything.
+Send `/classify` without an ID to check all accounts. A request in prose
+can produce advice or a draft. Only the explicit command starts the scan.
 
 To investigate a missing recurring payment, say “Lorry, I pay Alex Smith
 34,000 RUB every month”. Lorry checks imported debits across accounts,
@@ -1338,34 +1311,33 @@ name matches at any amount separately from other labels within ±10%.
 Within each month it favors payments within three days of the due date,
 then closer amounts. A due date beyond month end uses the last day. It never adds missing payments or changes categories during a check.
 Use `/category ID housing` only for a verified individual expense.
-The bot also accepts `\classify`. No statement upload is needed. The refresh
+No statement upload is needed. The refresh
 keeps individual corrections, learned corrections, saved vendor rules, transfers
 and incoming money. It reports how many purchases changed. New imports use
 these mappings automatically.
 
-Lorry saves spending plans locally in SQLite. Set an overall limit and
-targets for individual spending categories with messages like these.
+### Confirm a budget
 
-- “Lorry, set my monthly budget to 200,000 RUB”
-- “Lorry, plan 40k RUB for housing”
-- “Lorry, change my housing budget to 42,000 RUB for next month”
-- “Lorry, show my plan for next month”
-- “Lorry, remove my housing plan for next month”
+Lorry saves confirmed spending plans locally in SQLite. Use a decimal
+amount without thousands separators, a currency, a category or `total`,
+and either `monthly` or a specific month.
 
-Amounts repeat monthly from the current month unless you specify “this
-month”, “next month” or a month like “2027-01”. Removing a month-specific
-override restores the recurring amount. Omit the month to remove the
-recurring target. Use “Lorry, show my plan” to compare saved amounts with
-recorded spending. Forecasts reserve the unspent part of each target
-in place of that category’s historical estimate. Plans never create charges.
+- `/plan 200000 RUB total monthly` sets a recurring overall limit.
+- `/plan 40000 RUB housing monthly` sets a recurring category target.
+- `/plan 42000 RUB housing 2027-01` overrides that target for January.
+- `/plan remove RUB housing 2027-01` restores the recurring amount.
+- `/plan remove RUB housing monthly` removes the recurring target.
+
+Forecasts reserve the unspent part of each target in place of the
+historical estimate. Plans never create charges.
 
 “Oi, Lorry, what’s the budget for January?” reads the saved plan and
 limits for that month. If the ledger has several currencies, each has a
 separate report. “Okay, please plan 45000 as a housing for January”
 produces a one-month draft.
-If several currencies are available, Lorry asks which to use. With history
-enabled, reply with a listed currency code within 30 minutes to complete
-the preview. Sending a currency alone does not save this draft.
+If several currencies are available, Lorry can ask which to use. Luv
+interprets a reply such as “RUB” in context. To save the draft, use the
+full command, for example `/plan 45000 RUB housing 2027-01`.
 
 For less structured phrasing, Lorry can draft a target for confirmation.
 For example, “Lorry, put aside 8500 RUB for utilities in January” can
@@ -1396,12 +1368,10 @@ account nickname, charge count, total and up to three examples. The forecast als
 ID for each listed charge. Telegram and the VPS can see these details. You can answer in your next message within 30 minutes, even after a restart.
 For an older question, use Telegram **Reply** on that question or give the ID.
 
-For example, send `transfer` or `groceries`. A clear answer
-sets the rule immediately. For a longer explanation such as “that’s what I pay
-my landlord”, Lorry can ask local Ollama for a suggestion. Send the suggested
-category to confirm it or supply a correction. Transfers ignore spending types,
-so `/classify 2601 transfer flexible` works like `/classify 2601 transfer`.
-Check the reported match count. An unmatched credit may still count as income.
+For example, send `/classify 2601 transfer` or `/classify 2601 groceries`.
+Check the transaction ID and the merchant before sending. A plain-language
+reply can produce a suggestion. Confirm it with the full command.
+An unmatched credit may still count as income.
 
 | Answer | How Lorry will treat matching charges |
 | --- | --- |
@@ -1410,8 +1380,8 @@ Check the reported match count. An unmatched credit may still count as income.
 | `fees`, `other` and remaining spending categories | Default to flexible spending. |
 | `transfer` | Exclude matching outgoing transfers. Review incoming entries separately. |
 
-A category alone is enough. You can override the default for a vendor
-with `fees essential` or `utilities bill`. Lorry uses your saved essential
+The type is optional. Override the default with
+`/classify 2601 fees essential` or `/classify 2601 utilities bill`. Lorry uses your saved essential
 or flexible preferences for non-housing categories. Existing vendor rules
 stay in place. Run `/vendors` to recheck earlier purchases for name variations
 such as an extra country code or a terminal number.
@@ -1434,13 +1404,13 @@ purchases at the same merchant can serve different purposes.
 ### Ask Lorry about your budget
 
 After updating both machines, run `bash ~/cluster_bot/enable-personal.sh`
-on the worker again to install Matplotlib. Address each question to Lorry.
+on the worker again to install Matplotlib.
 
 - `Lorry, what's my budget?`
 - `/lorry What spending can't I avoid? RUB`
-- `Lorry, transport is flexible` or `Lorry, groceries are essential`
+- `/needs transport flexible` or `/needs groceries essential`
 - `Lorry, where could I save money over the next month? RUB`
-- `Lorry, graph spending for the last 12 months RUB`
+- `/chart RUB 12`
 
 Use one currency per question. You can omit it if you have only one.
 Lorry averages the last six recorded past months by default. Ask for 1 to
@@ -1453,7 +1423,7 @@ The estimate is average spending capped at average income when credits exist.
 It never changes a saved limit. Housing, utilities, health, groceries and
 transport start as likely essentials. Your category choices apply across
 accounts and currencies until you change them. Lorry keeps the last eight
-finance exchanges on the worker. Send `Lorry, forget me` to clear that history
+finance exchanges on the worker. Send `/forget` to clear that history
 and those choices, including merchant rules. Existing entry categories and
 budget limits stay in place.
 
@@ -1488,13 +1458,10 @@ or “What did I spend at ABC in January 2026 USD?” Merchant searches match
 text in imported descriptions. Without a month they cover all recorded
 months. Transfers are excluded.
 
-A standalone “Lorry, #1 is groceries?” leaves the ledger unchanged.
-“Lorry, #1 is groceries” previews the rule and the number of matching
-charges. Send the displayed `/classify` command to apply it.
-
-For unclear repeated purchases Lorry asks about one group at a time. A reply
-covers matching aliases in that account and currency. Check the examples
-before replying. Saved rules, individual corrections, income and transfers
+Ask about a charge in prose for a suggestion. Verify the entry ID and
+send `/category ID CATEGORY` for one entry or `/classify ID CATEGORY`
+to apply a rule to matching aliases in that account and currency.
+Saved rules, individual corrections, income and transfers
 stay protected. The worker saves each batch in the local database. Retry
 `/classify` after an interruption to resume. The first full scan can take
 time on a slow model. Telegram shows batch progress.
@@ -1912,10 +1879,10 @@ This works even when SSH is offline. The cluster keeps the files and jobs.
 
 ### Ask in English
 
-The worker recognizes these requests before it calls the chat model.
-Use your registered project name. The worker checks the exact spelling
-first. It can also match case and hyphen or underscore differences if
-only one project matches.
+Luv can ask Austin for a read or a preview. The model selects a supported
+operation and supplies identifiers, which the worker validates before
+preparing a preview. Use the registered spelling of the project. For a
+particular operation or a pipeline with a source run, use the full command.
 
 | Request | Command |
 | --- | --- |

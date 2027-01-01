@@ -1,6 +1,7 @@
 """Luv's read-only management tools and local, content-free performance history."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
+from itertools import combinations
 import json
 import sqlite3
 import time
@@ -22,6 +23,8 @@ SPECIALISTS = {
     "mail_calendar_tasks": "Jane",
     "cluster_projects": "Austin",
 }
+TEAMS = {"team:" + "+".join(team): team for size in (2, 3)
+         for team in combinations(routing.ROLES, size)}
 GUIDANCE = (
     "Which source is needed to answer the owner's request? Return one JSON field named source. "
     "Use the meaning of the current request in any language. "
@@ -29,7 +32,12 @@ GUIDANCE = (
     "payments, accounts, statements and budgets. mail_calendar_tasks covers personal mail, "
     "calendar, reminders and tasks. cluster_projects covers Slurm, Git, builds, logs, FLO and reports. "
     "Choose the relevant source even when a detail like a date is missing. The specialist can clarify. "
-    "When the owner addresses a specialist, use that specialist's source for their work. "
+    "Interpret all names yourself. A name can be an address, a subject, a quotation or a negation. "
+    "For independent checks across domains choose the exact team combination requested. "
+    "Never include a domain the owner did not request. For continuing a saved investigation "
+    "use resume:Name. For an explicit cluster change use cluster_preview, never for status or advice. "
+    "For a standalone owner rating emoji use feedback. Use capabilities:Name for a specialist's tools. "
+    "Use pending only if the current message actually answers the previous question. "
     "Questions about an agent's performance, health or memory are management requests. "
     "Use recent_specialist only for genuine follow-ups. "
     "Choose directory for questions about who we are and what each specialist can do. "
@@ -52,12 +60,12 @@ class Inspection:
     job: int | None = None
 
 
-def sources(scope, shortcuts, addressed=None):
-    """Every value offered in the schema has exactly one dispatch path."""
-    allowed = scope or ([addressed] if addressed else ROLES)
-    choices = {key: role for key, role in SPECIALISTS.items() if role in allowed}
-    if scope:
-        choices["team"] = "team"
+def sources(shortcuts):
+    """Every owner message gets the same destinations regardless of its wording."""
+    choices = {**SPECIALISTS, **TEAMS, "cluster_preview": "Austin", "feedback": "feedback"}
+    for name in routing.ROLES:
+        choices["resume:" + name] = name
+        choices["capabilities:" + name] = Inspection("capabilities", name)
     choices.update({name: Inspection(name) for name in shortcuts})
     for tool in TOOLS:
         choices[tool] = Inspection(tool)
@@ -67,13 +75,11 @@ def sources(scope, shortcuts, addressed=None):
     return choices
 
 
-def select(ask, data, choices, scope):
+def select(ask, data, choices):
     schema = {"type": "object", "required": ["source"], "additionalProperties": False,
               "properties": {"source": {"type": "string", "enum": list(choices)}}}
-    joint = (f"Choose team for separate checks by all of {', '.join(scope)}. " if scope else "")
-    data = dict(data, specialists={k: v for k, v in SPECIALISTS.items() if k in choices},
-                sources=list(choices))
-    raw = ask(PERSONA + GUIDANCE + joint, data, schema, think=False, stage="route")
+    data = dict(data, specialists=SPECIALISTS, sources=list(choices))
+    raw = ask(PERSONA + GUIDANCE, data, schema, think=False, stage="route")
     if not raw:
         return "unavailable"
     try:

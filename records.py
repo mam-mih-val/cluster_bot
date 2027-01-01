@@ -18,53 +18,7 @@ NOUNS = {
     "calendar": r"(?:calendar )?(?:events?|meetings?)|событи(?:е|я|й)|встреч(?:а|и)?",
     "jobs": r"(?:slurm )?jobs?|задани(?:е|я|й)",
 }
-COUNT = re.compile(r"\b(?:how many|counts?|numbers? of|totals?|сколько|количеств\w*|посчитай)\b")
-# A count request with an additional obligation or filter must retain all
-# the original records. Only compact a narrow, unambiguous vocabulary.
-COUNT_WORDS = set("""
-please how many count counts number numbers of total totals compare versus vs with to
-do i have are there all my the and in on for task tasks calendar event events meeting meetings job jobs slurm
-today tomorrow from through this week
-пожалуйста сколько посчитай количество количества сравни у меня все мои моих и в на с
-за задач задачи календаре календаря события событий встреч встречи заданий задания сегодня завтра
-""".split())
-LOOKUP = re.compile(
-    r"(?:show|check|compare|what is the status of|give me details for|покажи|проверь|сравни) "
-    r"(?:my )?(?P<kind>tasks?|jobs?|events?|задач[уи]|задани[ея]|событи[ея]) "
-    r"(?P<ids>[#№]?(?:e?\d+(?:_\d+)?)(?:\s*(?:,|and|и)\s*[#№]?e?\d+(?:_\d+)?)*)")
 GAP = "I couldn't verify the requested count across complete, consistent pages."
-
-
-def _scope(question, goals):
-    text = " ".join(question.casefold().split()).rstrip("?.!")
-    match = LOOKUP.fullmatch(text)
-    if match:
-        kind = match["kind"]
-        key = ("tasks" if kind.startswith(("task", "задач")) else
-               "calendar" if kind.startswith(("event", "событи")) else "jobs")
-        return {key}, set(re.findall(r"E?\d+(?:_\d+)?", match["ids"].upper()))
-    words = set(re.findall(r"[\w-]+", text))
-    if any(w not in COUNT_WORDS and not re.fullmatch(r"\d{4}-\d\d-\d\d", w) for w in words):
-        return set(), set()
-    if not COUNT.search(text):
-        # A lead may interpret "compare all my tasks and calendar events"
-        # as comparing totals. A goal about conflicts needs the full rows.
-        if (not words.intersection({"compare", "сравни"}) or not goals
-                or not all(COUNT.search(g.casefold()) and
-                           set(re.findall(r"[\w-]+", g.casefold())) <= COUNT_WORDS for g in goals.values())):
-            return set(), set()
-    tools = {key for key, noun in NOUNS.items() if re.search(rf"\b(?:{noun})\b", text)}
-    # Neither the task adapter nor the live queue filters by date.
-    if (tools - {"calendar"} and (words.intersection({"today", "tomorrow", "week", "сегодня", "завтра"})
-                                  or any(re.search(r"\d", word) for word in words))):
-        return set(), set()
-    return tools, set()
-
-
-def count_tools(question, goals=None):
-    """Only explicit totals and count-only comparisons require automatic paging."""
-    tools, wanted = _scope(question, goals)
-    return set() if wanted else tools
 
 
 def _id(tool, row):
@@ -140,13 +94,10 @@ class Store:
         self.raw = dict(observations)
         self.counts = {}
         self.gap = ""
-        tools, wanted = _scope(question, goals)
         scope = context.get("read_scope", {})
-        # A model can request complete counts for unfamiliar phrasing. Only
-        # trusted, explicit count-only requests allow dropping the original rows.
-        compact = bool(tools)
-        if scope.get("intent") == "count" and not wanted:
-            tools.update(s["source"] for s in scope["steps"] if s["source"] in SOURCES)
+        if scope.get("intent") != "count":
+            return observations, context
+        tools = {s["source"] for s in scope["steps"] if s["source"] in SOURCES}
         groups = defaultdict(dict)
         for label, page in observations.items():
             key = label.partition(" ")[0]
@@ -167,22 +118,11 @@ class Store:
                 self.gap = GAP
                 continue
             total = sum(map(len, ids.values()))
-            if wanted:
-                if not wanted <= {str(key) for keys in ids.values() for key in keys}:
-                    self.gap = "I couldn't find the requested IDs in the checked records."
-                    continue
-            else:
-                self.counts[tool] = total
-            if not compact:
-                continue
+            self.counts[tool] = total
             for label, page in pages.items():
                 summary = {k: v for k, v in page.items() if k != "rows"}
                 summary.update(matched=total, page_count=len(ids[label]),
-                               projection="requested IDs only" if wanted else "count only")
-                if wanted:
-                    summary["rows"] = [row for key, row in zip(ids[label], page["rows"]) if str(key) in wanted]
-                else:
-                    summary["ids"] = ids[label]
+                               projection="count only", ids=ids[label])
                 if tool == "jobs":
                     summary["page_states"] = dict(Counter(r[1].strip().split()[0].rstrip("+") for r in page["rows"]))
                 result[label] = summary

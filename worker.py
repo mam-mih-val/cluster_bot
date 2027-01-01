@@ -494,95 +494,16 @@ def command(prompt, data):
         )
 
 
-INTRO = {
-    "Austin": "I can ask Austin about the cluster. Try /jobs, /failed or /projects.",
-    "Lorry": "I can ask Lorry about your finances. Try /accountant for statements and budgets.",
-    "Jane": "I can ask Jane about your schedule and mail. Try /tasks, /agenda or /mail.",
-}
-
-
-def route_voice(prompt, *, request=None):
-    """Resolve addressing, literal commands and tightly bound write/preview requests only."""
-    prompt = prompt.strip()
-    request = request or intake.Request.parse(prompt)
-    if routing.diagnostics_request(prompt):
+def route_voice(prompt):
+    """Resolve only a complete command. Plain text is opaque to this function."""
+    if not routing.valid_command(prompt) or routing.diagnostics_request(prompt):
         return None, prompt
-    if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
-        return "Lorry", prompt[1:]
-    voice, prompt = request.role, request.text
-    if voice and (not prompt or prompt.startswith("/")):
-        # Nested slash commands must not bypass the relay allowlist.
-        return voice, ""
-    if not prompt:
-        return None, ""
-    key = prompt.split()[0]
-    if key in personal.COMMANDS:
-        return ("Lorry" if key in personal.FINANCE else "Jane"), prompt
-    if prompt.startswith("/"):
-        if key in monitor.COMMANDS or key[1:] in REMOTE or key in production.ACTIONS:
-            return "Austin", prompt
-        return None, prompt
-
-    for role, handler in (("Austin", _austin_route), ("Lorry", _lorry_route)):
-        if voice in (None, role) and (result := handler(request)):
-            return result
-    # Leave natural language intact for Luv.
-    return voice, prompt
-
-
-AUSTIN_GREETING = {"what's new", "what is new", "what's up"}
-STATUS_FOLLOWUP = {"is it done", "is it finished", "what's the status", "what happened to it",
-                   "how far along is it", "what's the progress"}
-AUSTIN_PROGRESS = STATUS_FOLLOWUP | {"what is the progress", "progress", "any updates", "any progress"}
-
-
-def _austin_route(request):
-    prompt = request.text
-    if re.fullmatch(
-            r"(?:(?:can|could|would) you )?(?:please )?"
-            r"(?:re-?merge|merger?(?: (?:the )?(?:fill|calibration)(?: files)?)? (?:again|one more time))"
-            r",? (?:and |then |and then )?(?:resume|continue|restart) (?:from|at|with) "
-            r"(?:the )?correlations?(?: step| stage)?", prompt.rstrip(".!?"), re.I):
-        return "Austin", "/flo remerge"
-    # A bare /flo pair identifies the checkpoint. Only the owner's
-    # explicit resume verb can request a preview, never a trailing action.
-    resume = re.fullmatch(
-        r"(?:(?:can|could|would) you )?(?:please )?resume "
-        rf"(?:(?:the )?flo run (?:on|for) ({production.NAME}) (?:with|using) )?"
-        rf"/?flo ({production.NAME}) ({production.NAME})[!?]?", " ".join(prompt.split()), re.I)
-    if resume:
-        stated, project, run = resume.groups()
-        if stated is None or stated == project:
-            return "Austin", f"/flo {project} {run} resume"
-    auto = re.fullmatch(rf"(?:(?:can|could|would) you )?(?:please )?(?:run|start|launch) "
-                        rf"(?:the )?flo(?:_env)? auto(?: for| on)?(?: ({production.NAME}))?"
-                        rf"(?: (?:as|with run name) ({production.NAME}))?", prompt.rstrip(".!?"), re.I)
-    if not auto:
-        auto = re.fullmatch(rf"(?:please )?(?:run|start|launch) flo for ({production.NAME}) "
-                            rf"({production.NAME})", prompt.rstrip(".!?"), re.I)
-    if auto:
-        project, run = auto.groups()
-        return "Austin", f"/flo {project} {run} auto" if run else "/flo " + (project + " " if project else "") + "auto"
-    if request.production_action:
+    key = prompt.partition(" ")[0]
+    if key in personal.COMMANDS or personal.is_book_reset(prompt):
+        return ("Jane" if key not in personal.FINANCE and key != "/lorry" else "Lorry"), prompt
+    if key in monitor.COMMANDS or key[1:] in REMOTE or key in production.ACTIONS:
         return "Austin", prompt
-
-
-def _lorry_route(request):
-    voice, prompt, phrase = request.role, request.text, request.phrase
-    if not voice:
-        if (request.plan and request.plan.action in {"set", "remove"} or
-                request.ledger and request.ledger[0] in {"scan", "scan_help", "correct_entry", "correction_preview"}):
-            return "Lorry", prompt
-        return None
-    if re.fullmatch(r"(?:review|check|find|group|scan) (?:my |the )?(?:similar |repeated )?(?:vendors|merchants)(?: on (?:all|each) accounts?)?", phrase):
-        return voice, "/recurring" if re.search("[?？]", prompt) else "/vendors"
-    if phrase == "classify":
-        return voice, "/classify"
-    charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?((?:public transport|[a-z]+)(?: (?:bill|essential|flexible))?)", phrase)
-    if charge and re.search("[?？]", prompt):
-        return voice, f"/classify {charge[1]}"
-    if charge:
-        return voice, f"/classify {charge[1]} {charge[2]}"
+    return None, prompt
 
 
 def signed(role, reply, limit=4000):
@@ -745,20 +666,22 @@ def generate(payload, job):
 
 
 def answer(job, data):
-    if job["prompt"].split()[0] in monitor.COMMANDS:
-        return monitor.command(job["prompt"], [*ssh_args(), HOST])
     prompt = job["prompt"]
-    if prompt.startswith("/"):
-        key = prompt[1:].split(" ", 1)[0]
+    if not job.get("route") and prompt.startswith("/"):
+        invalid = "Unknown or malformed command. Try /help."
+        if not routing.valid_command(prompt):
+            return invalid
+        command_name, _, args = prompt.partition(" ")
+        if command_name in monitor.COMMANDS:
+            return monitor.command(prompt, [*ssh_args(), HOST])
+        key = command_name[1:]
         if key == "job":
-            return cluster_read(key, prompt[5:])
-        if key in REMOTE and prompt == "/" + key:
+            return cluster_read(key, args)
+        if key in REMOTE and not args:
             return cluster_read(key)
-    if prompt in SHORTCUTS:
-        return read_tool(SHORTCUTS[prompt].__name__)
-    info = command(prompt, data)
-    if info:
-        return info
+        if prompt in SHORTCUTS:
+            return read_tool(SHORTCUTS[prompt].__name__)
+        return command(prompt, data) or invalid
     voice = job.get("voice")
     history = data.get("chats", {}).get(voice, []) if voice else data["pairs"]
     thinking = (AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING if voice else data["think"])
@@ -951,7 +874,7 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
     budget = agent_budget()
     reviewed = stage == "answer" and bool(data.get("goals"))
     limit = budget.limit(stage, think=think, reviewed=reviewed, structured=isinstance(structured, dict))
-    if stage in (None, "route"):
+    if stage in (None, "route", "access"):
         if not reasoning.fits(system, data, budget.window - limit):
             return failure("Specialist input too large.", "model_context_limit")
     else:
@@ -1075,17 +998,17 @@ def capabilities(voice):
     return AGENT_ACTIONS[voice] + "\n" + "\n".join("• " + item for item in items)
 
 
-def choose_source(text, scope=(), hint=None, addressed=None):
-    """Resolve one closed choice. A failed call is never consent to switch to chat."""
-    choices = luv.sources(scope, (cmd[1:] for cmd in SHORTCUTS), addressed)
+def choose_source(text, hint=None, pending=None):
+    """The original owner message always reaches Luv with the entire catalog."""
+    choices = luv.sources(cmd[1:] for cmd in SHORTCUTS)
     if NATIVE:
         choices["laptop_checks"] = "laptop_checks"
     data = {"request": text, "recent_specialist": hint or previous_read(None).get("specialist")}
-    if addressed:
-        data["addressed"] = addressed
+    if pending:
+        data["pending"] = pending
     if advice := coaching("Luv"):
         data["performance"] = advice
-    source = luv.select(personal_model, data, choices, scope)
+    source = luv.select(personal_model, data, choices)
     return source, choices.get(source)
 
 
@@ -1132,15 +1055,13 @@ def save_turn(voice, turn, reply):
         save_chat({"chats": data["chats"]}, voice)
 
 
-def austin_tools(turn, reference, request=None, *, target=None):
+def austin_tools(turn, reference):
     """A single validated detail tool works for any job in the user's queue."""
     def detail(job_id):
         reference["job"] = job_id
         return cluster_read("job", job_id)
 
     def read(cmd):
-        if cmd == "/flo status":
-            return flo_status(target or turn.question, reference)
         if cmd == "/projects":
             return production.handle(cmd, HOST, [*ssh_args(), HOST])[0]
         if cmd in SHORTCUTS:
@@ -1155,61 +1076,71 @@ def austin_tools(turn, reference, request=None, *, target=None):
             return report
         return tools.queue_page(report, page, boundaries.setdefault(key, {}))
 
-    project = (request or intake.Request("Austin", turn.question)).build_project
-    if project:
-        def build_log():
-            if not HOST or AUTH not in ("key", "password"):
-                return reasoning.Unavailable("Build log lookup requires configured cluster access.")
-            try:
-                return production.build_evidence(project, [*ssh_args(), HOST])
-            except (production.PreflightError, sqlite3.Error, OSError):
-                return reasoning.Unavailable("No verified build log for this project. Check /projects and /buildlog.")
+    identifier = dict(type="string", pattern=production.NAME)
 
-        # This lookup is about one recorded build. Unrelated jobs and active
-        # pipeline checkpoints cannot establish its cause.
-        turn.tools["build_log"] = ("Inspect the last recorded build for the requested project", build_log)
-        turn.tools["quota"] = (REMOTE["quota"][0], lambda: cluster_read("quota"))
-        turn.requirements["recorded build"] = {"build_log"}
-        if not turn.plan_first:
-            turn.initial = ["build_log"]
-        turn.enable_review()
-        return
+    def build_log(project):
+        if not HOST or AUTH not in ("key", "password"):
+            return reasoning.Unavailable("Build log lookup requires configured cluster access.")
+        try:
+            return production.build_evidence(project, [*ssh_args(), HOST])
+        except (production.PreflightError, sqlite3.Error, OSError):
+            return reasoning.Unavailable("No verified build log for this project. Check /projects and /buildlog.")
 
-    # An explicit historical target must not compete with an unrelated active run.
-    if not turn.plan_first and (not target or not (target.targets or target.candidates or target.ambiguous)):
-        turn.context["current_flo"] = production.austin_context()
+    def pipeline(project="", run="", previous="no"):
+        if previous == "yes":
+            if project or run or not turn.context.get("previous_flo"):
+                return reasoning.Unavailable("Which project and run should I check?")
+            project, run = turn.context["previous_flo"]
+        if project and not run:
+            return reasoning.Unavailable("Please specify the run for this project.")
+        return flo_status(routing.FloRead(tuple(v.lower() for v in (project, run) if v)), reference)
+
+    turn.register("build_log", "Diagnose a build using the recorded log for the exact project.",
+                  build_log, project=dict(identifier, required=True))
+    turn.register("project_status", "Repository status for one named project.",
+                  lambda project: production.handle("/gitstatus " + project, HOST, [*ssh_args(), HOST])[0],
+                  project=dict(identifier, required=True))
+    turn.register("flo_status", "Check the FLO run. Copy run and optional project literally. "
+                  "Use previous=yes for a follow-up to previous_flo, omit all fields for current focus.",
+                  pipeline, project=identifier, run=identifier, previous=intake.choice("yes", "no"))
     turn.register("job", "Read a specific owner Slurm job or array task by job_id",
                   detail, job_id={"type": "string", "pattern": JOB_ID, "required": True})
     for key, (cmd, desc) in AGENT_READS["Austin"].items():
+        if key == "flo_status":
+            continue
         if key in ("jobs", "failed", "history"):
             turn.register(key, desc, lambda page=1, k=key: listing(k, page), page=tools.PAGE)
             turn.short_reports[key] = tools.queue_summary
         else:
             turn.tools[key] = (desc, lambda c=cmd: read(c))
     if not turn.context.get("consultation"):
-        previous = previous_read("Austin").get("job")
+        prior = previous_read("Austin")
+        if prior.get("flo"):
+            turn.context["previous_flo"] = prior["flo"]
+        previous = prior.get("job")
         if previous and re.fullmatch(JOB_ID, previous):
             turn.context["previous_job"] = previous
 
 
-def jane_tools(turn, con, job_id, reference, request=None):
-    # Only the owner can grant mailbox access or relax a filter.
-    # Unnamed follow-ups can use normal calendar/task resolution, never mail.
-    jane = (request or intake.Request("Jane", turn.question)).jane
+def jane_tools(turn, con, job_id, reference):
+    jane = intake.jane_scope(personal_model, turn.question)
     sources = jane.sources
     day = jane.day
     if jane.mail_if_clear:
         day = (datetime.now(secretary.zone()).date() + timedelta(days=1)).isoformat()
         turn.context["mail_if_clear"] = day
-    if sources is None and not turn.context.get("consultation"):
-        tools.reminder_tool(turn)
+    if not turn.context.get("consultation"):
+        if "tasks" in sources:
+            tools.reminder_tool(turn)
 
-        def organizer():
+        def organizer(position=None):
             previous = previous_read("Jane").get("agenda", [])
             reference["agenda"] = previous
-            return secretary.organizer(previous, turn.question.casefold())
+            return secretary.organizer(previous, position)
 
-        turn.tools["organizer"] = ("Organizer of a referenced event on the last agenda", organizer)
+        if "calendar" in sources:
+            turn.register("organizer", "Organizer on the last agenda, position starts at 1", organizer,
+                          position=dict(type="integer", minimum=1, maximum=100))
 
     def read(args):
         result = secretary.handle(con, args, job_id, personal_model, reference=reference,
@@ -1218,7 +1149,7 @@ def jane_tools(turn, con, job_id, reference, request=None):
             tools.collect_events(turn, reference)
         return result
 
-    if sources is None or "calendar" in sources:
+    if "calendar" in sources:
         turn.register("calendar", "Events with end times and opaque handles. Use inclusive local ISO dates. "
                       "Default today. All-day end dates are exclusive.",
                       lambda **args: tools.calendar(turn, reference, **args),
@@ -1226,11 +1157,11 @@ def jane_tools(turn, con, job_id, reference, request=None):
         if day:
             turn.restrict("calendar", "start", [day])
             turn.restrict("calendar", "end", [day], required=False)
-        if sources is not None:
+        if len(sources) > 1:
             turn.requirements["calendar"] = {"calendar"} if day else {"calendar", "today", "tomorrow", "week", "agenda", "earlier"}
     for key, (cmd, description) in AGENT_READS["Jane"].items():
         if key == "mail_review":
-            if not sources or "mail" not in sources or not jane.search or jane.search.ambiguous:
+            if "mail" not in sources or not jane.search:
                 continue
             turn.requirements["mail"] = {key}
             turn.context["mail_filters"] = vars(jane.search)
@@ -1239,11 +1170,11 @@ def jane_tools(turn, con, job_id, reference, request=None):
             turn.tools[key] = (description, lambda: secretary.review(personal_model, turn.question, search=jane.search))
             continue
         elif key == "tasks":
-            if sources is None or "tasks" in sources:
+            if "tasks" in sources:
                 turn.register(key, description, lambda page=1: read(["/tasks"] if page == 1 else ["/tasks", str(page)]),
                               page=tools.PAGE)
                 turn.short_reports[key] = secretary.task_summary
-                if sources is not None:
+                if len(sources) > 1:
                     turn.requirements["tasks"] = {key}
             continue
         else:
@@ -1253,18 +1184,8 @@ def jane_tools(turn, con, job_id, reference, request=None):
         turn.tools[key] = (description, lambda a=args: read(a))
 
 
-def lorry_tools(turn, con, job_id, reference, request):
+def lorry_tools(turn, con, job_id, reference):
     turn.context["available_currencies"] = planning.currencies(con)
-    plan = request.plan
-    if plan and plan.action == "help" and not turn.context.get("consultation"):
-        # The literal command parser could not safely bind a write. Let the
-        # model interpret the original words, with only a draft capability.
-        tools.plan_tool(turn, con)
-        turn.selection_guidance = (
-            "Interpret the owner's proposed budget, allowing typos. Use propose_target to draft "
-            "a new target. Preserve the intended period from the conversation. Ask about missing "
-            "details with clarify. Never draft a removal as a new target.")
-        return
     for key, (cmd, description) in AGENT_READS["Lorry"].items():
         turn.tools[key] = (description, lambda c=cmd: personal.read_finance(con, c, job_id, personal_model))
     tools.finance(turn, con)
@@ -1288,35 +1209,40 @@ def lorry_tools(turn, con, job_id, reference, request):
         "without a saved plan. For a future allocation use propose_target with its period. "
         "A budget draft requires confirmation."
     )
-    investigation.add_tools(turn, con, request.filters)
-    # Preserve exact filters as bound reads. No model-supplied strings enter a
-    # command parser, even for less common merchant and period requests.
-    purchase = request.purchase
-    if purchase and (category := purchase.category_read):
-        turn.bind_read("category", "Requested category and period", lambda: lorry.category_report(
-            con, *category, datetime.now().strftime("%Y-%m"), concise=True))
-    elif purchase and (spending := purchase.total_read):
-        month, currency, merchant = spending
-        if month and currency and not merchant:
+    investigation.add_tools(turn, con)
+
+    def spending(month="", currency="", merchant=""):
+        if currency and month and not merchant:
             reference["month"] = currency
-            read = lambda: personal.summary(con, month, currency, include_units=True)
-        else:
-            read = lambda: lorry.spending_total(con, spending)
-        turn.bind_read("spending", "Requested period, currency and merchant", read)
-    elif (view := request.month_plan or plan) and view.action == "show":
-        turn.parameters.pop("plan", None)
-        turn.bind_read("plan", "Requested spending plan", lambda: planning.handle(con, view))
-    elif (intent := request.ledger) and intent[0] == "payments":
-        # A match by amount or label is only a lead. Keep the investigation open.
-        turn.tools["payments"] = ("Requested payments across accounts", lambda: lorry.payment_report(con, *intent[1]))
-        turn.requirements["payment search"] = {"payments"}
+            return personal.summary(con, month, currency, include_units=True)
+        return lorry.spending_total(con, (month or None, currency, merchant.casefold()))
 
+    def payments(payee, amount, currency="", due=None):
+        if not evidence.literal(payee, turn.question) or tools.to_cents(amount) not in planning.stated_amounts(turn.question):
+            return reasoning.Unavailable("Please specify the payee and amount.")
+        return lorry.payment_report(con, payee, tools.to_cents(amount), currency, due)
 
-RESUME = re.compile(r"(?:(?:resume|continue)|(?:resume|continue|finish) (?:the |my |our )?(?:investigation|checks?|analysis)"
-                    r"|pick up where (?:we|you) left off|продолжи(?: расследование)?)")
-FOLLOW_INVESTIGATION = re.compile(
-    r"(?:(?:and|what about|how about) (?:the )?(?:other|remaining|rest|unresolved)\b.*"
-    r"|does that explain (?:all of )?(?:them|it)|what(?:'s| is) (?:still )?(?:missing|unresolved))")
+    turn.register("spending", "One spending total. Use aggregate for a series and preserve merchant names.",
+                  spending, month=tools.MONTH, currency=tools.CURRENCY, merchant=tools.TEXT)
+    turn.register("payments", "Find payments for an explicit payee and amount, optionally a day of month.",
+                  payments, payee=dict(tools.TEXT, required=True), amount=dict(tools.AMOUNT, required=True),
+                  currency=tools.CURRENCY, due=dict(type="integer", minimum=1, maximum=31))
+    if not turn.context.get("consultation"):
+        turn.register("chart", "Draft a spending chart command for the owner.",
+                      lambda currency, months=6: f"Send /chart {currency} {months} to produce the spending chart.",
+                      currency=dict(tools.CURRENCY, required=True), months=dict(type="integer", minimum=1, maximum=24))
+        turn.stops.add("chart")
+        def correction(entry, category, scope="entry"):
+            if scope == "merchant":
+                return lorry.charge_preview(con, ["/classify", str(entry), category])
+            return f"No change made. To confirm, send /category {entry} {category}."
+
+        turn.register("propose_category", "Draft a category correction. Use scope=merchant only for a "
+                      "recurring merchant rule. Use pending for a reply to a charge ID. Never saves changes.",
+                      correction, scope=intake.choice("entry", "merchant"),
+                      entry=dict(type="integer", minimum=1, maximum=2**63-1, required=True),
+                      category=dict(tools.CATEGORY, required=True))
+        turn.stops.add("propose_category")
 
 
 def saved_investigation(voice):
@@ -1328,9 +1254,9 @@ def saved_investigation(voice):
     return {}
 
 
-def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed, consultation=False, continuation=False, request=None, read_only=False):
-    """Create one capability set from the original goal. No model text goes through routing."""
-    request = request or intake.Request(voice, text)
+def prepare_turn(voice, request, job_id, reference, resources, *, consultation=False, continuation=False):
+    """Build capabilities by role, never by recognizing wording in the request."""
+    text = request.text
     turn = reasoning.Turn(text, SPECIALIST_PROMPTS[voice],
                           supervisor_role=voice if AGENT_SUPERVISION else "")
     turn.planner = f"You are {voice}. "
@@ -1346,94 +1272,24 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
         turn.context["previous_incomplete_check"] = prior["incomplete"]
     if continuation and prior.get("goal"):
         turn.context["open_task"] = prior["goal"]
-    if voice == "Lorry" and not consultation and not read_only:
-        pending = prior.get("pending_rent")
-        rent = planning.rent_declaration(text) if addressed else None
-        if continuation and pending and text.upper() in pending["choices"]:
-            # Revalidate the literal prior statement, never a stored model paraphrase.
-            source = pending["source"]
-            original = planning.rent_declaration(source)
-            if original and not original.currency:
-                rent = planning.Request("set", text.upper(), "housing", original.cents)
-                turn.question = source + " (currency: " + text.upper() + ")"
-        if rent:
-            def check(save):
-                with personal.closing(personal.database()) as con:
-                    return planning.rent_check(con, rent, save=save, job_id=job_id)
-
-            ledger = resources.enter_context(personal.closing(personal.database()))
-            ledger.execute("PRAGMA query_only=ON")
-            currencies = planning.currencies(ledger)
-            if not rent.currency and len(currencies) != 1:
-                if currencies:
-                    reference["pending_rent"] = {"source": text, "choices": currencies}
-                choices = ", ".join(currencies) or "repeat the declaration with a currency"
-                raise personal.InputError(f"No changes yet. Which currency for {lorry.fmt(rent.cents)} monthly rent ({choices})?")
-            if not rent.currency:
-                # Pin the exact currency checked even if another import arrives before execution.
-                rent = planning.Request("set", currencies[0], "housing", rent.cents)
-            tools.finance(turn, ledger, proposals=False)
-            turn.instructions += (
-                " The owner wants current rent declarations booked. Inspect check_rent evidence, then "
-                "choose record_rent to propose the owner's exact target. History alone cannot establish "
-                "a landlord. A missing debit does not invalidate a declared plan. Describe evidence only "
-                "in the final summary. The worker appends the actual outcome.")
-            turn.tools["check_rent"] = ("Imported rent candidates", lambda: check(False))
-            turn.plan_first = False
-            turn.initial = ["check_rent"]
-            turn.actions["record_rent"] = ("Propose the declared recurring target for policy validation", lambda: check(True))
-            turn.context.update(declared_cents=rent.cents, currency=rent.currency,
-                                now=datetime.now().isoformat(), recent_exchanges=specialist_history(voice, ledger))
-            return turn
-
-    # Plain-language reads are capabilities, never instructions to preload.
-    # Only the original text can bind a sensitive source or an identifier.
-    if routed.startswith("/") and routed.split()[0] in {"/classify", "/vendors", "/schedule"}:
-        return None
     turn.instructions += " All reads are read-only. Never claim a change."
     con = None
+    if request.pending and not consultation:
+        turn.context["pending"] = request.pending
     if voice == "Austin":
-        target = None
-        if request.phrase in DIAGNOSIS_FOLLOWUP | STATUS_FOLLOWUP and "flo" in prior:
-            target = routing.FloRead(tuple(item.casefold() for item in prior["flo"]))
-        elif request.flo:
-            target = request.flo
-        elif request.phrase in AUSTIN_PROGRESS | AUSTIN_GREETING:
-            target = routing.FloRead()
-        if target and target.ambiguous:
-            raise personal.InputError("Which project and FLO run should I check first?")
-        austin_tools(turn, reference, request, target=target)
-        if request.project_check:
-            command = request.project_check
-            turn.tools["project_status"] = (
-                "Owner-specified project build log or Git status",
-                lambda: production.handle(command, HOST, [*ssh_args(), HOST])[0])
-            turn.requirements["project"] = {"project_status"}
-        if routed.startswith("/job ") and re.fullmatch(JOB_ID, routed[5:]):
-            turn.context["previous_job"] = routed[5:]
-            turn.restrict("job", "job_id", [routed[5:]])
+        austin_tools(turn, reference)
     else:
         con = resources.enter_context(personal.closing(personal.database()))
         con.execute("PRAGMA query_only=ON")
         if voice == "Jane":
-            jane_tools(turn, con, job_id, reference, request)
+            jane_tools(turn, con, job_id, reference)
         else:
-            lorry_tools(turn, con, job_id, reference, request)
-            if routed.startswith("/month ") and len(routed.split()) == 3:
-                _, month, currency = routed.split()
-                reference["month"] = currency
-                turn.bind_read("spending", "Requested follow-up month and currency",
-                               lambda: personal.summary(con, month, currency, include_units=True))
-    if turn.resolved_read:
-        turn.requirements["literal filters"] = {turn.resolved_read}
-    turn.initial.clear()
-    phrase = request.phrase
-    resume = RESUME.fullmatch(phrase)
-    follow = prior.get("active_investigation") and (FOLLOW_INVESTIGATION.fullmatch(phrase)
-              or continuation and prior.get("goal") and routed == text)
-    if not consultation and (resume or follow) and not turn.actions and not turn.resolved_read:
+            if prior.get("month"):
+                turn.context["previous_currency"] = prior["month"]
+            lorry_tools(turn, con, job_id, reference)
+    if not consultation and request.source == "resume:" + voice:
         task = saved_investigation(voice)
-        if not task and resume:
+        if not task:
             raise personal.InputError("No recent investigation to resume. Please repeat the original question.")
         if task:
             turn.context["investigation"] = task
@@ -1454,79 +1310,18 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
     return turn
 
 
-def agent_request(original, voice, routed, job_id, reference=None, *, memory=None, continuation=False,
-                  request=None, reviews=None, read_only=False):
-    """Preserve the owner's original question, including dates, names and constraints."""
-    if not voice or not routed:
-        return None
-    request = request or intake.Request.parse(original)
-    addressed, text = request.role, request.text
-    if not addressed and original.startswith("/"):
-        return None
-    phrase = request.phrase
-    if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
-                    r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):
-        return capabilities(voice)
-    if voice == "Jane" and request.jane.search and request.jane.search.ambiguous:
-        return secretary.MAIL_CLARIFICATION
-    if voice == "Jane" and request.jane.sources == frozenset():
-        if not routed.startswith("/") and (routing.GENERAL_HELP.search(phrase) or re.match(
-                r"(?:what is|how |что такое|как )", phrase)):
-            # Ordinary chat uses no Jane tools and cannot preload a mail read.
-            return None
-        return "Which source should I check? I haven't opened any records."
-    if phrase in ("hi", "hey", "hello"):
-        return None
-    if voice == "Lorry":
-        # These requests have all the slots needed for a read or a preview.
-        # Rebind only the original owner text. Never pass it to the write path.
-        bound = request.month_plan
-        if continuation and not bound:
-            pending = previous_read(voice).get("pending_draft", {})
-            if text.upper() in pending.get("choices", []):
-                prior = planning.month_request(pending["source"])
-                if prior and prior.action == "draft" and prior.period == pending["month"]:
-                    bound = planning.Request("draft", text.upper(), prior.category, prior.cents, prior.period)
-        if bound and bound.action == "draft":
-            with personal.closing(personal.database()) as con:
-                con.execute("PRAGMA query_only=ON")
-                key = "propose_target"
-                start = time.monotonic()
-                answer = planning.handle(con, bound)
-                diagnostics.tool(key, start, "draft")
-                if not bound.currency and reference is not None and LIMIT:
-                    choices = planning.currencies(con)
-                    if len(choices) > 1:
-                        reference["pending_draft"] = dict(source=text, choices=choices, month=bound.period)
-                if memory is not None:
-                    memory.update(question=text, tools=[key])
-                return answer
-        intent = request.ledger
-        plan = request.plan
-        if (intent and intent[0] != "payments") or (plan and plan.action in ("set", "remove")):
-            return None
-        if (phrase == "forget me" or re.fullmatch(
-                r"(?:remember (?:that )?)?(public transport|\w+) (?:is|are) (essential|flexible|optional)", phrase)
-                or re.search(r"\b(?:graphs?|charts?|plot)\b", phrase)):
-            return None
-    if voice == "Austin" and routed not in ("/projects", "/flo status") and request.is_action(routed):
-        return None
+def agent_request(voice, request, job_id, reference=None, *, memory=None, continuation=False, reviews=None):
+    """A specialist receives only evidence work and non-executing proposals."""
+    text = request.text
     with ExitStack() as resources:
         refs = reference if reference is not None else {}
-        turn = prepare_turn(voice, text, routed, job_id, refs, resources,
-                            addressed=not read_only and addressed == voice and text == routed,
-                            continuation=continuation, request=request, read_only=read_only)
-        if turn is None:
-            return None
+        turn = prepare_turn(voice, request, job_id, refs, resources, continuation=continuation)
         recalled = {}
         if LIMIT and not turn.actions and not turn.receipt:
             try:
                 recalled = conversation.recall(FILE.with_suffix(".state.db"), voice, text)
             except (OSError, sqlite3.Error, ValueError):
                 diagnostics.issue("memory_read_failed")
-        if (not turn.plan_first and recalled.get("past_investigations") and turn.supervisor_role and not turn.resolved_read
-                and re.search(r"\b(?:remember|last time|earlier|previous|again|помнишь|снова)\b", phrase)):
-            turn.enable_review()
         answer, status = run_specialist(turn, think=AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING,
                                         recalled=recalled)
         if (reviews is not None and turn.department and turn.plan_first and not turn.receipt
@@ -1539,7 +1334,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
             scope = turn.context.get("read_scope", {})
             if (retain and LIMIT and turn.review and not turn.actions and not turn.receipt and status != "chat"
                     and (scope.get("intent") != "lookup" or len(scope.get("steps", [])) > 1
-                         or "investigation" in turn.context) and phrase not in AUSTIN_GREETING):
+                         or "investigation" in turn.context)):
                 reference["investigation"] = evidence.checkpoint(turn, status, answer)
             if retain and status == "clarify":
                 previous = turn.context.get("open_task", {})
@@ -1555,10 +1350,8 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
             if reference is not None:
                 reference["incomplete"] = {"question": turn.question[:500], "checks": sorted(turn.attempted)}
             return answer or f"Local model {status}. Nothing was checked. Try /help {voice.lower()}."
-    if status == "chat" and (read_only or turn.actions or turn.requirements or
-                             voice == "Lorry" and (request.filters or investigation.categories(text)
-                                                   or any(evidence.money_mentions(answer)))):
-        return f"I couldn't match that to a lookup. Nothing was checked. Try /help {voice.lower()}."
+    if status == "chat":
+        return "I couldn't match that to a lookup. No records checked. Please clarify the source."
     # Keep detailed payment reports and private mail out of chat history.
     if retain and memory is not None and "payments" not in turn.attempted:
         memory.update(question=turn.question, tools=sorted(turn.successful))
@@ -1567,22 +1360,10 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
 
 def clarification(voice, prompt):
     """Ask for missing inputs before running a tool. Return a narrowly scoped continuation."""
+    if not routing.valid_command(prompt):
+        return None
     if voice == "Austin":
-        # An embedded command is never executed. Only use an unambiguous pair
-        # of owner-supplied identifiers to look up the existing chain.
-        if re.search(r"(?:^|\s)/flo(?:\s|$)", prompt, re.I) and not prompt.startswith("/"):
-            match = re.fullmatch(
-                rf"(?:run|start|resume|restart) ({production.NAME}) (?:in|into|for) (?:the )?"
-                rf"/flo ({production.NAME}) ({production.NAME})", prompt.strip(), re.I)
-            if match and match[1] == match[2]:
-                project, run = match[2], match[3]
-                status = production.chain_status([*ssh_args(), HOST], project, run)
-                return (f"{status}\nNo action taken. For failed automation use /flo {project} {run} resume. "
-                        "A manual stage does not resume automation."), ""
-            return "No action taken. Send /flo PROJECT RUN status or specify one stage explicitly.", ""
-        cmd = {"build": "/build", "rebuild": "/build", "pull": "/pull",
-                "show the build log": "/buildlog", "check git status": "/gitstatus",
-                "check a job": "/job"}.get(prompt.lower().rstrip(".!?"), prompt)
+        cmd = prompt
         if cmd in ("/build", "/pull", "/buildlog", "/gitstatus", "/scripts"):
             return f"Which project for {cmd}? Send its registered name.", cmd
         if cmd == "/job":
@@ -1613,7 +1394,7 @@ def clarification(voice, prompt):
         if re.fullmatch(rf"/flo {production.NAME} {production.NAME}", cmd):
             return "Which stage? Send status, resume, auto, fill, calibrate, correlations, merge or report.", cmd
     if voice == "Jane":
-        if prompt.lower() in ("/schedule", "schedule a meeting", "schedule it"):
+        if prompt == "/schedule":
             return "Which task? Send its ID from /tasks. I’ll show the calendar command first.", "/schedule"
         match = re.fullmatch(r"/schedule (\d+) preview(?: ((?:\d{4}-\d\d-\d\d|today|tomorrow) \d\d:\d\d))?", prompt)
         if match:
@@ -1646,8 +1427,7 @@ def remember_read(job, reference, answer=""):
     """Only accepted responses advance the owner's specialist context."""
     clear = job["prompt"] == "/clear"
     role = job.get("voice")
-    forget = (not job.get("read_only") and role == "Lorry" and
-              (personal.is_book_reset(job["prompt"]) or routing.phrase(routing.address(job["prompt"])[1]) == "forget me"))
+    forget = role == "Lorry" and job["prompt"] in ("/lorry reset", "/forget")
     if not clear and not forget and (not LIMIT or role not in routing.ROLES):
         return
     try:
@@ -1667,73 +1447,29 @@ def previous_read(voice):
     return {}
 
 
-DIAGNOSIS_FOLLOWUP = {"why did it fail", "why did it stop", "why is it stuck", "what went wrong with it"}
-
-
-def pending_currency(job, request):
-    """Only a literal answer to a live, bounded currency question can continue a write."""
-    if job.get("chat_hint") != "Lorry" or request.role:
-        return False
-    previous = previous_read("Lorry")
-    return any(request.text.upper() in previous.get(name, {}).get("choices", [])
-               for name in ("pending_rent", "pending_draft"))
-
-
-def resolve_followup(job, request):
-    """Bind prior identifiers only *after* Luv has selected this specialist."""
-    previous = previous_read(request.role)
-    if previous.get("specialist") != job["voice"]:
-        return
-    text = request.phrase
-    if job["voice"] == "Austin":
-        if text in DIAGNOSIS_FOLLOWUP:
-            if "flo" in previous and "job" not in previous:
-                job["prompt"] = "/flo status"
-            if "job" in previous and "flo" not in previous:
-                job["prompt"] = "/job " + previous["job"]
-        elif text in STATUS_FOLLOWUP | {"any updates"}:
-            if "job" in previous:
-                job["prompt"] = "/job " + previous["job"]
-            elif "flo" in previous:
-                job.update(prompt="/flo status", target="/".join(previous["flo"]))
-    if job["voice"] == "Lorry" and "month" in previous:
-        match = re.fullmatch(r"(?:what about|and|how about) (.+)", text)
-        if match:
-            spending = lorry.spending_request("what did i spend in " + match[1])
-            if spending and spending[0] and not spending[2]:
-                job["prompt"] = f"/month {spending[0]} {spending[1] or previous['month']}"
-
-
 def independent_read(job, reference):
     cmd = routing.fast_read(job["prompt"])
     if not cmd:
-        return "Couldn't verify this lookup. Please retry."
-    if not job["prompt"].startswith("/"):
-        request = intake.Request.parse(job["prompt"])
-        if choose_source(job["prompt"], addressed=request.role)[1] != "Austin":
-            return "Could not confirm an independent Austin lookup. Please retry."
-        job["voice"] = "Austin"
-        return agent_request(job["prompt"], "Austin", request.text, job["id"], reference, request=request)
+        return "Only an explicit read command can run independently."
     if cmd in SHORTCUTS:
         return read_tool(SHORTCUTS[cmd].__name__)
     job["voice"] = "Austin"
     if cmd == "/flo status":
-        return flo_status(routing.address(job["prompt"])[1], reference)
+        return flo_status(routing.FloRead(), reference)
     if cmd.startswith("/job "):
         reference["job"] = cmd.split()[1]
         return cluster_read("job", reference["job"])
     return cluster_read(cmd[1:])
 
 
-def consult(voice, text, job_id, *, focus=""):
+def consult(voice, text, job_id, *, focus="", scope=()):
     """Run only the original request, optionally emphasizing a fixed read-only check."""
-    scope = routing.consultation_scope(text)
-    if voice not in scope or focus not in ("", *teamwork.PURPOSES[voice]):
+    if tuple(scope) not in luv.TEAMS.values() or voice not in scope or focus not in ("", *teamwork.PURPOSES[voice]):
         raise ValueError("Out-of-scope consultation")
     reasoning.seconds_left()
     started = datetime.now().astimezone().isoformat(timespec="seconds")
     with ExitStack() as resources:
-        turn = prepare_turn(voice, text, text, job_id, {}, resources, addressed=False, consultation=True)
+        turn = prepare_turn(voice, intake.Request(text), job_id, {}, resources, consultation=True)
         if turn is None or turn.actions or turn.receipt or turn.stops:
             raise ValueError("Only read-only consultations are permitted")
         if focus:
@@ -1765,6 +1501,8 @@ def collaborate(roles, text, job_id, read, *, reviews=None):
 
 
 def inspect_team(item, health):
+    if item.tool == "capabilities":
+        return capabilities(item.role)
     if item.tool == "memory":
         return luv.memory_summary(FILE.with_suffix(".state.db"), item.role, LIMIT)
     if item.tool == "health":
@@ -1785,36 +1523,29 @@ def inspect_team(item, health):
     return book.scores(item.role)
 
 
-def coordinate_request(job, original, request, explicit, read_specialist, reviews, health):
-    """Resolve owner commands separately. Luv's choices can only delegate reads or inspect."""
-    job.update(voice=None, prompt=original, read_only=explicit)
-    if not explicit and routing.diagnostics_request(original):
+def coordinate_request(job, original, read_specialist, reviews, health):
+    """One model decision for every message outside the command protocol."""
+    for key in ("route", "feedback_vote", "read_only"):
+        job.pop(key, None)
+    job.update(voice=None, prompt=original)
+    if routing.valid_command(original):
+        if item := luv.command(original):
+            return inspect_team(item, health)
+        job["voice"], job["prompt"] = route_voice(original)
         return
-    if not explicit and (item := luv.command(original)):
-        job["read_only"] = True
-        return inspect_team(item, health)
-    if explicit and (not original or original.startswith(("/", "\\")) or request.text.startswith(("/", "\\"))):
-        job["prompt"] = ""
-        return luv.INTRO
-    # Slash commands and already-bound replies have a literal destination.
-    # An address in prose only narrows the options offered to Luv.
-    if not explicit:
-        if personal.is_book_reset(original):
-            job["voice"] = "Lorry"
-            return
-        if (original.startswith("/") and not request.role) or request.text.startswith(("/", "\\")):
-            job["voice"], job["prompt"] = route_voice(original, request=request)
-            return
-        if pending_currency(job, request):
-            job.update(voice="Lorry", route="currency confirmation → Lorry")
-            return
+    if original.startswith("/") and not routing.assistant_message(original):
+        return "Unknown or malformed command. Try /help."
     activity.mark("Luv", "route")
-    scope = routing.consultation_scope(original)
-    source, selected = choose_source(original, scope, job.get("chat_hint"), request.role)
+    source, selected = choose_source(original, job.get("chat_hint"), job.get("pending"))
     if selected is None:
         diagnostics.issue("route_" + source)
         reviews["Luv"] = luv.Review(decisions=["routing " + source, "no records checked"])
         return f"Agent routing {source}. No records checked. Please retry. " + routing.TEAM
+    if selected == "feedback":
+        if original.replace("\ufe0f", "") in routing.RATINGS:
+            job["feedback_vote"] = True
+            return "Feedback received."
+        return "Please react to the answer or reply with /rate and one rating emoji."
     if selected == "directory":
         reviews["Luv"] = luv.Review(tools=["directory"])
         return routing.TEAM
@@ -1830,17 +1561,10 @@ def coordinate_request(job, original, request, explicit, read_specialist, review
             reviews["Luv"] = luv.Review(tools=[selected.tool])
             return read_tool(reading.__name__)
         return inspect_team(selected, health)
-    if selected == "team":
-        job.update(voice=None, read_only=True, route="team")
-        return collaborate(scope, original, job["id"], read_specialist, reviews=reviews)
-    # Only the original owner's literal request can authorize a write or preview.
-    # A model choice cannot create a command or switch the command's recipient.
-    bound, prompt = (None, request.text) if explicit else route_voice(original, request=request)
-    if bound and bound != selected:
-        reviews["Luv"] = luv.Review(decisions=["conflicting destinations", "no records checked"])
-        return "I couldn't confirm which specialist to use. No records checked or changed."
-    job.update(voice=selected, prompt=prompt, read_only=bound is None, route=source)
-    resolve_followup(job, request)
+    if isinstance(selected, tuple):
+        job.update(voice=None, read_only=True, route=source)
+        return collaborate(selected, original, job["id"], read_specialist, reviews=reviews)
+    job.update(voice=selected, read_only=source != "cluster_preview", route=source)
 
 
 def publish_result(payload):
@@ -1867,20 +1591,18 @@ def _process(job, dispatch, original_prompt, read_specialist, health):
     memory_command = None
     started = routed_at = time.monotonic()
     try:
-        raw = original_prompt if original_prompt is not None else job["prompt"].strip()
-        addressed = routing.luv_text(raw)
-        explicit = addressed is not None
-        original = addressed if explicit else raw
-        request = intake.Request.parse(original)
-        reset_books = not explicit and personal.is_book_reset(original)
+        raw = original_prompt if original_prompt is not None else job["prompt"]
+        original = raw
         local_reply = None
         if original_prompt is None:
             try:
                 performance().sync(job.pop("feedback", []))
             except (sqlite3.Error, OSError, ValueError):
                 diagnostics.issue("feedback_sync_failed")
+            if not routing.fast_read(original):
+                job.pop("independent", None)
             if not job.get("independent"):
-                local_reply = coordinate_request(job, original, request, explicit, read_specialist, reviews, health)
+                local_reply = coordinate_request(job, original, read_specialist, reviews, health)
         if local_reply is None and job.get("voice") in routing.ROLES:
             activity.mark(job["voice"], "delegate" if dispatch else "work")
         if dispatch and local_reply is None and job.get("voice") in routing.ROLES:
@@ -1889,80 +1611,73 @@ def _process(job, dispatch, original_prompt, read_specialist, health):
                 remember_read(job, ref)
             return
         routed_at = time.monotonic()
-        words = job["prompt"].split()
+        source = job.get("route")
+        voice = job.get("voice")
         if local_reply is not None:
-            job["voice"] = None
             reply = local_reply
+            job["voice"] = None
+            if job.get("feedback_vote"):
+                question["feedback_vote"] = True
+        elif job.get("independent"):
+            reply = independent_read(job, reference)
+        elif source in ("conversation_only", "laptop_checks"):
+            data = load()
+            activity.mark("Luv", "chat")
+            reply = answer(job, data)
+            reviews["Luv"] = luv.Review(tools=job.get("read_tools", []))
+        elif source == "cluster_preview":
+            if voice != "Austin":
+                raise personal.InputError("Invalid preview destination.")
+            pending = job.get("pending", "") if job.get("chat_hint") == "Austin" else ""
+            preview = intake.cluster_preview(personal_model, original, pending)
+            if missing := clarification(voice, preview):
+                reply, continuation = missing
+                if continuation:
+                    question["follow"] = voice + " " + continuation
+            else:
+                reply, token = production.execute_action(preview, reference, HOST, AUTH, ssh_args)
+        elif source:
+            if voice not in routing.ROLES or (
+                    luv.SPECIALISTS.get(source) != voice and source != "resume:" + voice):
+                raise personal.InputError("Invalid delegation. No records checked.")
+            request = intake.Request(original, source, job.get("pending", "") if job.get("chat_hint") == voice else "")
+            reply = agent_request(voice, request, job["id"], reference, memory=memory,
+                                  continuation=job.get("chat_hint") == voice, reviews=reviews)
+            if "goal" in reference or memory and reply.rstrip().endswith(("?", "？")):
+                question["follow"] = voice + " chat"
+        elif not routing.valid_command(original):
+            reply = "Unknown or malformed command. Try /help."
         elif original.startswith("/memory "):
             reply = conversation.manage(FILE.with_suffix(".state.db"), original, job["id"], LIMIT)
             memory_command = original
-        elif job.get("independent"):
-            reply = independent_read(job, reference)
         elif original == "/flo status":
-            reply = flo_status(request.text, reference)
-        elif reset_books:
-            job["voice"] = "Lorry"
-            data = None
+            reply = flo_status(routing.FloRead(), reference)
+        elif personal.is_book_reset(original):
             with personal.closing(personal.database()) as con:
                 reply = personal.reset_books(con, job["id"])
-        elif not job.get("read_only") and (missing := clarification(job["voice"], job["prompt"])):
-            data = None
+        elif missing := clarification(voice, original):
             reply, continuation = missing
             if continuation:
-                question["follow"] = job["voice"] + " " + continuation
-        elif not words:
-            data = None
-            reply = INTRO[job["voice"]]
-        elif (direct := agent_request(
-                original, job["voice"], job["prompt"], job["id"], reference, memory=memory,
-                continuation=job.get("chat_hint") == job["voice"], request=request, reviews=reviews,
-                read_only=job.get("read_only", False))) is not None:
-            data = None
-            reply = direct
-            if "goal" in reference or memory and reply.rstrip().endswith(("?", "？")):
-                question["follow"] = job["voice"] + " chat"
-        elif job.get("read_only") and job["voice"]:
-            # A model dispatch cannot fall through to command execution or write handlers.
-            reply = "I couldn't verify a read-only check. No changes made. Try /help " + job["voice"].lower()
-        elif words[0] in personal.COMMANDS or (
-                job["voice"] == "Lorry" and job["prompt"].lower() not in {"hello", "hi", "hey"}):
-            data = None
-            try:
-                with personal.closing(personal.database()) as con:
-                    if job["voice"] == "Lorry":
-                        reply = personal.finance_request(con, job, original, reference, question,
-                                                         personal_model, relay, diagnostics.issue, request=request)
-                    else:
-                        reply = secretary.task_request(con, job, reference, question, personal_model)
-            except personal.InputError as exc:
-                reply = str(exc)
-            except Exception as exc:
-                diagnostics.issue("personal_request_failed")
-                print("Personal assistant error", type(exc).__name__, flush=True)
-                reply = "Request failed. Check the date, local settings or Google connection."
-        elif job["voice"] == "Austin" and request.is_action(job["prompt"]):
-            data = None
-            reply, token = production.execute_action(job["prompt"], reference, HOST, AUTH, ssh_args)
+                question["follow"] = voice + " " + continuation
+        elif original.partition(" ")[0] in personal.COMMANDS:
+            with personal.closing(personal.database()) as con:
+                if voice == "Lorry":
+                    reply = personal.finance_request(con, job, original, reference, question,
+                                                     personal_model, relay, diagnostics.issue)
+                else:
+                    reply = secretary.task_request(con, job, reference, question, personal_model)
+        elif original.partition(" ")[0] in production.ACTIONS:
+            reply, token = production.execute_action(original, reference, HOST, AUTH, ssh_args)
         else:
-            if words[0] == "/job" and len(words) == 2 and re.fullmatch(JOB_ID, words[1]):
-                reference["job"] = words[1]
+            if original.startswith("/job "):
+                reference["job"] = original.partition(" ")[2]
             data = load()
-            if not job.get("voice") and (job.get("route") or not original.startswith("/")):
-                activity.mark("Luv", "chat")
             reply = answer(job, data)
-            voice = job["voice"]
-            if reply and not voice and (job.get("route") or not original.startswith("/")):
-                reviews["Luv"] = luv.Review(tools=job.get("read_tools", []))
-            if (voice in ("Jane", "Austin") and reply and reply.rstrip().endswith("?")
-                    and data.get("chats", {}).get(voice, [])[-1:] == [[job["prompt"], reply]]):
-                question["follow"] = voice + " chat"
         if reply is None:
             return
     except (production.PreflightError, personal.InputError) as exc:
         data = None
         reply = str(exc)
-        if reference.get("pending_rent"):
-            question["follow"] = "Lorry chat"
     except (
         sqlite3.Error,
         AttributeError,

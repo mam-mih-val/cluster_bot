@@ -407,10 +407,32 @@ def _jobs(sources):
     return records, counts if complete else None
 
 
-def job_ids(question, sources):
-    """IDs in the owner's text or identified as jobs in usable observations."""
+def excerpt_terms(text):
+    """Words for ranking excerpts of records that have already been read."""
+    return "".join(c if c.isalnum() or c == "_" else " " for c in text.casefold()).split()
+
+
+def literal(value, text):
+    """Check a supplied value without guessing its meaning or a destination."""
+    if not value:
+        return False
+
+    def boundary(char):
+        return not char.isalnum() and char != "_"
+
+    start = text.find(value)
+    while start >= 0:
+        end = start + len(value)
+        if (not start or boundary(text[start - 1])) and (end == len(text) or boundary(text[end])):
+            return True
+        start = text.find(value, start + 1)
+    return False
+
+
+def known_jobs(sources):
+    """Job IDs in the specialist's usable observations."""
     jobs, _ = _jobs(sources)
-    return set(re.findall(rf"\b{ID}\b", question)) | jobs.keys()
+    return jobs.keys()
 
 
 def job_gap(text, sources):

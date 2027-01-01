@@ -23,7 +23,7 @@ def checkpoint(question="Investigate Kalinka merge"):
 
 class Memory(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
+        self.route = self.enterContext(named_routes("Austin"))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = root / "history.state.db"
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5, AGENT_SUPERVISION=True))

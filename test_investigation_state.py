@@ -24,7 +24,7 @@ SIMPLE = json.dumps(dict(goals=["Check each source."]))
 
 class InvestigationState(unittest.TestCase):
     def test_hypotheses_carry_citations_and_conflicts_trigger_fresh_read(self):
-        turn = Turn("Why did job 321 fail?", "", supervisor_role="Austin", review_capacity=13000)
+        turn = Turn("Why did job 321 fail?", "", review=True, supervisor_role="Austin", review_capacity=13000)
         turn.register("queue", "Queue", lambda: "Possibly memory.")
         turn.register("logs", "Logs", lambda: "Inconsistent reports.")
         turn.register("accounting", "Accounting", lambda: "Time limit.")
@@ -45,7 +45,7 @@ class InvestigationState(unittest.TestCase):
 
     def test_invalid_hypothesis_citations_fail_closed(self):
         for refs in (["R9"], ["R1", "R1"], [{}]):
-            turn = Turn("Why did it fail?", "", supervisor_role="Austin")
+            turn = Turn("Why did it fail?", "", review=True, supervisor_role="Austin")
             turn.register("logs", "Logs", lambda: "Check failed")
             tests = dict(H1=dict(supports=refs, opposes=[]), H2=dict(supports=[], opposes=[]))
             ask = Mock(side_effect=[PLAN, decision("logs", final_read=True), complete("R1", tests=tests)])
@@ -53,7 +53,7 @@ class InvestigationState(unittest.TestCase):
             self.assertEqual(turn.supervisor.assessments, {})
 
     def test_unsupported_cause_cannot_be_confirmed(self):
-        turn = Turn("Why did it fail?", "", supervisor_role="Austin")
+        turn = Turn("Why did it fail?", "", review=True, supervisor_role="Austin")
         turn.register("logs", "Logs", lambda: "Unknown")
         tests = dict.fromkeys(["H1", "H2"], dict(supports=[], opposes=[]))
         ask = Mock(side_effect=[PLAN, decision("logs", final_read=True), complete("R1", tests=tests),
@@ -61,7 +61,8 @@ class InvestigationState(unittest.TestCase):
         self.assertEqual(turn.run(ask, think=True)[1], "partial")
 
     def test_months_read_but_only_one_cited(self):
-        turn = Turn("Compare January and February 2025", "", supervisor_role="Lorry")
+        turn = Turn("Compare January and February 2025", "", review=True, supervisor_role="Lorry")
+        turn.required_months.update(("2025-01", "2025-02"))
         turn.register("monthly", "Totals", lambda month: dict(month=month), month={"type": "string"})
         ask = Mock(side_effect=[SIMPLE, decision("monthly", arguments=dict(month="2025-01")),
                                 decision("monthly", arguments=dict(month="2025-02"), final_read=True),
@@ -81,7 +82,8 @@ class InvestigationState(unittest.TestCase):
             self.assertTrue(evidence.page_conflicts({"one": [page, changed]}))
 
     def test_changed_page_totals_override_complete_verdict(self):
-        turn = Turn("List all entries", "", supervisor_role="Lorry")
+        turn = Turn("List all entries", "", review=True, supervisor_role="Lorry")
+        turn.exhaustive_tools.add("entries")
         turn.register("entries", "List", lambda page=1: dict(rows=[page], page=page, matched=page+1,
                       next_page=2 if page == 1 else None), page={"type": "integer", "minimum": 1, "maximum": 100})
         ask = Mock(side_effect=[SIMPLE, decision("entries", final_read=True), complete("R1", "R2"),
@@ -144,7 +146,7 @@ class InvestigationState(unittest.TestCase):
         self.assertIsNone(reasoning.deadline.get())
 
     def test_short_budget_uses_fast_mode_and_discards_late_output(self):
-        turn = Turn("Why did it fail?", "", supervisor_role="Austin")
+        turn = Turn("Why did it fail?", "", review=True, supervisor_role="Austin")
         turn.register("logs", "Logs", Mock())
         with patch.object(reasoning, "time") as clock, patch.object(worker, "AGENT_TURN_SECONDS", 45):
             clock.monotonic.return_value = 0

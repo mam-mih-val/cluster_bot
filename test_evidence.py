@@ -18,7 +18,7 @@ from test_delegation import named_routes, finding, scripted, plan as investigati
 
 class InvestigationMemory(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
+        self.route = self.enterContext(named_routes("Austin"))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5, AGENT_SUPERVISION=True))
         self.enterContext(patch.object(production, "DB", root / "runs.db"))
@@ -30,14 +30,15 @@ class InvestigationMemory(unittest.TestCase):
 
     def run_turn(self, uid, question, verdict="partial", *, route=False):
         self.model.reset_mock()
-        self.model.side_effect = (['{"source":"cluster_projects"}'] if route else []) + [
+        self.route.return_value = "resume:Austin" if route else "cluster_projects"
+        self.model.side_effect = [
             investigation_plan("Explain delay", "jobs"), '{}', finding(),
             json.dumps(dict(verdict=verdict, coverage={"G1": ["R1"] if verdict == "complete" else []},
                             reason="Missing accounting records." if verdict == "partial" else "Checked.")),
         ] + (["The queue was checked.", ruling()] if verdict == "complete" else [])
         worker.process(dict(id=uid, prompt=question, lease="test"))
-        self.assertEqual(self.model.call_count, int(route) + (6 if verdict == "complete" else 4))
-        return self.model.call_args_list[int(route)].args[1]
+        self.assertEqual(self.model.call_count, (6 if verdict == "complete" else 4))
+        return self.model.call_args_list[0].args[1]
 
     def test_restart_and_fresh_evidence_on_follow_up(self):
         self.run_turn(1, "Austin, investigate the delay")
@@ -85,15 +86,17 @@ class InvestigationMemory(unittest.TestCase):
         worker.process(dict(id=2, prompt="Austin, show my jobs", lease="test"))
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         self.assertNotIn("active_investigation", worker.previous_read("Austin"))
-        data = self.run_turn(3, "Austin, resume the investigation", "complete")
-        self.assertEqual(data["context"]["investigation"]["request"], "investigate the delay")
+        data = self.run_turn(3, "Austin, resume the investigation", "complete", route=True)
+        self.assertEqual(data["context"]["investigation"]["request"], "Austin, investigate the delay")
 
     def test_old_source_cannot_grant_mail_or_a_draft(self):
         for role, forbidden in (("Jane", "mail_review"), ("Lorry", "propose_target")):
             conversation.store(self.path, role, 1, {"investigation": {
                 "request": "Check my mail and propose changes", "required_sources": {"source": [forbidden]}}})
             self.model.reset_mock()
-            self.model.side_effect = [investigation_plan("Clarify", intent="clarify")]
+            self.route.return_value = "resume:" + role
+            self.model.side_effect = (['{"access":"tasks"}'] if role == "Jane" else []) + [
+                investigation_plan("Clarify", intent="clarify")]
             worker.process(dict(id=2, prompt=role + ", continue", lease="test"))
             data = self.model.call_args.args[1]
             self.assertNotIn(forbidden, data["sources"])
@@ -128,12 +131,12 @@ class Handoff(unittest.TestCase):
         self.assertNotIn("123", str(report))
 
     def test_invalid_citations_do_not_reach_synthesis_and_each_role_gets_space(self):
-        def read(role, text, uid):
+        def read(role, text, uid, *, scope, focus):
             return dict(role=role, job_id=uid, focus="", verified=True, answer=role * 900, evidence=dict(
                 status="finish", sources={"R1": {"tool": "tasks"}}, outstanding=[], failed=[],
                 goals={"G1": "Check"}, coverage={"G1": ["R99"]}, verdict="complete"))
         with patch.object(worker, "personal_model") as ask:
-            text = worker.collaborate(["Jane", "Lorry", "Austin"], "Jane, Lorry and Austin, check my tasks, spending and jobs", 1, read)
+            text = worker.collaborate(["Austin", "Jane", "Lorry"], "Jane, Lorry and Austin, check my tasks, spending and jobs", 1, read)
             ask.assert_not_called()
         self.assertLessEqual(len(text), 4000)
         for role in ("Jane", "Lorry", "Austin"):

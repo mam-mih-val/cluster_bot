@@ -21,7 +21,7 @@ FINISH = decision("finish", summary="Unsupported selector opinion.")
 
 class Supervision(unittest.TestCase):
     def turn(self):
-        turn = Turn("Why did the job fail?", "", supervisor_role="Austin")
+        turn = Turn("Why did the job fail?", "", review=True, supervisor_role="Austin")
         turn.register("queue", "Queue", lambda: "Failed job 42")
         turn.register("detail", "Job detail", lambda: "42 exceeded memory")
         return turn
@@ -47,7 +47,8 @@ class Supervision(unittest.TestCase):
         self.assertNotIn("job 42", str(diagnostics.snapshot()["last"]))
 
     def test_final_read_shortcut_requires_complete_month_coverage_and_review(self):
-        turn = Turn("Compare January and February 2025 spending", "", supervisor_role="Lorry")
+        turn = Turn("Compare January and February 2025 spending", "", review=True, supervisor_role="Lorry")
+        turn.required_months.update(("2025-01", "2025-02"))
         turn.register("spending", "Monthly total", lambda month: {"month": month, "total": 50},
                       month={"type": "string"})
         ask = Mock(side_effect=[
@@ -62,7 +63,8 @@ class Supervision(unittest.TestCase):
         self.assertEqual(ask.call_args.args[1]["support"], {"G1": list(turn.observations)})
 
     def test_explicit_all_reads_follow_pages_with_original_filters(self):
-        turn = Turn("List all calendar meetings", "", supervisor_role="Jane")
+        turn = Turn("List all calendar meetings", "", review=True, supervisor_role="Jane")
+        turn.exhaustive_tools.add("calendar")
         events = Mock(side_effect=lambda start, page=1: dict(page=page, rows=[page],
                                                              next_page=page+1 if page < 3 else None))
         turn.register("calendar", "Events", events, start={"type": "string"},
@@ -162,7 +164,7 @@ class SharedEvidence(unittest.TestCase):
             with self.subTest(window=window):
                 rows = [{"id": i, "note": "x" * 200} for i in range(120)]
                 rows[-1]["note"] = "exception"
-                turn = Turn("List all jobs", "s" * 1000, supervisor_role="Austin",
+                turn = Turn("List all jobs", "s" * 1000, review=True, supervisor_role="Austin",
                             review_capacity=window - 3072)
                 turn.register("jobs", "Jobs", lambda: {"rows": rows, "matched": 120})
                 ask = Mock(side_effect=[PLAN, decision("jobs", final_read=True),

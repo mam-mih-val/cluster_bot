@@ -1,77 +1,8 @@
 """Read-only Lorry investigations using imported debits and saved plans."""
-from calendar import monthrange
 from datetime import date, timedelta
-import re
 
 import capabilities
-from evidence import MONTH_NAMES, NAMED_MONTH
 import lorry
-import routing
-
-
-CATEGORY = re.compile(r"\b(?:" + "|".join(sorted(lorry.CATEGORIES | lorry.CATEGORY_ALIASES.keys(), key=len, reverse=True)) + r")\b")
-MERCHANT = re.compile(r'\bat (?:"([^"]+)"|([\w.&+-]+)(?= (?:each|every|per|by|and at|in|for|last|this)\b|[?!.,]*$))', re.I)
-
-
-def categories(text):
-    return list(dict.fromkeys(lorry.CATEGORY_ALIASES.get(k, k) for k in CATEGORY.findall(routing.unquoted(text).casefold())))
-
-
-def comparison_months(question, *, include_single=False):
-    """Explicit monthly comparisons only. Keep the year when specified."""
-    question = lorry.period_text(routing.unquoted(question))
-    periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
-    for name, year in NAMED_MONTH.findall(question.casefold()):
-        periods.add((year or "*") + f"-{MONTH_NAMES[name.casefold()]:02d}")
-    years = {m[:4] for m in periods if not m.startswith("*")}
-    if len(years) == 1:
-        year = years.pop()
-        periods = {m.replace("*", year) for m in periods}
-    return periods if include_single or len(periods) > 1 else set()
-
-
-def spending_year(text):
-    """Recognize a standalone reporting year, excluding ranges and monetary amounts."""
-    words = [word.strip(",.?!") for word in routing.unquoted(text).split()]
-    if set(words).intersection({"since", "until", "after", "before", "from", "through", "between"}):
-        return None
-    positions = [i for i, word in enumerate(words) if re.fullmatch(r"[12]\d{3}", word)]
-    if len(positions) != 1:
-        return None
-    i = positions[0]
-    if not i or words[i-1] not in {"in", "during", "for"}:
-        return None
-    if words[i-1] == "for" and i+1 < len(words) and words[i+1] in lorry.CURRENCY_CODES:
-        return None
-    return words[i]
-
-
-def constraints(question, purchase=None):
-    """Bind unambiguous owner filters independently of the model's proposed arguments."""
-    if purchase:
-        result = {k: v for k, v in vars(purchase).items() if v}
-        if purchase.group_by:
-            result.update(category=purchase.category or "all", operation="sum")
-        return result
-    q = " ".join(question.casefold().split()).rstrip(".!?")
-    result = {}
-    months = comparison_months(q, include_single=True)
-    for relative in re.findall(r"\b(this|last) month\b", q):
-        first = date.today().replace(day=1)
-        months.add((first - timedelta(days=int(relative == "last"))).isoformat()[:7])
-    if len(months) == 1 and "*" not in next(iter(months)) and not re.search(
-            r"\b(?:since|until|after|before|from|through)\b|\d{4}-\d\d-\d\d", q):
-        result["month"] = next(iter(months))
-    if re.search(r"\b(?:spend|spent|spending|costs?|expenses?|charges?)\b", q):
-        if not months and (year := spending_year(q)):
-            result["year"] = year
-        merchants = list(dict.fromkeys(a or b for a, b in MERCHANT.findall(q)))
-        if merchants:
-            result["merchants"] = merchants
-        units = {unit for unit, _ in lorry.intervals(q)}
-        if len(units) == 1 and "month" not in result and not re.search(r"\b(?:average|typical|budget|target|limit|plan)\b", q):
-            result["group_by"] = units.pop()
-    return result
 
 
 def trace(con, currency, category, now):
@@ -118,55 +49,20 @@ def trace(con, currency, category, now):
     return "\n".join(lines)
 
 
-def add_tools(turn, con, filters):
-    """Expose the same evidence for ordinary queries and deeper investigations."""
-    question = turn.question
-    if filters:
-        turn.context["constraints"] = filters
-    if "group_by" in filters:
-        turn.restrict("aggregate", "group_by", [filters["group_by"]])
-    if "year" in filters:
-        year = filters["year"]
-        for tool in ("aggregate", "transactions"):
-            turn.restrict(tool, "start", [year + "-01-01"])
-            turn.restrict(tool, "end", [year + "-12-31"])
-    for tool in ("aggregate", "transactions"):
-        if "merchants" in filters:
-            turn.restrict(tool, "merchant", filters["merchants"])
-        if "month" in filters:
-            month = filters["month"]
-            last = monthrange(*map(int, month.split("-")))[1]
-            turn.restrict(tool, "start", [month + "-01"])
-            turn.restrict(tool, "end", [f"{month}-{last}"])
-    if "month" in filters:
-        turn.restrict("spending_overview", "month", [filters["month"]], required=False)
-    if "operation" in filters:
-        # A complete literal series permits only the requested dimensions.
-        fields = turn.parameters["aggregate"]
-        for key in ("category", "operation", "currency"):
-            if key in filters:
-                turn.restrict("aggregate", key, [filters[key]], required=key != "operation")
-        for key in ("account", "merchant", "start", "end", "currency"):
-            if "enum" not in fields[key]:
-                del fields[key]
-    currencies = turn.context["available_currencies"]
-    selected = [c for c in currencies if re.search(r"\b" + re.escape(c) + r"\b", question, re.I)] or currencies
+def add_tools(turn, con):
+    """Expose ledger reads with model-bound months and currencies."""
+    selected = turn.context["available_currencies"]
     if not selected:
         return
     cur = selected[0] if len(selected) == 1 else None
-    anchor = filters.get("month", date.today().isoformat()[:7])
-    if cur:
-        turn.tools.update({
-            "forecast": ("Income, expenses and estimated reserves", lambda: lorry.monthly(con, cur, anchor)),
-            "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
-        })
-
+    anchor = date.today().isoformat()[:7]
     fields = dict(category=dict(type="string", enum=sorted(lorry.CATEGORIES), required=True),
                   month=capabilities.MONTH)
-    if "month" in filters:
-        fields["month"] = dict(capabilities.MONTH, enum=[anchor])
     if not cur:
         fields["currency"] = dict(type="string", enum=selected, required=True)
+    for name, callback in (("forecast", lambda currency=cur: lorry.monthly(con, currency, anchor)),
+                           ("recurring", lambda currency=cur: lorry.review(con, currency) or "No unclear recurring charges.")):
+        turn.register(name, turn.tools[name][0], callback, **({"currency": fields["currency"]} if not cur else {}))
 
     def breakdown(category, month=anchor, currency=cur):
         return {"month": month, "currency": currency, "category": category,

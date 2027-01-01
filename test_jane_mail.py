@@ -20,7 +20,7 @@ QUESTION = "Investigate my email about the session."
 
 class JaneMail(unittest.TestCase):
     def setUp(self):
-        self.enterContext(named_routes())
+        self.enterContext(named_routes("Jane"))
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "personal.db"))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", AGENT_SUPERVISION=True,
@@ -32,9 +32,13 @@ class JaneMail(unittest.TestCase):
         self.read = self.enterContext(patch.object(secretary, "read_message", return_value=self.msg))
         self.send = self.enterContext(patch.object(worker, "relay", return_value={"accepted": True}))
 
-    def turn(self, question=QUESTION):
-        role, routed = worker.route_voice("Jane, " + question)
-        return worker.prepare_turn(role, question, routed, 1, {}, self.enterContext(ExitStack()), addressed=True)
+    def turn(self, question=QUESTION, allowed=("mail",)):
+        grant = "+".join(k for k in ("calendar","tasks","mail") if k in allowed)
+        values = {"access": grant or "none"}
+        if "mail" in allowed:
+            values["mail_request"] = question
+        with patch.object(worker, "personal_model", return_value=json.dumps(values)):
+            return worker.prepare_turn("Jane", worker.intake.Request(question), 1, {}, self.enterContext(ExitStack()))
 
     def extraction(self, title="Meeting confirmed"):
         item = dict(title=title, quote=self.msg["text"], kind="meeting")
@@ -45,8 +49,8 @@ class JaneMail(unittest.TestCase):
                 patch.object(secretary, "handle", side_effect=AssertionError("No records")):
             for i, question in enumerate(("how does Gmail work?", "help me write an email to Sam.",
                                           "Как составить письмо?", "review my email draft", "my inbox?"), 1):
-                self.assertFalse(self.turn(question).tools)
-                worker.process(dict(id=i, prompt="Jane, " + question, lease="fixture"))
+                with self.assertRaises(personal.InputError):
+                    self.turn(question, ())
         self.read.assert_not_called()
 
     def test_explicit_grants_and_denials_before_any_preload(self):
@@ -67,11 +71,15 @@ class JaneMail(unittest.TestCase):
             ("Compare Sam's email with my calendar", {"mail", "calendar"}),
         ]:
             with self.subTest(text=text):
-                turn = self.turn(text)
-                self.assertEqual(set(turn.requirements), allowed)
-                self.assertEqual(set(turn.tools), set().union(*turn.requirements.values()))
-                self.assertLessEqual(set(turn.initial), set(turn.tools))
-                self.assertEqual(routing.mail_allowed(text), "mail" in allowed)
+                if not allowed:
+                    with self.assertRaises(personal.InputError):
+                        self.turn(text, allowed)
+                    continue
+                turn = self.turn(text, allowed)
+                self.assertEqual("mail_review" in turn.tools, "mail" in allowed)
+                self.assertEqual("calendar" in turn.tools, "calendar" in allowed)
+                self.assertEqual("tasks" in turn.tools, "tasks" in allowed)
+                self.assertFalse(turn.initial)
         self.read.assert_not_called()
 
     def test_contradictory_title_and_approving_reviewer_cannot_confirm_cancellation(self):
@@ -93,7 +101,7 @@ class JaneMail(unittest.TestCase):
 
     def test_filtered_excerpts_reach_verifier_but_not_local_history(self):
         self.msg["text"] += " Code 415993. See https://private.example and sam@example.test."
-        answers = [plan("Check session", "mail_review"), self.extraction(),
+        answers = [json.dumps(dict(access="mail",mail_request=QUESTION)), plan("Check session", "mail_review"), self.extraction(),
                    finding(), judge(), "Sam's session was cancelled.", ruling()]
         with patch.object(worker, "personal_model", side_effect=answers) as model:
             worker.process(dict(id=5, prompt="Jane, " + QUESTION, lease="fixture"))

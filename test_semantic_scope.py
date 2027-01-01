@@ -24,11 +24,13 @@ class SemanticScope(unittest.TestCase):
         for question in ("Walk me through the queue from top to bottom.",
                          "Перечисли задания от первого до последнего.", "Dame la cola entera."):
             with self.subTest(question=question):
-                self.assertFalse(reasoning.EXHAUSTIVE.search(question))
                 turn = reasoning.Turn(question, "", supervisor_role="Austin")
                 jobs = Mock(side_effect=lambda state, page=1: dict(page=page, rows=[page],
                                                                     next_page=2 if page == 1 else None))
                 turn.register("jobs", "Queue", jobs, page=PAGE, state=dict(type="string", enum=["pending"]))
+                turn.configure()
+                self.assertFalse(turn.exhaustive_tools)
+                self.assertFalse(turn.review)
                 ask = Mock(side_effect=[decision("jobs", arguments={"state": "pending"}, final_read=True,
                                                 scope=scope(step("jobs", pages=True))), PLAN,
                                         verdict("complete", "All rows.", ["R1", "R2"]), "Both rows."])

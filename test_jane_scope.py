@@ -3,6 +3,7 @@ from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+import json
 from unittest.mock import patch
 
 import personal
@@ -20,9 +21,10 @@ class JaneScope(unittest.TestCase):
         self.db = self.enterContext(closing(personal.database()))
         self.enterContext(patch.object(secretary, "api", side_effect=AssertionError("Unexpected Google request")))
 
-    def turn(self, question):
+    def turn(self, question, **fields):
         turn = reasoning.Turn(question, "")
-        worker.jane_tools(turn, self.db, 1, {})
+        with patch.object(worker, "personal_model", return_value=json.dumps(fields or {"access":"tasks"})):
+            worker.jane_tools(turn, self.db, 1, {})
         return turn
 
     def seed(self, n):
@@ -38,7 +40,8 @@ class JaneScope(unittest.TestCase):
             with self.subTest(n=n):
                 self.seed(n)
                 turn = self.turn("List all my tasks")
-                turn.configure()
+                turn.apply_scope(dict(intent="lookup", months=[], steps=[
+                    dict(source="tasks", after="none", all_pages=True)]), ["tasks"], "finish")
                 turn.read_scope("tasks")
                 self.assertFalse(turn.remaining())
                 self.assertEqual(len(turn.observations), pages)
@@ -76,9 +79,7 @@ class JaneScope(unittest.TestCase):
         for text in ("Check my email for deadlines", "проверь мою почту на наличие дедлайнов",
                      "Покажи письма от Анны", "посмотри мою почту, ничего не меняя"):
             with self.subTest(text=text):
-                voice, route = worker.route_voice("Jane, " + text)
-                self.assertEqual((voice, route), ("Jane", text))
-                turn = self.turn(text)
+                turn = self.turn(text, access="mail", mail_request=text)
                 self.assertEqual(turn.requirements["mail"], {"mail_review"})
                 self.assertEqual(set(turn.tools), {"mail_review"})
                 with patch.object(secretary, "review", return_value="No matches") as review:
@@ -89,24 +90,26 @@ class JaneScope(unittest.TestCase):
                      "Проверь мой календарь, но не читай письма", "Как составить письмо?",
                      "Проверь точность, я почти закончил"):
             with self.subTest(text=text):
-                self.assertFalse(routing.mail_allowed(text))
-                self.assertNotIn("mail_review", self.turn(text).tools)
-                self.assertFalse(worker.route_voice("Jane, " + text)[1].startswith("/mail"))
+                with self.assertRaises(personal.InputError):
+                    self.turn(text, access="none")
+                self.assertNotIn("mail_review", self.turn(text, access="calendar").tools)
 
     def test_calendar_tasks_and_consultations(self):
-        both = self.turn("Проверь мой календарь и мои задачи")
+        both = self.turn("Проверь мой календарь и мои задачи", access="calendar+tasks")
         self.assertEqual(set(both.requirements), {"tasks", "calendar"})
-        self.assertEqual(set(self.turn("Check my email and tasks").tools), {"mail_review", "tasks"})
+        mixed = self.turn("Check my email and tasks", access="tasks+mail",mail_request="Check my email")
+        self.assertTrue({"mail_review", "tasks"} <= mixed.tools.keys())
         consultation = reasoning.Turn("Jane and Austin, check my tasks and Slurm", "",
                                       context={"consultation": True})
-        worker.jane_tools(consultation, self.db, 2, {})
+        with patch.object(worker, "personal_model", return_value='{"access":"tasks"}'):
+            worker.jane_tools(consultation, self.db, 2, {})
         self.assertEqual(set(consultation.tools), {"tasks"})
-        for text in ("Проверь мой календарь и мой бюджет", "Check my calendar and my budget",
-                     "Проверь мои задачи и мои расходы без изменений"):
-            self.assertEqual(routing.consultation_scope(text), ("Jane", "Lorry"))
-        self.assertEqual(routing.consultation_scope("Сравни мою очередь Slurm и мои встречи"),
-                         ("Austin", "Jane"))
-        for text in ("Проверь мой календарь, но не смотри мой бюджет",
-                     "Проверь мои расходы без доступа к моей почте",
-                     "Check my spending, not my inbox", "Jane and Austin, do not check Slurm"):
-            self.assertFalse(routing.consultation_scope(text))
+
+    def test_scope_fails_closed_without_literal_grant_or_with_extra_filters(self):
+        for fields in (dict(access="mail"), dict(access="mail", mail_request="read my inbox"),
+                       dict(access="mail", mail_request="Sam", sender="Ann"),
+                       dict(access="calendar",sender="Sam"), dict(access="calendar",day="2027-02-01"),
+                       dict(access="mail",mail_request="Sam",condition="mail_if_tomorrow_clear")):
+            with self.assertRaises(personal.InputError):
+                self.turn("Schedule a call with Sam", **fields)
+        secretary.api.assert_not_called()

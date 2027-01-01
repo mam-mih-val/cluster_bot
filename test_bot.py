@@ -46,6 +46,20 @@ class TestBot(unittest.TestCase):
             7,
         )
 
+    def test_whitespace_cannot_turn_prose_into_a_command(self):
+        text = " /lorry reset"
+        self.send(1, text)
+        self.send(2, "/clear ")
+        with relay.closing(relay.db()) as con:
+            rows = con.execute("SELECT prompt, reply FROM jobs ORDER BY id").fetchall()
+        self.assertEqual(rows[0], (text, None))
+        self.assertIn("malformed", rows[1][1])
+        with (patch.object(worker, "personal_model", return_value='{"source":"clarify"}') as model,
+              patch.object(worker.personal, "reset_books", side_effect=AssertionError),
+              patch.object(worker, "relay", return_value={"accepted": True})):
+            worker.process(dict(id=1, lease="test", prompt=rows[0][0]))
+            self.assertEqual(model.call_args.args[1]["request"], text)
+
     def test_help_topics_are_local(self):
         prompts = ["/help", "/start", "/help austin", "/help flo", "/accountant",
                    "/help lorry", "/secretary", "/help jane", "/help unknown", "/queue"]
@@ -210,11 +224,13 @@ class TestBot(unittest.TestCase):
 
         self.assertIn("Reply /classify 2", run("/vendors", 1))
         relay.initialize()
-        with patch.object(worker, "personal_model", return_value='{"category":"housing","kind":"bill"}'):
-            self.assertIn("housing bill", run("That's what I pay my landlord", 2))
+        with patch.object(worker, "personal_model", return_value='{"source":"clarify"}') as model:
+            self.assertIn("Which records", run("That's what I pay my landlord", 2))
+            self.assertEqual(model.call_args.args[1]["request"], "That's what I pay my landlord")
+            self.assertEqual(model.call_args.args[1]["pending"], "2")
         with relay.closing(personal.database()) as con:
             self.assertFalse(con.execute("SELECT * FROM merchant_rules").fetchall())
-        self.assertIn("Updated 2 charges", run("Lorry, those were transfers between my accounts.", 3))
+        self.assertIn("Updated 2 charges", run("/classify 2 transfer", 3))
         with relay.closing(personal.database()) as con:
             self.assertEqual(con.execute("SELECT count(*) FROM entries WHERE category='transfer'").fetchone()[0], 2)
         self.send(4, "groceries")
@@ -229,7 +245,9 @@ class TestBot(unittest.TestCase):
             asyncio.run(relay.publish(AsyncMock(return_value={"message_id": uid}), 7,
                                       uid, "Question", None, None))
         self.send(3, "That’s housing")
-        self.assertEqual(self.client.post("/poll").json()["prompt"], "/classify 4655 housing")
+        job = self.client.post("/poll").json()
+        self.assertEqual(job["prompt"], "That’s housing")
+        self.assertEqual(job["pending"], "4655")
 
     def test_interleaved_questions(self):
         import personal
@@ -251,13 +269,13 @@ class TestBot(unittest.TestCase):
         self.assertIn("Which project", run(1, "/build"))
         self.assertIn("Which task", run(2, "/schedule"))
         relay.initialize()
-        self.assertIn("future local time", run(3, "#8"))
+        self.assertIn("future local time", run(3, "/schedule 8 preview"))
         with patch.object(worker, "AUTH", "key"), patch.object(worker.production, "handle",
                 return_value=("Approve?", "a"*32)) as handle:
-            self.assertIn("Approve?", run(4, "Austin, ncx-flo"))
+            self.assertIn("Approve?", run(4, "/build ncx-flo"))
             self.assertEqual(handle.call_args.args[0], "/build ncx-flo")
         with patch.object(worker.secretary, "api") as api:
-            self.assertIn("/schedule 8 2099-01-02 11:30", run(5, "Jane, 2099-01-02 11:30"))
+            self.assertIn("/schedule 8 2099-01-02 11:30", run(5, "/schedule 8 preview 2099-01-02 11:30"))
             api.assert_not_called()
         self.assertIn("Which stage", run(6, "/flo demo run42"))
         self.send(7, "/cancel")
@@ -274,7 +292,9 @@ class TestBot(unittest.TestCase):
         with relay.closing(relay.db()) as con:
             self.assertIn("Jane · /schedule 8", con.execute("SELECT reply FROM jobs").fetchone()[0])
         self.send(2, "tomorrow at 14:00")
-        self.assertEqual(self.client.post("/poll").json()["prompt"], "/schedule 8 preview tomorrow 14:00")
+        job = self.client.post("/poll").json()
+        self.assertEqual(job["prompt"], "tomorrow at 14:00")
+        self.assertEqual(job["pending"], "/schedule 8")
 
     def test_specialist_memory_is_literal_and_preserves_pending_question(self):
         with relay.closing(relay.db()) as con, con:
@@ -288,7 +308,9 @@ class TestBot(unittest.TestCase):
         self.assertFalse(job.get("chat_hint"))
         self.client.post("/result", json=dict(job, reply="ok"))
         self.send(3, "tomorrow at 14:00")
-        self.assertEqual(self.client.post("/poll").json()["prompt"], "/schedule 8 preview tomorrow 14:00")
+        job = self.client.post("/poll").json()
+        self.assertEqual(job["prompt"], "tomorrow at 14:00")
+        self.assertEqual(job["pending"], "/schedule 8")
 
     def test_scoped_chat_history(self):
         data = {"pairs": [["private", "general"]], "think": False}
@@ -303,20 +325,14 @@ class TestBot(unittest.TestCase):
         worker.command("/clear", data)
         self.assertFalse(data["chats"])
 
-    def test_classify_shortcuts(self):
-        self.send(1, r"\classify")
-        self.assertEqual(self.client.post("/poll").json()["prompt"], "/classify")
-        self.assertEqual(relay.charge_answer("public transport", 7), "/classify 7 public transport")
-
-    def test_charge_answers_require_clear_intent(self):
-        for answer in ["transfer flexible", "That was a transfer!", "это перевод", "groceries essential"]:
-            self.assertTrue(relay.charge_answer(answer, 2601).startswith("/classify 2601 "))
-        for answer in ["is it a transfer?", "not a transfer", "Jane, transfer", "maybe groceries", "yes"]:
-            self.assertIsNone(relay.charge_answer(answer, 2601))
-        with relay.closing(relay.db()) as con:
-            con.execute("INSERT INTO questions VALUES(7,'Lorry','2601',1,0,1)")
-        self.send(1, "transfer")
-        self.assertEqual(self.client.post("/poll").json()["prompt"], "transfer")
+    def test_plain_replies_never_generate_classification_commands(self):
+        with relay.closing(relay.db()) as con, con:
+            con.execute("INSERT INTO questions VALUES(7,'Lorry','2601',1,?,1)", (int(relay.time.time())+900,))
+        for uid, text in enumerate((r"\classify", "public transport", "transfer", "yes", "maybe groceries"), 1):
+            self.send(uid, text)
+            job = self.client.post("/poll").json()
+            self.assertEqual(job["prompt"], text)
+            self.client.post("/result", json=dict(job, reply="ok"))
 
     def test_preview_edit(self):
         self.send(1, "hi")
