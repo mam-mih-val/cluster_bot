@@ -217,6 +217,24 @@ class EvidenceCoverage(unittest.TestCase):
         self.assertIn("jobs page 2", reply)
         ask.assert_called_once()
 
+    def test_exhaustive_read_stops_on_invalid_next_page(self):
+        turn = reasoning.Turn("Show all jobs", "")
+        jobs = Mock(return_value={"page": 1, "rows": [1], "next_page": 99})
+        turn.register("jobs", "Queue", jobs, page={"type": "integer", "minimum": 1, "maximum": 1000})
+        turn.read_scope("jobs")
+        jobs.assert_called_once()
+        self.assertFalse(turn.usable)
+        self.assertIn("jobs", turn.failures)
+
+    def test_compact_prioritizes_current_rows_over_old_answer(self):
+        old = ["Which jobs?", "a" * 1800]
+        rows = ["b" * 300] * 3
+        data = {"context": {"recent_exchanges": [old]}, "observations": {"jobs": {"rows": rows}}}
+        packed = reasoning.compact("System", data, 1000)
+        self.assertEqual(packed["observations"]["jobs"]["rows"], rows)
+        self.assertEqual(packed["context"]["recent_exchanges"][0][0], old[0])
+        self.assertEqual(len(old[1]), 1800)
+
     def test_large_reports_preserve_diagnostic_tail(self):
         report = "Start " + "x" * 6000 + " Final error"
         data = {"context": {}, "observations": {"log": report}}

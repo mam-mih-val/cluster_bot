@@ -75,6 +75,19 @@ def read(voice, text):
             return agent, cmd
 
 
+def flo_diagnosis(text):
+    """Separate a failure question from its literal FLO target, if present."""
+    text = phrase(text)
+    match = re.fullmatch(
+        r"why (?:did|does|has|is|was) (.+?) (?:fail(?:ed|ing)?|stop(?:ped)?|stuck|time[sd]? out|hang(?:ing)?)"
+        r"|(?:what went wrong with|diagnose|investigate) (.+?)(?: failure)?", text)
+    if match:
+        subject = match[1] or match[2]
+        subject = re.sub(r"^(?:(?:my|the|our|this|latest|last|failed) )*", "", subject)
+        if not NEGATIVE.search(subject) and re.match(r"flo(?:_env)?(?: |$)", subject):
+            return subject
+
+
 def flo_request(text):
     # An explicit FLO read can bypass both model decisions. Never infer a write.
     if NEGATIVE.search(text) or re.match(r"(?:update|pull|build|rebuild|launch|start|run|register|add) ", text):
@@ -98,7 +111,8 @@ def fast_read(text):
     match = read(voice, cleaned)
     if match and match[1] in {"/jobs", "/n_jobs", "/nodes", "/quota", "/failed"}:
         return match[1]
-    if flo_request(cleaned) and len(parts(cleaned)) == 1:
+    if (flo_request(cleaned) and len(parts(cleaned)) == 1 and not flo_diagnosis(cleaned)
+            and not re.search(r"\b(?:why|compare|diagnose|investigate|troubleshoot)\b", cleaned)):
         return "/flo status"
 
 

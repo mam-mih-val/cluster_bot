@@ -449,13 +449,18 @@ using English month names or YYYY-MM, Lorry tracks the periods reported
 by structured tools and keeps missing months outstanding. It can return
 one invalid read decision for correction. If a tool was selected with
 invalid arguments, the retry shows only that tool's fields and allows
-a clarification. The model can mark a lookup as
-the last one needed. Investigations, comparisons and paginated results
-still go back to the selector for review. Explicit requests such as
-“list all jobs” require the next reported page with the same filters. For simple lookups where all
-required sources succeeded, the worker sends
-the evidence straight to the answer step. An identical lookup does not run
-twice. On supervised turns it triggers review when no required checks remain.
+a clarification. When the model marks a lookup as the last one needed,
+the worker checks for outstanding requirements and failures. With supervision,
+a successful final lookup can go straight to independent review. Simple
+lookups can go directly to the answer step.
+
+For explicit requests such as “list all my jobs”, the worker follows
+consecutive pages of a structured result with the same filters. Each page
+uses one read from the existing budget. A missing required page keeps the
+request incomplete. Ordinary snapshots and total-only lookups do not trigger
+automatic paging. Live Slurm results can change between pages.
+An identical lookup does not run twice. On supervised turns it triggers
+review when no required checks remain.
 
 #### Independent goal review
 
@@ -466,7 +471,9 @@ see the current results. The `verify` call sees the request, criteria and
 fresh evidence, without the selector's proposed answer. It must cite at
 least one successful read for each criterion to approve completion. The
 worker validates citation IDs and enforces its own coverage checks. The
-model still judges whether the cited evidence actually supports the claim.
+answer writer receives the mapping from each goal to its supporting
+observations and any unresolved gap. The model still judges whether the
+cited evidence actually supports the claim.
 
 For example, Austin may know a job failed from its queue entry. If the
 owner asked why, the reviewer can flag the missing cause. Austin selects
@@ -584,6 +591,12 @@ calling Ollama. Counts describe up to ten visible rows, and array tasks
 may share a row. Use `/jobs count` for the full running task count.
 “Austin, what’s the status of FLO jobs?” checks the focused FLO run
 directly. For a run literally named `jobs`, use `/flo PROJECT jobs status`.
+
+For a diagnosis, try “Austin, why did FLO ncx-flo/run42 fail?” or
+“Austin, why did job 123_7 fail?” Austin checks the run checkpoint or
+array task first. “Why did it stop?” can reuse a single recent reference
+and read its state again. A different active run does not replace an
+explicit historical target. Diagnosis is read-only.
 
 Ask “Oi Austin, what’s the progress?” or send `/flo status` for the active
 production run or recent results. During array jobs, Austin checks Slurm
@@ -1318,8 +1331,9 @@ Restart with `systemctl --user restart ornith.service` after editing.
 Check `/model` for the requested settings and `/ollama` for loaded context
 when the server provides it. AGENT_MAX_TOKENS covers thinking and the
 visible answer together. The worker estimates input size before each
-specialist decision and explanation. It drops older exchanges and trims
-large pages while preserving totals and marking omitted rows. Text reports
+specialist decision and explanation. It drops older exchanges and shortens
+the previous reply before trimming current rows. It preserves totals and
+marks omitted rows. Text reports
 stay intact when they fit. Oversized reports retain their beginning and
 end with a marker for the omitted section.
 

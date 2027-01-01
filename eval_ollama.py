@@ -110,6 +110,16 @@ def evaluate():
               booked, ["mail_review", "calendar|tomorrow|agenda|week"], ["Orion", "Vega"])
         check("joint", "Jane and Austin, check my calendar for tomorrow and my Slurm queue.", booked,
               ["calendar|tomorrow|agenda|week", "jobs"], ["Vega", "123"])
+        # The current run is deliberately unrelated. The follow-up must
+        # refresh the historical checkpoint instead of repeating its old error.
+        with closing(production.chain_db()) as chains, chains:
+            chains.execute("INSERT INTO chains VALUES('demo','active','{}','ready','build')")
+            chains.execute("INSERT INTO chains VALUES('demo','older','{}','failed','seed · SSH timeout')")
+        check("historical_run", "Austin, why did FLO demo/older fail?", booked, ["flo_status"],
+              ["seed|copy", "timed? ?out|timeout"])
+        with closing(production.chain_db()) as chains, chains:
+            chains.execute("UPDATE chains SET detail='merge · disk quota exceeded' WHERE run='older'")
+        check("refreshed_failure", "Why did it stop?", booked, ["flo_status"], ["merge", "quota"])
         print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
         return all(results)
 

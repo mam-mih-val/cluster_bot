@@ -46,6 +46,37 @@ class Supervision(unittest.TestCase):
         self.assertEqual(diagnostics.snapshot()["last"]["verdicts"], ["continue", "complete"])
         self.assertNotIn("job 42", str(diagnostics.snapshot()["last"]))
 
+    def test_final_read_shortcut_requires_complete_month_coverage_and_review(self):
+        turn = Turn("Compare January and February 2025 spending", "", supervisor_role="Lorry")
+        turn.register("spending", "Monthly total", lambda month: {"month": month, "total": 50},
+                      month={"type": "string"})
+        ask = Mock(side_effect=[
+            '{"goals":["Compare totals"]}',
+            decision("spending", arguments={"month": "2025-01"}, final_read=True),
+            decision("spending", arguments={"month": "2025-02"}, final_read=True),
+            verdict("complete", "Both checked.", ["R1", "R2"]), "Both were 50."])
+        self.assertEqual(turn.run(ask, think=True), ("Both were 50.", "finish"))
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list],
+                         ["goal", "select", "select", "verify", "answer"])
+        self.assertEqual(ask.call_args_list[2].args[1]["outstanding"], ["month 2025-02"])
+        self.assertEqual(ask.call_args.args[1]["support"], {"G1": list(turn.observations)})
+
+    def test_explicit_all_reads_follow_pages_with_original_filters(self):
+        turn = Turn("List all calendar meetings", "", supervisor_role="Jane")
+        events = Mock(side_effect=lambda start, page=1: dict(page=page, rows=[page],
+                                                             next_page=page+1 if page < 3 else None))
+        turn.register("calendar", "Events", events, start={"type": "string"},
+                      page={"type": "integer", "minimum": 1, "maximum": 1000})
+        ask = Mock(side_effect=['{"goals":["Cover all meetings"]}',
+                                decision("calendar", arguments={"start": "2026-12-31"}, final_read=True),
+                                verdict("complete", "Three pages.", ["R1", "R2", "R3"]), "Three meetings."])
+        self.assertEqual(turn.run(ask, think=True), ("Three meetings.", "finish"))
+        self.assertEqual([c.kwargs for c in events.call_args_list],
+                         [{"start": "2026-12-31"}, {"start": "2026-12-31", "page": 2},
+                          {"start": "2026-12-31", "page": 3}])
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list],
+                         ["goal", "select", "verify", "answer"])
+
     def test_retry_cap_and_thinking_preference(self):
         turn = self.turn()
         turn.register("logs", "More details", lambda: "No accounting details")

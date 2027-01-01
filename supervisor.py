@@ -65,6 +65,7 @@ class Supervisor:
     gap: str = ""
     verdict: str = "pending"
     coverage: dict = field(default_factory=dict)
+    sources: dict = field(default_factory=dict)
 
     @classmethod
     def plan(cls, ask, think, role, question, context, sources):
@@ -84,7 +85,7 @@ class Supervisor:
         self.verdict = "unavailable"
         self.coverage = {}
         # Opaque citations avoid putting private filter values in the output grammar.
-        sources = {f"R{i}": k for i, k in enumerate(observations, 1) if k in usable}
+        self.sources = sources = {f"R{i}": k for i, k in enumerate(observations, 1) if k in usable}
         evidence = {ref: observations[k] for ref, k in sources.items()}
         if not evidence:
             self.verdict = "blocked"

@@ -139,6 +139,54 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal", "select", "select"])
         self.assertFalse(self.model.call_args_list[1].kwargs["think"])
 
+    def test_all_jobs_reads_more_than_the_snapshot(self):
+        worker.cluster_read.side_effect = [
+            "\n".join(f"{i}|RUNNING|1:00|cpu|None" for i in range(1, 12)),
+            "11|PENDING|0:00|cpu|Priority"]
+        self.model.side_effect = ['{"goals":["Check the full queue"]}', '{"tool":"finish"}',
+                                  '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
+                                  "10 running, 1 pending."]
+        self.assertIn("1 pending", self.process("Austin, list all my jobs")["reply"])
+        self.assertEqual([call.kwargs["page"] for call in worker.cluster_read.call_args_list], [1, 2])
+        self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list],
+                         ["goal", "select", "verify", "answer"])
+
+    def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):
+        self.record_run()
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('demo','older','{}','failed','seed · SSH timeout')")
+        for question, stage in (("Austin, why did the FLO run older fail?", "seed"),
+                                ("Why did it stop?", "calibrate"),
+                                ("Austin, why did the FLO run older stop?", "merge")):
+            with closing(production.chain_db()) as db, db:
+                db.execute("UPDATE chains SET detail=? WHERE run='older'", (stage + " · SSH timeout",))
+            self.model.reset_mock()
+            self.model.side_effect = [
+                '{"goals":["Identify failed stage"]}', '{"tool":"finish"}',
+                '{"verdict":"complete","reason":"Stage recorded.","coverage":{"G1":["R1"]}}',
+                f"The {stage} step timed out."]
+            self.assertIn(stage, self.process(question)["reply"])
+            selector = self.model.call_args_list[1].args[1]
+            self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["flo_status"])
+            self.assertNotIn("current_flo", selector["context"])
+            self.assertEqual(self.model.call_args.args[1]["support"], {"G1": ["flo_status"]})
+        worker.cluster_read.assert_not_called()
+        self.model.reset_mock()
+        self.assertIn("No recorded", self.process("Austin, why did FLO demo/missing fail?")["reply"])
+        self.model.assert_not_called()
+
+    def test_job_diagnosis_preserves_array_task(self):
+        self.record_run()
+        worker.cluster_read.return_value = "123_7|TIMEOUT|1:00|1:0"
+        for text in ("Austin, why did job #123_7 fail?", "Why did it fail?"):
+            self.model.reset_mock()
+            self.model.side_effect = ["", ""]
+            reply = self.process(text)["reply"]
+            self.assertIn("123_7", reply)
+            self.assertNotIn("current_flo", self.model.call_args.args[1]["context"])
+            worker.cluster_read.assert_called_once_with("job", "123_7")
+            worker.cluster_read.reset_mock()
+
     def test_plural_flo_jobs_preserves_explicit_targets(self):
         self.record_run()
         reply = self.process("Austin, what's the status of flo jobs?")["reply"]

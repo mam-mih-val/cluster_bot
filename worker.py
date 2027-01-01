@@ -542,6 +542,13 @@ def route_voice(prompt):
             stated, project, run = resume.groups()
             if stated is None or stated == project:
                 return "Austin", f"/flo {project} {run} resume"
+        if re.fullmatch(r"(?:list|show|check|inspect) (?:me )?all (?:my )?(?:slurm )?jobs", phrase):
+            return "Austin", "/jobs"
+        if job := re.fullmatch(rf"why (?:did|is|was) (?:my )?(?:slurm )?job #?({JOB_ID}) "
+                               r"(?:fail|failed|stuck|pending|time out|cancelled|canceled)", phrase):
+            return "Austin", "/job " + job[1]
+        if routing.flo_diagnosis(phrase) and len(routing.parts(phrase)) == 1:
+            return "Austin", "/flo status"
         if routing.flo_request(phrase) or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
                                            and re.search(r"\b(status|done|progress|finished)\b", phrase)
                                            and not routing.NEGATIVE.search(phrase)):
@@ -1109,7 +1116,9 @@ def flo_status(text, reference=None):
 
 SPECIALIST_PROMPTS = {
     "Austin": ("You are Austin, a quick-witted Irish cluster operator. Check live data for job claims. "
-               "An empty queue does not prove success. Be exact about failures and unknowns."),
+               "An empty queue does not prove success. Use the saved FLO checkpoint for pipeline progress. "
+               "Separate the failed stage and observed error from possible causes. SSH timeouts do not "
+               "establish that remote work stopped. Never treat a prior Slurm array as the current SSH step."),
     "Jane": ("You are Jane, a considerate secretary. Compare tasks and calendar dates when useful. "
              "An event's start time alone does not prove availability or attendance."),
     "Lorry": ("You are Lorry, a meticulous accountant with dry British wit. Be conversational and "
@@ -1171,7 +1180,9 @@ def austin_tools(turn, targets, reference):
         report = cluster_read(key, page=page)
         return tools.queue_page(report, page)
 
-    turn.context["current_flo"] = production.austin_context()
+    # An explicit historical target must not compete with an unrelated active run.
+    if "flo_status" not in targets or not routing.flo_targets(targets["flo_status"]):
+        turn.context["current_flo"] = production.austin_context()
     turn.register("job", "Read a specific owner Slurm job or array task by job_id",
                   detail, job_id={"type": "string", "pattern": JOB_ID, "required": True})
     for key, (cmd, desc) in AGENT_READS["Austin"].items():
@@ -1353,6 +1364,11 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
         targets = {"flo_status": "", "n_jobs": text}
     elif routed in by_command:
         targets[by_command[routed]] = text
+        if routed == "/flo status":
+            if routing.phrase(text) in DIAGNOSIS_FOLLOWUP and "flo" in prior:
+                targets["flo_status"] = "/".join(prior["flo"])
+            else:
+                targets["flo_status"] = routing.flo_diagnosis(text) or text
     elif 1 < len(parts) <= 3:
         for part in parts:
             who, cmd = route_voice(f"{voice}, {part}")
@@ -1362,13 +1378,15 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
             key = by_command[cmd]
             if key == "flo_status" and key in targets:
                 raise personal.InputError("Which FLO run should I check first?")
-            targets[key] = part
+            targets[key] = (routing.flo_diagnosis(part) or part) if key == "flo_status" else part
     turn.initial = list(targets)
     turn.instructions += " All tools are read-only. Never claim a change."
     con = None
     if voice == "Austin":
         austin_tools(turn, targets, reference)
         if job_hint:
+            turn.context.pop("previous_job", None)
+            turn.context.pop("current_flo", None)
             turn.read("job", {"job_id": job_hint[0]})
     else:
         con = resources.enter_context(personal.closing(personal.database()))
@@ -1416,7 +1434,9 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
                     r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):
         return capabilities(voice)
-    if phrase in ("hi", "hey", "hello") or routing.denied(phrase):
+    stop_question = (voice == "Austin" and phrase.endswith(" stop")
+                     and (phrase == "why did it stop" or routing.flo_diagnosis(phrase)))
+    if phrase in ("hi", "hey", "hello") or (routing.denied(phrase) and not stop_question):
         return None
     if voice == "Lorry":
         intent = lorry.ledger_request(routed)
@@ -1428,15 +1448,23 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if production.normalize(routed).split()[0] in production.ACTIONS and routed not in ("/projects", "/flo status"):
         return None
     with ExitStack() as resources:
-        turn = prepare_turn(voice, text, routed, job_id, reference if reference is not None else {}, resources,
+        refs = reference if reference is not None else {}
+        turn = prepare_turn(voice, text, routed, job_id, refs, resources,
                             addressed=addressed == voice and text == routed, continuation=continuation)
         if turn is None:
             return None
+        if voice == "Austin" and turn.initial == ["flo_status"] and reasoning.INVESTIGATION.search(text):
+            # Resolve the saved run before spending any model calls investigating.
+            turn.initial.clear()
+            turn.read("flo_status")
+            if not refs.get("flo"):
+                return reasoning.report(turn.observations["flo_status"])
         # A fully resolved status read already has a displayable report. Pagination
         # alone must not turn a snapshot into a multi-minute investigation.
         if (voice == "Austin" and len(turn.initial) == 1
                 and turn.initial[0] in {"jobs", "failed", "history", "n_jobs", "flo_status"}
                 and "investigation" not in turn.context
+                and not reasoning.EXHAUSTIVE.search(text)
                 and not reasoning.INVESTIGATION.search(text) and not reasoning.COMPARISON.search(text)):
             key = turn.initial[0]
             turn.read(key)
@@ -1566,10 +1594,20 @@ def previous_read(voice):
     return {}
 
 
+DIAGNOSIS_FOLLOWUP = {"why did it fail", "why did it stop", "why is it stuck", "what went wrong with it"}
+
+
 def resolve_followup(job, original):
     voice, request = routing.address(original)
     text = routing.phrase(request)
     previous = previous_read(voice)
+    if voice in (None, "Austin") and text in DIAGNOSIS_FOLLOWUP:
+        if "flo" in previous and "job" not in previous:
+            job.update(voice="Austin", prompt="/flo status")
+            return
+        if "job" in previous and "flo" not in previous:
+            job.update(voice="Austin", prompt="/job " + previous["job"])
+            return
     if RESUME.fullmatch(text) or (FOLLOW_INVESTIGATION.fullmatch(text) and previous.get("active_investigation")):
         role = voice or job.get("voice") or previous.get("specialist")
         if role in routing.ROLES:
