@@ -165,6 +165,9 @@ def detail(role, errors_only):
                         if counts.get("rejected_" + stage)]
             if rejected:
                 lines.append("Rejected decisions · " + " · ".join(rejected))
+            for key, count in counts.items():
+                if key.startswith("argument_error "):
+                    lines.append(f"Argument check · {key.removeprefix('argument_error ')} ×{count}")
             if counts.get("reduced_output_budgets"):
                 lines.append(f"Output limits reduced to fit evidence · {counts['reduced_output_budgets']}")
             if counts.get("assistant_reports"):

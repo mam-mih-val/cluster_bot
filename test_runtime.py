@@ -49,6 +49,92 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.model.call_count, len(choices))
         return self.send.call_args.args[1]["reply"]
 
+    def test_monthly_gas_transcript_reads_the_ledger_once_without_ollama(self):
+        from monitor import diagnostics
+        with self.db as db:
+            db.execute("DELETE FROM entries")
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,?,?,'Private station',?,?)""", [
+                ("2026-01-01", "RUB", "card", -51055, "gas"),
+                ("2026-01-23", "RUB", "private", -9900, "gas"),
+                ("2026-01-23", "USD", "second", -1010, "gas"),
+                ("2026-01-24", "RUB", "main", 40000, "gas"),
+                ("2026-01-28", "RUB", "main", -30000, "transfer"),
+                ("2026-02-28", "RUB", "main", -12000, "groceries"),
+                ("2026-04-01", "RUB", "main", -39010, "gas"),
+                ("2025-01-01", "RUB", "old", -22000, "gas")])
+        with diagnostics.trace("Lorry", 1):
+            reply = self.request("Lorry, please check how much did I spend on gas each month?")
+        record = diagnostics.snapshot()["last"]
+        self.assertEqual([t[0] for t in record["checks"]], ["monthly_category"])
+        self.assertFalse(record["issue"])
+        self.assertEqual(record["calls"], 0)
+        self.assertEqual(reply.splitlines()[1:-1], [
+            "2026-04 · 390.10 RUB", "2026-02 · 0.00 RUB", "2026-01 · 609.55 RUB",
+            "2026-01 · 10.10 USD", "2025-01 · 220.00 RUB"])
+        self.assertNotIn("Private station", reply)
+        self.assertIn("incomplete", reply)
+        self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 8)
+        limited = self.request("Lorry, show my fuel spending by month in 2026 in RUB")
+        self.assertIn("609.55 RUB", limited)
+        self.assertNotIn("USD", limited)
+        self.assertNotIn("2025", limited)
+        self.assertIn("No imported entries", self.request("Lorry, how much did I spend on gas each month in EUR?"))
+
+    def test_monthly_lookup_preserves_scope_and_supports_continuation(self):
+        import lorry
+        for text in ("Check how much I spent on public transport every month",
+                     "How much did I spend each month on public transport?",
+                     "Show my public transport expenses by month"):
+            self.assertEqual(lorry.monthly_category_request(text), ("public transport", None, None, 1))
+        for text in ("How much did I spend on gas each month at Shell?",
+                     "How much did I spend on gas each month and on food?",
+                     "What are my average monthly gas expenses?",
+                     "How much did I spend on gas last month?",
+                     "Set my gas budget to 2000 each month", "Don't show my gas spending by month",
+                     "Check how much I spent on gas each month for account Main"):
+            self.assertIsNone(lorry.monthly_category_request(text), text)
+        with self.db as db:
+            db.execute("DELETE FROM entries")
+        self.assertIn("No statements", self.request("Lorry, show my gas spending by month"))
+        with self.db as db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,'RUB','test','private',-123,'groceries')""",
+                           [(f"2020-{i:02d}-02",) for i in range(1, 10)])
+        with patch.object(lorry, "MONTHLY_PAGE_SIZE", 8):
+            first = self.request("Lorry, show my groceries spending by month in 2020 in RUB")
+            self.assertIn("2020-09 · 1.23 RUB", first)
+            self.assertNotIn("2020-01 ·", first)
+            follow = first.split("More months · ")[1]
+            self.assertIn("in 2020 in RUB page 2", follow)
+            second = self.request(follow)
+            self.assertIn("2020-01 · 1.23 RUB", second)
+            self.assertNotIn("2020-02 ·", second)
+            self.assertNotIn("More months", second)
+
+    def test_category_retry_reports_only_registered_field_names(self):
+        import agents
+        from monitor import diagnostics
+        prompt = "Lorry, what costs did I have at the pump?"
+        for args, label in [({"category": "gas", "month": "2026-01"}, "category_summary.month unexpected"),
+                            ({"private user field": "private value"}, "category_summary unexpected"),
+                            ({"category": "private value"}, "category_summary.category invalid"),
+                            ({}, "category_summary.category missing")]:
+            bad = lookup("category_summary", arguments=args)
+            with diagnostics.trace("Lorry", 12):
+                reply = self.request(prompt, bad, bad)
+            self.assertIn("Which spending category", reply)
+            self.assertNotIn("Local model invalid", reply)
+            self.assertEqual(self.model.call_args.args[2]["properties"]["arguments"]["required"], ["category"])
+            state = diagnostics.snapshot()
+            self.assertFalse(state["last"].get("checks"))
+            with patch.object(agents, "request", return_value=dict(state, storage="readable")):
+                health = agents.detail("Lorry", False)
+            self.assertIn(f"Argument check · {label} ×2", health)
+            self.assertIn("arguments ×2", health)
+            for value in ("gas", "2026-01", "private", "pump"):
+                self.assertNotIn(value, health)
+
     def test_january_budget_and_housing_transcript_without_inference(self):
         with patch.object(planning, "date", wraps=date) as clock:
             clock.today.return_value = date(2027, 1, 1)

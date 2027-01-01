@@ -242,8 +242,11 @@ Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
 The Rejected decisions line counts selector failures by stage, including
 invalid JSON, tool choices, arguments, scope and response checks. A
-recovered rejection can appear on a successful request. Diagnostics
-contain counts and stage names without prompts or ledger rows.
+recovered rejection can appear on a successful request. For an argument
+failure, Argument check identifies the registered tool and field when
+available and reports whether the field was missing, unexpected or invalid.
+A fixed lookup can appear as `fixed`. The worker omits argument values,
+unknown field names, prompts and ledger rows.
 
 In split mode, `/health Austin` shows the current request ID, elapsed time
 and active model stage separately from the last completed request. The
@@ -1135,6 +1138,20 @@ a vendor disagree, he stops applying that inference. Individual corrections
 stay in place.
 
 ### Investigate spending
+
+Ask “Lorry, please check how much did I spend on gas each month?” for
+monthly totals from imported statements. Lorry reads the ledger directly
+without a model call. The report sums debits tagged with the requested
+category across accounts and keeps currencies separate. Fuel and petrol
+map to gas. A zero means the ledger has entries for that month and
+currency but no matching debits. Months with no imported entries are
+absent. Missing statements or incorrect category tags affect the totals.
+
+For a narrower report, try “Lorry, show my groceries spending by month
+in 2026 in RUB”. Results start with the most recent month. If there are
+more than 72 rows, the reply includes a request for the next page with
+the same filters. Questions about specific merchants or accounts, averages
+or causes use the other lookup and investigation paths.
 
 For broad questions about living costs, Lorry can retrieve monthly totals
 across all categories, a subtotal using essential category preferences,

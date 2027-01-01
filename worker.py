@@ -626,7 +626,7 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
-        if planning.month_request(prompt):
+        if lorry.monthly_category_request(prompt) or planning.month_request(prompt):
             return "Lorry", prompt
         if not routing.NEGATIVE.search(phrase) and investigation.requested(prompt):
             return "Lorry", prompt
@@ -1563,6 +1563,15 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if voice == "Lorry":
         # These requests have all the slots needed for a read or a preview.
         # Rebind only the original owner text. Never pass it to the write path.
+        if monthly := lorry.monthly_category_request(text):
+            with personal.closing(personal.database()) as con:
+                con.execute("PRAGMA query_only=ON")
+                start = time.monotonic()
+                answer = lorry.monthly_category_report(con, *monthly)
+                diagnostics.tool("monthly_category", start, "read")
+                if memory is not None:
+                    memory.update(question=text, tools=["monthly_category"])
+                return answer
         bound = planning.month_request(text)
         if continuation and not bound:
             pending = previous_read(voice).get("pending_draft", {})

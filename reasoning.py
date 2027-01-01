@@ -47,18 +47,28 @@ class InvalidDecision(ValueError):
     pass
 
 
+class InvalidArguments(InvalidDecision):
+    def __init__(self, message, reason, field=""):
+        super().__init__(message)
+        self.reason = reason
+        self.field = field
+
+
 class RepeatedRead(InvalidDecision):
     pass
 
 
 def validate(arguments, fields):
     """Small closed schema for the flat, scalar arguments supported by our tools."""
-    if not isinstance(arguments, dict) or arguments.keys() - fields.keys():
-        raise InvalidDecision("Unexpected arguments. Use only parameters listed for this tool.")
+    if not isinstance(arguments, dict):
+        raise InvalidArguments("Supply arguments as a JSON object.", "not an object")
+    if arguments.keys() - fields.keys():
+        allowed = ", ".join(fields) if fields else "none"
+        raise InvalidArguments(f"Unexpected argument. Allowed fields for this tool: {allowed}.", "unexpected")
     for name, spec in fields.items():
         if name not in arguments:
             if spec.get("required"):
-                raise InvalidDecision(f"Supply {name} or ask for clarification.")
+                raise InvalidArguments(f"Supply {name} or ask for clarification.", "missing", name)
             continue
         value = arguments[name]
         if spec["type"] == "integer":
@@ -72,7 +82,7 @@ def validate(arguments, fields):
                      and ("enum" not in spec or value in spec["enum"])
                      and ("pattern" not in spec or re.fullmatch(spec["pattern"], value)))
         if not valid:
-            raise InvalidDecision(f"Invalid {name}. Check the tool description and retry.")
+            raise InvalidArguments(f"Invalid {name}. Check its type and allowed values.", "invalid", name)
 
 
 def excerpt(value, limit):
@@ -734,6 +744,13 @@ class Turn:
         properties = {"tool": {"type": "string", "enum": choices}, "summary": {"type": "string"}}
         if fields:
             properties["arguments"] = {"type": "object", "properties": fields, "additionalProperties": False}
+            if len(available) == 1:
+                # The only tool with arguments has a known schema. Clarify
+                # can still omit the entire argument object.
+                params = self.parameters[next(iter(available))]
+                required = [k for k, v in params.items() if v.get("required")]
+                if required:
+                    properties["arguments"]["required"] = required
         reads = [k for k in available if k in self.tools]
         if reads:
             if not self.actions:
@@ -816,9 +833,16 @@ class Turn:
         args = reply.get("arguments", {})
         try:
             validate(args, self.parameters.get(key, {}))
-        except InvalidDecision:
-            # The merged schema can admit fields belonging to another tool.
-            # Use the existing repair attempt to show only the chosen schema.
+        except InvalidArguments as exc:
+            # Only registered schema identifiers may reach diagnostics. Never
+            # echo an unknown argument name, value or a dynamically bound tool.
+            tool = key if key in self.parameters else "fixed"
+            field = exc.field
+            if exc.reason == "unexpected":
+                extra = args.keys() - self.parameters.get(key, {}).keys()
+                field = next((k for params in self.parameters.values() for k in params if k in extra), "")
+            label = ".".join(filter(None, (tool, field)))
+            diagnostics.context_count(f"argument_error {label} {exc.reason}")
             if key in self.parameters:
                 self.retry_tool = key
             raise
@@ -1483,6 +1507,8 @@ class Turn:
                 if repaired or self.actions:
                     if not self.actions and not self.observations:
                         question = REPAIR_QUESTIONS.get(self.retry_tool)
+                        if not question and self.validation_stage == "arguments" and self.supervisor_role == "Lorry":
+                            question = "Which spending category, period or payment should I check?"
                         if not question and self.validation_stage == "scope":
                             question = "Which single lookup should I start with?"
                         if question:
@@ -1499,6 +1525,9 @@ REPAIR_QUESTIONS = {
     "plan": "Which month and currency should I check for your saved budget?",
     "spending_overview": "Which month and currency should I check for spending?",
     "transactions": "Which date range and currency should I search?",
+    "category_summary": "Which spending category and period should I check?",
+    "trace": "Which category should I check for missing charges?",
+    "payment_matches": "What amount, currency and approximate payment date should I look for?",
     "job": "Which Slurm job ID or array task should I check?",
     "calendar": "Which date or date range should I check?",
 }

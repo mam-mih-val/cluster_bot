@@ -825,6 +825,66 @@ def payment_report(con, name, cents, currency, due=None):
     return "\n".join(lines)
 
 
+MONTHLY_PAGE_SIZE = 72
+
+
+def monthly_category_request(text):
+    """Bind a single category and a monthly breakdown only from a complete owner request."""
+    q = routing.phrase(text)
+    q = re.sub(r"^(?:check|show|tell|list)(?: me)? ", "", q)
+    page = re.search(r" page ([1-9][0-9]{0,3})$", q)
+    if page:
+        q = q[:page.start()]
+    currency = re.search(r" in ([a-z]{3})$", q)
+    if currency:
+        q = q[:currency.start()]
+    year = re.search(r" (?:in|for) ([0-9]{4})$", q)
+    if year:
+        q = q[:year.start()]
+    # Keep the category in one capture. Reject extra filters or instructions
+    # instead of silently reporting a broader scope than the owner requested.
+    interval = r"(?:each month|every month|per month|by month|month by month|monthly)"
+    spending = r"(?:how much|what) (?:did i spend|do i spend|have i spent|i spent|i spend)"
+    category = r"(?:public transport|[a-z]+)"
+    match = re.fullmatch(
+        rf"(?:{spending} on (?:my )?({category}) {interval}|"
+        rf"{spending} {interval} on (?:my )?({category})|"
+        rf"(?:my )?({category}) (?:costs|expenses|spending|charges) {interval}|"
+        rf"(?:my )?monthly ({category}) (?:costs|expenses|spending|charges)|"
+        rf"(?:my )?spending on ({category}) {interval})", q)
+    if not match:
+        return None
+    name = next(part for part in match.groups() if part)
+    name = {"fuel": "gas", "petrol": "gas", "rent": "housing"}.get(name, name)
+    if name in CATEGORIES:
+        return name, year[1] if year else None, currency[1].upper() if currency else None, int(page[1]) if page else 1
+
+
+def monthly_category_report(con, category, year, currency, page):
+    """One row per recorded month and currency, across all imported accounts."""
+    rows = con.execute("""
+        SELECT substr(day,1,7) AS month, currency,
+               sum(CASE WHEN category=? AND cents<0 THEN -cents ELSE 0 END)
+        FROM entries
+        WHERE (? IS NULL OR currency=?) AND (? IS NULL OR substr(day,1,4)=?)
+        GROUP BY month, currency ORDER BY month DESC, currency
+        LIMIT ? OFFSET ?""",
+        (category, currency, currency, year, year, MONTHLY_PAGE_SIZE+1, (page-1)*MONTHLY_PAGE_SIZE)).fetchall()
+    if not rows:
+        if page > 1:
+            return "No more recorded months for this selection."
+        if not con.execute("SELECT 1 FROM entries LIMIT 1").fetchone():
+            return "No statements loaded. Send /lorry to import one."
+        return "No imported entries for the requested year or currency. Check /accounts for coverage."
+    lines = [f"{category.title()} spending by month · all accounts"]
+    lines.extend(f"{month} · {fmt(cents)} {cur}" for month, cur, cents in rows[:MONTHLY_PAGE_SIZE])
+    lines.append("Imported debits only. Zero means no matching charges. Statements may be incomplete.")
+    if len(rows) > MONTHLY_PAGE_SIZE:
+        filters = (f" in {year}" if year else "") + (f" in {currency}" if currency else "")
+        lines.append(f"More months · Lorry, show my {category} spending by month{filters} page {page+1}")
+    return "\n".join(lines)
+
+
 def category_request(text):
     q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!?")
     q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
@@ -1031,6 +1091,8 @@ def analyse(con, question, q, job, ask, history, prefs):
     if not currencies:
         return "Send Lorry, then upload a statement so I can calculate your budget."
     selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
+    if request := monthly_category_request(question):
+        return monthly_category_report(con, *request)
     if request := category_request(question):
         return category_report(con, *request, now)
     if request := spending_request(question):
