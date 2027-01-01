@@ -8,7 +8,7 @@ import lorry
 import personal
 import production
 import worker
-from test_delegation import ruling
+from test_delegation import reviewed
 from test_personal import workbook
 
 
@@ -32,10 +32,10 @@ class Lorry(unittest.TestCase):
         voice, prompt = worker.route_voice(question)
         self.assertEqual(voice, "Lorry")
         reply = "Housing averaged 200.00 RUB in the previous two recorded months."
-        with patch.object(worker, "personal_model", side_effect=[reply, ruling()]) as model:
+        with patch.object(worker, "personal_model", side_effect=reviewed("category", reply)) as model:
             self.assertEqual(worker.agent_request(question, voice, prompt, 1), reply)
-            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["brief", "final"])
-            self.assertIn("200.00", model.call_args_list[0].args[1]["observations"]["category"])
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["goal", "assistant", "verify", "answer", "final"])
+            self.assertIn("200.00", model.call_args_list[1].args[1]["observations"]["R1"])
         answer = self.chat(prompt)
         self.ask.assert_not_called()
         self.assertIn("Budget average · 200.00", answer)
@@ -71,7 +71,8 @@ class Lorry(unittest.TestCase):
         with closing(personal.database()) as new:
             result = lorry.answer(new, "What can I cut?", 43, self.ask)
         self.assertIn("Review for savings 10.00", result)
-        self.assertIn("I can walk", self.ask.call_args.args[1]["history"][0][0])
+        self.ask.assert_not_called()
+        self.assertIn("I can walk", str(lorry.chat_history(self.con)))
         self.chat("forget me")
         self.assertIn("Likely essentials 210.00", self.chat("budget"))
 

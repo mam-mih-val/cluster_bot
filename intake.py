@@ -14,13 +14,6 @@ import routing
 
 
 @dataclass(frozen=True)
-class Reads:
-    role: str
-    commands: tuple[str, ...]
-    flo: routing.FloRead | None = None
-
-
-@dataclass(frozen=True)
 class Request:
     role: str | None
     text: str
@@ -34,33 +27,31 @@ class Request:
         return routing.phrase(self.text)
 
     @cached_property
-    def reads(self) -> Reads | None:
-        """Only preload a complete set of independent reads for one specialist."""
-        clauses = tuple(routing.parts(self.text))
-        if len(clauses) > 3:
-            return None
-        role, flo = self.role, None
-        commands = []
-        for clause in clauses:
-            phrase = self.phrase if len(clauses) == 1 else routing.phrase(clause)
-            if direct := routing.read(role, phrase):
-                role, command = direct
-            elif role in (None, "Austin") and (target := routing.parse_flo(phrase, addressed=self.role == "Austin")):
-                if self.build_project:
-                    return None
-                role, command, flo = "Austin", "/flo status", target
-            else:
-                return None
-            commands.append(command)
-        return Reads(role, tuple(commands), flo)
+    def flo(self):
+        """Bind run identifiers without selecting a tool or deciding intent."""
+        refs = [routing.flo_reference(q) for part in routing.parts(self.text)
+                if (q := routing.phrase(part)) and ("flo" in q.split() or "flo_env" in q.split()
+                                                   or any(routing.RUN_ID.fullmatch(w) for w in q.split()))]
+        if len(refs) > 1:
+            return routing.FloRead(ambiguous=True)
+        return refs[0] if refs else None
 
     @cached_property
     def jane(self):
         return routing.parse_jane(self.text)
 
     @cached_property
+    def normalized(self):
+        return production.normalize(self.text)
+
+    @cached_property
+    def project_check(self):
+        if self.normalized.partition(" ")[0] in {"/gitstatus", "/buildlog"}:
+            return self.normalized
+
+    @cached_property
     def production_action(self):
-        return not self.reads and production.normalize(self.text).split()[0] in production.ACTIONS
+        return not self.project_check and self.normalized.partition(" ")[0] in production.ACTIONS
 
     def is_action(self, routed):
         if routed.startswith("/"):

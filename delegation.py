@@ -11,7 +11,7 @@ from monitor import diagnostics
 from supervisor import record, request, short
 
 
-# One task per source, even when two sources need the same expertise.
+# Expertise follows the source. Separate assignments may use the same source.
 DESKS = {
     "Austin": {
         "queue": ("jobs", "failed", "history", "n_jobs", "job", "cluster"),
@@ -23,7 +23,7 @@ DESKS = {
     "Jane": {
         "correspondence": ("mail_review",),
         "deadlines": ("tasks",),
-        "calendar": ("calendar", "today", "tomorrow", "week", "agenda"),
+        "calendar": ("calendar", "today", "tomorrow", "week", "agenda", "earlier", "organizer"),
     },
     "Lorry": {
         "transactions": ("transactions", "spending", "accounts", "classify", "aggregate"),
@@ -106,6 +106,16 @@ def intent(context):
             if k in clean}
 
 
+@dataclass(frozen=True)
+class Assignment:
+    id: str
+    source: str
+    focus: str
+    after: str = "none"
+    when: str = "always"
+    all_pages: bool = False
+
+
 @dataclass
 class Department:
     role: str
@@ -118,31 +128,46 @@ class Department:
     extra_reads: int = 0
     revisions: int = 0
     approved: str = ""
+    assignments: dict[str, Assignment] = field(default_factory=dict)
+    owners: dict[str, str] = field(default_factory=dict)
+    active: str = ""
+
+    def assign(self, source, focus, **options):
+        key = f"T{len(self.assignments)+1}"
+        self.assignments[key] = Assignment(key, source, focus, **options)
+        return self.assignments[key]
+
+    def owner(self, label):
+        return self.owners.get(label, label.partition(" ")[0])
 
     def inspect(self, ask, question, context, sources, observations, goals, options):
         self.pending = None
         raw = {label: observations[label] for label in sources.values()}
         self.view, self.context = self.store.view(question, raw, evidence.current_context(context), goals=goals)
         self.facts = dict(comparisons=evidence.comparisons(raw), checked_facts=evidence.checked_facts(self.view))
-        # Group month and page reads for one tool. Adding evidence invalidates
-        # just that assignment. Read IDs are append-only within a turn.
+        # Keep pages with their parent assignment, even for repeated tools.
         grouped = {}
         for ref, label in sources.items():
-            grouped.setdefault(label.partition(" ")[0], {})[ref] = label
+            grouped.setdefault(self.owner(label), {})[ref] = label
         if self.store.counts:
             self.facts["checked_facts"]["source_totals"] = dict(self.store.counts)
-        for tool, labels in grouped.items():
-            if self.reports.get(tool, {}).get("citations") == list(labels):
+        for key, labels in grouped.items():
+            task = self.assignments.get(key)
+            tool = task.source if task else key
+            if self.reports.get(key, {}).get("citations") == list(labels):
                 continue
             raw = {label: self.view[label] for label in labels.values()}
             data = dict(specialist=self.role, assignment=tool, expertise=desk(self.role, tool),
                         question=question, context=intent(context), sources=labels,
                         observations={ref: raw[label] for ref, label in labels.items()},
                         comparisons=evidence.comparisons(raw))
+            if task:
+                data.update(task_id=key, focus=task.focus)
+                data["context"].pop("read_scope", None)
             schema = record(finding=dict(type="string", maxLength=480),
                             uncertainty=dict(type="string", maxLength=200), citations=refs_schema(labels))
             prompt = ANALYZE + " " + GUIDANCE.get(data["expertise"], "")
-            offered = options.get(tool, {})
+            offered = options.get(key, {})
             if offered:
                 data["available_reads"] = list(offered)
                 schema["properties"]["follow_up"] = dict(type="string", enum=["none", *offered])
@@ -161,9 +186,10 @@ class Department:
                 if not isinstance(follow, str) or follow not in offered:
                     return False
                 # The model selects an opaque option, never a command or arguments.
+                self.active = key if task else ""
                 self.pending = offered[follow]
                 return True
-            self.reports[tool] = dict(expertise=data["expertise"], finding=finding,
+            self.reports[key] = dict(expertise=data["expertise"], finding=finding,
                                       uncertainty=gap, citations=list(labels))
             diagnostics.context_count("assistant_reports")
         return bool(grouped)

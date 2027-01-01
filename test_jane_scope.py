@@ -77,7 +77,7 @@ class JaneScope(unittest.TestCase):
                      "Покажи письма от Анны", "посмотри мою почту, ничего не меняя"):
             with self.subTest(text=text):
                 voice, route = worker.route_voice("Jane, " + text)
-                self.assertEqual((voice, route), ("Jane", "/mail " + text))
+                self.assertEqual((voice, route), ("Jane", text))
                 turn = self.turn(text)
                 self.assertEqual(turn.requirements["mail"], {"mail_review"})
                 self.assertEqual(set(turn.tools), {"mail_review"})

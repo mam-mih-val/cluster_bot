@@ -42,8 +42,8 @@ class Investigation(unittest.TestCase):
                 return finding(ref)
             return next(responses)
         responses = iter([plan("Check housing", "category_summary", "trace"),
-                          '{"tool":"category_summary","arguments":{"category":"housing"}}',
-                          '{"tool":"trace","arguments":{"category":"housing"},"final_read":true}',
+                          '{"category":"housing"}',
+                          '{"category":"housing"}',
                           judge("R1", "R2"), "Check transfer #2.", ruling("R1", "R2")])
         self.assertEqual(self.query(inspect), "Lorry · Check transfer #2.")
 
@@ -63,12 +63,12 @@ class Investigation(unittest.TestCase):
             def run(text):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
-            model.side_effect = [plan("Find candidates", "trace"),
-                                 '{"tool":"trace","arguments":{"category":"housing"},"final_read":true}',
+            model.side_effect = ['{"agent":"Lorry"}', plan("Find candidates", "trace"),
+                                 '{"category":"housing"}',
                                  finding(), judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
-            self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])
+            self.assertIn("#4030", model.call_args_list[3].args[1]["observations"]["R1"])
             model.reset_mock(side_effect=True)
             self.assertIn("Nothing changed", run("4030 is a housing payment?"))
             correction = "4030 is a housing payment"

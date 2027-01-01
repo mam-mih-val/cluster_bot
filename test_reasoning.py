@@ -13,7 +13,7 @@ import planning
 import production
 import reasoning
 import worker
-from test_delegation import finding, judge, lookup as scoped, ruling
+from test_delegation import finding, judge, lead, reviewed, ruling
 
 
 def choose(tool, summary=""):
@@ -60,14 +60,14 @@ class Conversations(unittest.TestCase):
         with self.db as db:
             db.execute("UPDATE entries SET category='transfer' WHERE day=?", (self.last.isoformat(),))
         answer = self.process("Did I pay it last month?", '{"agent":"Lorry"}',
-                              scoped("rent_history"), choose("finish", "I found a transfer. Check #1."), ruling())
+                              *reviewed("rent_history", "I found a transfer. Check #1."))
         self.assertIn("transfer", answer)
-        router, lookup, result, audit = [call.args[1] for call in self.model.call_args_list]
+        router, lookup, _, _, result, audit = [call.args[1] for call in self.model.call_args_list]
         self.assertEqual(audit["draft"], "I found a transfer. Check #1.")
         self.assertEqual(router["recent_specialist"], "Lorry")
         self.assertNotIn("34000", str(router))
         self.assertIn("34000", str(lookup["context"]["recent_exchanges"]))
-        self.assertNotIn("record_rent", lookup["tools"])
+        self.assertNotIn("record_rent", lookup["sources"])
         self.assertIn("transfer · Oak", result["observations"]["rent_history"])
         self.assertFalse(worker.FILE.exists())
         self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
@@ -96,23 +96,24 @@ class Conversations(unittest.TestCase):
             self.assertIn("No plan changes", self.process(self.prompt, raw))
         for question in [self.prompt + "?", "Lorry, suppose I pay 34000 each month for rent",
                          "Lorry, could you check the account?"]:
-            reply = self.process(question, choose("record_rent"), choose("record_rent"))
-            self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
+            reply = self.process(question, choose("record_rent"))
+            self.assertNotIn("record_rent", self.model.call_args.args[1]["sources"])
             self.assertNotIn("Saved", reply)
-            self.assertNotIn("record_rent", self.model.call_args.args[2]["properties"]["tool"]["enum"])
-        self.process("Lorry, are these statements current?", scoped("accounts"), choose("record_rent"), choose("record_rent"))
+            self.assertNotIn("record_rent", self.model.call_args.args[2]["properties"]["scope"]["properties"]["intent"]["enum"])
+        self.process("Lorry, are these statements current?", lead("accounts"), choose("record_rent"))
         self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
 
     def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
-        self.process("Jane, help me prioritize my physics seminar", scoped("clarify", "Is it urgent?"))
+        self.process("Jane, help me prioritize my physics seminar", lead(intent="clarify"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
         self.assertIn("goal", worker.previous_read("Jane"))
-        self.process("Jane, yes, it is", scoped("chat", "Put the seminar first."))
-        self.assertIn("physics", str(self.model.call_args.args[1]["context"]))
-        self.process("Austin, tell me about Slurm", scoped("chat", "It schedules jobs."))
+        approved = json.dumps(dict(ruling="approve", reason="General advice.", citations=[]))
+        self.process("Jane, yes, it is", lead(intent="chat"), "Put the seminar first.", approved)
+        self.assertIn("physics", str(self.model.call_args_list[0].args[1]["context"]))
+        self.process("Austin, tell me about Slurm", lead(intent="chat"), "It schedules jobs.", approved)
         self.assertNotIn("physics", str(self.model.call_args.args[1]))
         self.send.return_value = {"accepted": False}
-        self.process("Jane, I changed my mind", scoped("chat", "Okay."))
+        self.process("Jane, I changed my mind", lead(intent="chat"), "Okay.", approved)
         self.assertEqual(len(worker.load()["chats"]["Jane"]), 2)
         self.send.return_value = {"accepted": True}
         self.process("/clear")
@@ -120,7 +121,7 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, anything still waiting?", scoped("jobs"), "{}", choose("finish", "Partial queue."), ruling())
+            self.process("Austin, anything still waiting?", *reviewed("jobs", "Partial queue.", "{}"))
             read.assert_called_once()
             view = self.model.call_args_list[-2].args[1]["observations"]["jobs"]
             self.assertEqual(view.strip(), ("PENDING " * 500).strip())
@@ -128,14 +129,15 @@ class Conversations(unittest.TestCase):
     def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
-            reply = self.process("Austin, anything still waiting?", scoped("jobs"), "{}",
-                                 choose("job"), '{"job_id":"123_4"}',
-                                 '{"goals":["Check updated job state"]}', choose("finish"), finding("R1"),
+            scope = json.loads(lead("jobs", "job"))
+            scope["scope"]["steps"][1]["after"] = "T1"
+            reply = self.process("Austin, anything still waiting?", json.dumps(scope), "{}",
+                                 '{"job_id":"123_4"}', finding("R1"),
                                  finding("R2"), judge("R1", "R2"), "123_4 has now started.", ruling("R1", "R2"))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
-            self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])
-            self.assertIn("123_4", str(self.model.call_args_list[3].args[1]["observations"]["jobs"]))
+            self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["sources"])
+            self.assertIn("123_4", str(self.model.call_args_list[2].args[1]["observations"]["jobs"]))
 
 
 class EvidenceCoverage(unittest.TestCase):

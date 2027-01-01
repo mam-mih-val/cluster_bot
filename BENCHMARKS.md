@@ -61,7 +61,7 @@ AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py --intents
 ```
 
 The worker routes each addressed question in a fresh synthetic context.
-The check captures the first preselected read or model decision before
+The check captures the first planned lookup before
 execution, correction or review. It scores the source, any proposed read
 plan and validated arguments. Equivalent defaults such as page one are
 accepted. The expected answers stay outside model prompts. The prompts
@@ -97,8 +97,9 @@ call ceiling and inference serialization settings. Use the same model and
 context with `AGENT_DELEGATION=false` for a separate comparison.
 Three consecutive cases read the January
 budget, ask for a currency for a housing allocation, and show a preview
-after the currency reply. Each must use zero model calls and preserve the
-saved plan. The last case checks a monthly fuel breakdown against two
+after the currency reply. The lookup must pass review with delegation
+enabled. A currency reply completes the preview without an extra model
+call. The saved plan must remain unchanged. The last case checks a monthly fuel breakdown against two
 known totals, verifies the period range and checks final approval when
 delegation is enabled. Keyword checks can miss paraphrases or
 accept misleading answers. Inspect the answers before drawing conclusions.

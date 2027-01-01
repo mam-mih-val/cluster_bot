@@ -19,8 +19,7 @@ ADDRESS = re.compile(
     r"(?P<name>austin|lorry|jane)(?=$|[\s,:!?.—])[,!:?.—\s]*(?:to\s+)?", re.I)
 TRAILING_ADDRESS = re.compile(r",\s*(austin|lorry|jane)[.!?]*$", re.I)
 
-# Exact read shortcuts are a closed set of objects. Any additional words
-# (filters, conditions, explanations) stay with the structured selector.
+# Scheduling hints for relay leases only. These never authorize a worker lookup.
 READ_OBJECTS = {
     "Austin": {"/quota": ("quota", "cluster quota", "disk quota"), "/nodes": ("nodes", "cluster nodes"),
                "/jobs": ("jobs", "slurm jobs", "cluster jobs"), "/failed": ("failed jobs",),
@@ -274,20 +273,30 @@ class JaneRequest:
     sources: frozenset | None
     search: MailSearch | None = None
     day: str = ""
+    mail_if_clear: bool = False
 
 
 def mail_filters(text):
     """Bind literal fields within one authorized mail clause, in either word order."""
     words = phrase(text, preserve_case=True).split()
+    # Normalize a field delimiter only. Never discard an unknown filter and
+    # silently fall back to the entire inbox.
+    for i in range(len(words)-1):
+        if " ".join(words[i:i+2]).casefold() == "sent by":
+            words[i:i+2] = ["from"]
+            break
     keys = [word.casefold().strip(",;") for word in words]
     sender, topic, period = [], [], ""
-    fields = {"from": sender, "от": sender, "about": topic, "regarding": topic}
+    fields = {"from": sender, "от": sender, "about": topic, "regarding": topic, "concerning": topic}
     field = None
+    mailbox = next((i for i, word in enumerate(keys) if MAIL.fullmatch(word)), len(keys))
     for i, key in enumerate(keys):
         if MAIL.fullmatch(key) and i and keys[i-1].endswith("'s"):
             if sender:
                 return MailSearch(ambiguous=True)
             sender.append(words[i-1][:-2])
+        if key == "на" and i and RU_MAIL_PATTERN.fullmatch(keys[i-1]):
+            fields[key] = topic
         if key == "for" and i and MAIL.fullmatch(keys[i-1]):
             fields[key] = topic
         if key in fields:
@@ -299,6 +308,8 @@ def mail_filters(text):
                 return MailSearch(ambiguous=True)
             period = key
         elif key in {"since", "until", "before", "after", "last", "this", "on"}:
+            return MailSearch(ambiguous=True)
+        elif field is None and i > mailbox and key not in {"unread", "please"}:
             return MailSearch(ambiguous=True)
         elif field is not None:
             # A trailing location ends the filter, e.g. "from Sam in my inbox".
@@ -343,7 +354,13 @@ def _mail_object(clause, match, coordinated):
         if lead:
             qualifiers = prefix[lead.end():].strip()
         if qualifiers.endswith((" in my", " in", " through my")):
-            return True
+            # A location alone cannot turn arbitrary preceding instructions
+            # into permission to scan a mailbox. Require a bound filter or
+            # an explicit request for the collection.
+            before = qualifiers.split()
+            if "from" in before or "sent by" in qualifiers:
+                return bool(mail_filters(clause).sender)
+            return all(word in MAIL_MODIFIERS | {"messages", "anything", "through"} for word in before)
     elif coordinated:
         qualifiers = prefix
         if match.group() in {"email", "mail", "e-mail"} and not qualifiers:
@@ -379,12 +396,35 @@ def _positive_request(text):
     return positive, excluded
 
 
+CONDITION = re.compile(r"\b(?:if|unless|provided|when|если)\b")
+
+
 def parse_jane(text):
     positive, excluded = _positive_request(text)
     grants = {}
     coordinated = False
+    conditional = False
     for clause in parts(positive, by_source=True):
         q = unquoted(phrase(clause))
+        # The only supported conditional permission is an empty local day.
+        # Unknown conditions never authorize an unconditional mail lookup.
+        if MAIL.search(q) and CONDITION.search(q):
+            head, sep, condition = q.partition(" only if ")
+            if not sep or CONDITION.search(head) or condition not in {"my calendar is clear tomorrow", "my calendar is empty tomorrow"}:
+                return JaneRequest(frozenset(), MailSearch(ambiguous=True))
+            conditional = True
+            grants.setdefault("calendar", []).append(condition)
+            clause, q = clause[:len(head)], head
+        # A direct question about received mail grants a sender-scoped
+        # search. Delivery instructions ("email me") never grant a read.
+        if len(clause) < 250:
+            received = re.fullmatch(r"(?:did ([\w@.+-]+(?: [\w.-]+){0,2}) e-?mail|"
+                                    r"has ([\w@.+-]+(?: [\w.-]+){0,2}) e-?mailed) me(?: (today|yesterday))?",
+                                    phrase(clause, preserve_case=True), re.I)
+            if received and not GENERAL_HELP.search(q):
+                sender = received[1] or received[2]
+                grants.setdefault("mail", []).append("email from " + sender + " " + (received[3] or ""))
+                continue
         if not q or GENERAL_HELP.search(q):
             continue
         mentions = [(m.start(), name, m) for name, pattern in JANE_SOURCES.items() if (m := pattern.search(q))]
@@ -404,13 +444,17 @@ def parse_jane(text):
     if "mail" in sources:
         clauses = grants["mail"]
         search = mail_filters(clauses[0]) if len(clauses) == 1 else MailSearch(ambiguous=True)
+        if not conditional and CONDITION.search(unquoted(positive.casefold())):
+            search = MailSearch(ambiguous=True)
+        if search.ambiguous:
+            sources = sources - {"mail"}
     day = ""
     if "calendar" in sources:
         calendar = " ".join(grants["calendar"]).casefold()
         dates = re.findall(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", calendar)
         if len(dates) == 1 and not set(calendar.split()).intersection({"from", "since", "until", "after", "before", "through"}):
             day = dates[0]
-    return JaneRequest(sources, search, day)
+    return JaneRequest(sources, search, day, conditional)
 
 
 def jane_sources(text):
@@ -432,6 +476,10 @@ def consultation_scope(text):
         "Lorry": rf"my (?:spending|budget|expenses|ledger|transactions|rent)|"
                  rf"{RU_OWNER} (?:бюджет\w*|расход\w*|трат\w*|транзакци\w*|аренд\w*)",
     }
+    # A possessive can cover adjacent coordinated nouns. Never carry it
+    # across verbs or quotes into an unrelated clause.
+    text = unquoted(text)
+    text = re.sub(r"\bmy (\w+) and (?!my\b)", r"my \1 and my ", text, flags=re.I)
     roles = tuple(role for role, scope in sources.items()
                   if re.search(rf"\b(?:{scope}|{role})\b", text, re.I))
     return roles if len(roles) >= 2 else ()

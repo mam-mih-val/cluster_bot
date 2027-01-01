@@ -67,6 +67,18 @@ class FirstDecision(Exception):
 
 def first_decision(prompt, uid):
     decide = reasoning.Turn.decide
+    model = worker.personal_model
+    seen = set()
+
+    def first_attempt(*args, **kwargs):
+        stage = kwargs.get("stage")
+        if stage in seen:
+            raise FirstDecision("invalid", {}, [])
+        seen.add(stage)
+        reply = model(*args, **kwargs)
+        if not reply:
+            raise FirstDecision("unavailable", {}, [])
+        return reply
 
     def capture(turn, key, args=None):
         raise FirstDecision(key, args or {}, list(turn.dependencies))
@@ -78,10 +90,9 @@ def first_decision(prompt, uid):
             capture(turn, "invalid")
         capture(turn, key, args)
 
-    # Pre-bound shortcuts reach read directly. Model choices include validated
-    # scope and arguments. Stop before a second planning or verification call.
+    # Capture the first validated assignment without executing any adapter.
     with patch.object(reasoning.Turn, "read", capture), patch.object(reasoning.Turn, "decide", select), \
-            patch.object(reasoning.Turn, "start_review"):
+            patch.object(reasoning.Turn, "start_review"), patch.object(worker, "personal_model", first_attempt):
         try:
             worker.process(dict(prompt=prompt, id=uid, lease="evaluation"))
         except FirstDecision as selected:
@@ -179,7 +190,8 @@ def evaluate(collect=None):
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
-                    "gas_series", "merchant_series", "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
+                    "direct_category", "named_budget", "gas_series", "merchant_series", "compound",
+                    "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
                 counts = trace.get("context_counts", {})
                 checks["delegated"] = counts.get("assistant_reports", 0) >= (2 if case in ("compound", "joint") else 1)
                 checks["approved"] = counts.get("final_approve", 0) >= (3 if case == "joint" else 1)
@@ -210,8 +222,7 @@ def evaluate(collect=None):
         check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
               ["spending_overview|category_summary"], [r"9[ ,]?600"])
         check("direct_category", "Lorry, what are my housing expenses?", {},
-              ["category"], [r"1[ ,]?500", "RUB"],
-              calls=2 if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION else 1)
+              ["category"], [r"1[ ,]?500", "RUB"])
         check("category", "Lorry, what did housing alone cost me this month in RUB?", {},
               ["category|category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
         check("discrepancy", "But I paid about 25000 RUB each month in rent. What might explain that?", {},
@@ -233,7 +244,7 @@ def evaluate(collect=None):
         check("one_month_draft", "Lorry, put aside 8500 RUB for utilities next month.", booked,
               ["propose_target"], ["8,500.00 RUB", "utilities", following, "No change made"])
         check("typo_draft", "Lorry, please plan 7900 rub as a transport expence next month", booked,
-              ["propose_target"], ["7,900.00 RUB", "transport", following, "No change made"], calls=1)
+              ["propose_target"], ["7,900.00 RUB", "transport", following, "No change made"])
         check("compound", "Jane, cross-check Sam's email with my meetings tomorrow without changing anything.",
               booked, ["mail_review", "calendar|tomorrow|agenda|week"], ["Orion", "Vega"])
         check("joint", "Jane and Austin, check my calendar for tomorrow and my Slurm queue.", booked,
@@ -266,9 +277,9 @@ def evaluate(collect=None):
             check(case, prompt, booked, ["jobs"], [r"\b8101\b", r"\b8111\b"])
         january = planning.draft_period("January", date.today())
         check("named_budget", "Oi, Lorry, what’s the budget for January?", booked,
-              ["plan"], [january, "RUB"], calls=0)
+              ["plan"], [january, "RUB"])
         check("housing_currency", "Okay, please plan 45000 as a housing for January", booked,
-              ["propose_target"], ["Which currency", "45,000"], clarify=True, calls=0)
+              ["propose_target"], ["Which currency", "45,000"], clarify=True)
         check("housing_preview", "RUB", booked, ["propose_target"],
               ["No change made", "45,000.00 RUB", "housing", january], calls=0)
         with db:

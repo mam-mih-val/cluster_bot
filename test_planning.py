@@ -10,6 +10,7 @@ import lorry
 import personal
 import planning
 import worker
+from test_delegation import scripted
 
 
 class Planning(unittest.TestCase):
@@ -71,7 +72,7 @@ class Planning(unittest.TestCase):
 
     def test_prompt_dispatch_and_safe_inputs(self):
         with patch.object(worker, "relay", return_value={"accepted": True}) as send, \
-                patch.object(worker, "personal_model", return_value=""):
+                patch.object(worker, "personal_model", return_value="") as model:
             def run(text):
                 worker.process({"id": 30, "lease": "fake", "prompt": "Lorry, " + text})
                 return send.call_args.args[1]["reply"]
@@ -80,6 +81,7 @@ class Planning(unittest.TestCase):
             for text in ("don't set my housing budget to 5", "set my housing budget to 5?",
                          "plan -1 RUB for housing", "plan 10 RUB for madeup"):
                 run(text)
+            model.side_effect = scripted("plan")
             self.assertIn("Housing · planned 45,000.00", run("show my plan"))
             self.assertEqual(self.db.execute("SELECT count(*) FROM spending_plans").fetchone()[0], 1)
 

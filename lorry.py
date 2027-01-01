@@ -1201,13 +1201,4 @@ def analyse(con, question, q, job, ask, history, prefs):
         lines.append(chart(job, cur, months, spending, totals) if spent else "No expenses to plot.")
     elif re.fullmatch(r"(?:what(?:'s|’s| is) my |my )?budget(?: [a-z]{3})?", q):
         lines.append(monthly(con, cur, now, limit))
-    elif q != "what spending can't i avoid":
-        advice = ask("You are Lorry, a meticulous, frugal accountant. Answer briefly in the user's "
-                     "language using current ledger facts and remembered replies. Past figures may be stale. "
-                     "You support budgets, account summaries, forecasts, recurring expenses, statement imports "
-                     "and charts through the worker. Never invent amounts or claim to make changes. For transaction IDs or "
-                     "classification, direct the user to /classify. Never invent or request IDs.",
-                     dict(history=history, preferences=prefs, facts=lines, question=question), False)
-        if advice:
-            lines.insert(0, advice[:1000])
     return "\n".join(lines)

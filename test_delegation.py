@@ -15,6 +15,37 @@ def plan(goal, *tools, intent="investigate", months=(), pages=False):
     return json.dumps(dict(goals=[goal], scope=dict(intent=intent, months=list(months), steps=steps)))
 
 
+def lead(*tools, intent="lookup", **options):
+    result = json.loads(plan("Check the request", *tools, intent=intent))
+    result["scope"].update(options)
+    return json.dumps(result)
+
+
+def reviewed(tool, answer, *bindings):
+    return [lead(tool), *bindings, finding(), judge(), answer, ruling()]
+
+
+def scripted(*sources, role="Austin", arguments=None, answer=None):
+    """Fixture with an explicit plan. Echo only fresh data in adapter tests."""
+    def respond(system, data, schema, *, stage, think):
+        if stage == "route":
+            return json.dumps(dict(agent=role))
+        if stage == "goal":
+            return lead(*sources)
+        if stage == "bind":
+            return json.dumps((arguments or {}).get(data["assignment"], {}))
+        if stage == "assistant":
+            return finding(*data["sources"])
+        if stage == "verify":
+            return judge(*data["sources"])
+        if stage == "answer":
+            return answer or "\n".join(map(str, data["observations"].values()))
+        if stage == "final":
+            return ruling(*data["required"])
+        raise AssertionError(stage)
+    return respond
+
+
 def lookup(tool, summary="", **fields):
     steps = [] if tool in ("chat", "clarify", "propose_target") else [dict(source=tool, after="none", all_pages=False)]
     scope = dict(intent="chat" if tool == "chat" else "lookup", months=[], steps=steps)
@@ -136,17 +167,18 @@ class Departments(unittest.TestCase):
 
     def test_targeted_recheck_keeps_unaffected_report(self):
         turn = self.turn()
+        turn.plan_first = True
         jobs = Mock(return_value="pending")
         quota = Mock(return_value="exceeded")
         turn.register("jobs", "Queue", jobs)
         turn.register("quota", "Quota", quota)
-        ask = Mock(side_effect=[plan("Find cause", "jobs"), select("jobs"), finding(), judge(),
+        ask = Mock(side_effect=[plan("Find cause", "jobs"), finding(), judge(),
                                 "Initial guess", ruling(result="investigate", reason="Check quota"),
-                                select("quota"), finding("R2"), judge("R1", "R2"), "Quota exceeded.",
+                                json.dumps(dict(source="quota", after="none")), finding("R2"), judge("R1", "R2"), "Quota exceeded.",
                                 ruling("R1", "R2")])
         self.assertEqual(turn.run(ask, think=False), ("Quota exceeded.", "finish"))
-        self.assertEqual(ask.call_args_list[6].args[1]["review_gap"], "Check quota")
-        self.assertEqual(set(ask.call_args_list[-2].args[1]["assistant_reports"]), {"jobs", "quota"})
+        self.assertEqual(ask.call_args_list[5].args[1]["gap"], "Check quota")
+        self.assertEqual(set(ask.call_args_list[-2].args[1]["assistant_reports"]), {"T1", "T2"})
         self.assertNotIn("assistant_reports", ask.call_args.args[1])
         self.assertNotIn("Initial guess", str(ask.call_args))
         jobs.assert_called_once()

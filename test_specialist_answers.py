@@ -15,7 +15,7 @@ import personal
 import planning
 import reasoning
 import worker
-from test_delegation import finding, lookup, plan as investigation_plan, ruling
+from test_delegation import lead, judge, finding, lookup, plan as investigation_plan, ruling
 from monitor import diagnostics
 
 
@@ -24,7 +24,19 @@ def response(*pieces):
 
 
 def first_read(tool, **arguments):
-    return structured(json.loads(lookup(tool))), structured(arguments)
+    return structured(json.loads(lead(tool))), structured(arguments)
+
+
+def inspected():
+    return structured(json.loads(finding())), structured(json.loads(judge()))
+
+
+def compare_plan():
+    request = json.loads(investigation_plan("Check January", "spending_overview", "spending_overview",
+                                            intent="compare", months=["2025-01", "2025-02"]))
+    for step, month in zip(request["scope"]["steps"], request["scope"]["months"]):
+        step["focus"] = month
+    return request
 
 
 def select(tool, **arguments):
@@ -85,9 +97,9 @@ class Answers(unittest.TestCase):
 
     def test_ordinary_question_then_correction(self):
         answer = self.process("Lorry, how much have I spent on living expenses this month?", *first_read("spending_overview"),
-                              select("finish"), final("Essential categories total 9,600 RUB. Check #2."), approval())
+                              *inspected(), final("Essential categories total 9,600 RUB. Check #2."), approval())
         self.assertIn("9,600", answer)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True, False])
+        self.assertEqual([r["think"] for r in self.requests], [True, False, False, True, True, True])
         self.assertTrue(all(r["options"]["num_ctx"] == 16384 for r in self.requests))
         self.assertNotIn("format", self.requests[-2])
         self.assertNotIn("tools", self.inputs[-1])
@@ -98,47 +110,36 @@ class Answers(unittest.TestCase):
         self.assertNotIn("hidden", str(lorry.chat_history(self.db)))
         self.assertEqual(diagnostics.snapshot()["last"]["generations"][-2], ("answer", 456, 23, 16384))
         self.process("And what did housing cost?", response({"message": {"content": '{"agent":"Lorry"}'}}),
-                     *first_read("category_summary", category="housing"), select("finish"), final("Housing is 1,500 RUB."), approval())
+                     *first_read("category_summary", category="housing"), *inspected(), final("Housing is 1,500 RUB."), approval())
         result = self.process("But I paid roughly 25000 RUB a month in rent",
                               response({"message": {"content": '{"agent":"Lorry"}'}}),
                               *first_read("payment_matches", amount=25000, currency="RUB"),
-                              select("finish"), final("Check transfer #4. The amount alone cannot confirm rent."), approval())
+                              *inspected(), final("Check transfer #4. The amount alone cannot confirm rent."), approval())
         self.assertIn("transfer #4", result)
         self.assertIn("1,500 RUB", str(self.inputs[1]["context"]["recent_exchanges"]))
-        self.assertNotIn("record_rent", self.inputs[1]["tools"])
-        self.assertNotIn("rent_history", self.inputs[1]["tools"])
+        self.assertNotIn("record_rent", self.inputs[1]["sources"])
+        self.assertNotIn("rent_history", self.inputs[-2]["observations"])
         evidence = next(iter(self.inputs[-1]["observations"].values()))
         self.assertEqual(evidence["months"][str(self.day)[:7]]["closest"][0]["id"], 4)
         self.assertEqual(evidence["months"][str(self.last)[:7]]["closest"][0]["id"], 5)
         self.assertEqual(planning.saved(self.db, "RUB", str(self.day)[:7]), {})
 
-    def test_complete_lookup_skips_selection_and_survives_timeout(self):
-        earlier = self.last.replace(day=1) - timedelta(days=1)
-        with self.db as db:
-            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
-                VALUES(?,'RUB','main','Private label',-2500000,'housing')""", (earlier.isoformat(),))
+    def test_planning_timeout_never_preloads_the_category(self):
         reply = self.process("Lorry, what are my housing expenses?", TimeoutError())
         self.ollama.assert_called_once()
-        self.assertEqual(self.ollama.call_args.kwargs["timeout"], 30)
         request, = self.requests
         self.assertTrue(request["stream"])
-        self.assertFalse(request["think"])
-        self.assertEqual(request["options"]["num_predict"], 256)
-        self.assertNotIn("format", request)
-        self.assertNotIn("tools", self.inputs[0])
-        self.assertEqual(set(self.inputs[0]["observations"]), {"category"})
+        self.assertIn("scope", request["format"]["properties"])
+        self.assertIn("category", self.inputs[0]["sources"])
+        self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("Private label", str(request))
-        for fact in ("1,500.00 RUB", "25,000.00 RUB", str(earlier)[:7], str(self.last)[:7],
-                     "#4", "24,700.00 RUB", "transfer", "cannot confirm"):
-            self.assertIn(fact, reply)
-        for value in ("9,800", "9,600", "Private label", "incomplete", "missed", "rent"):
-            self.assertNotIn(value, reply)
+        self.assertNotIn("1,500", reply)
+        self.assertIn("Nothing was checked", reply)
         state = diagnostics.snapshot()
-        self.assertEqual(state["last"]["issue"], "model_timeout")
-        self.assertEqual(state["last"]["stages"], [("brief", state["last"]["model_ms"])])
+        self.assertFalse(state["last"].get("checks"))
         with patch.object(agents, "request", return_value=dict(state, storage="readable")):
             health = agents.detail("Lorry", False)
-        self.assertIn("Calls · brief", health)
+        self.assertIn("Calls · goal", health)
         self.assertNotIn("1,500", health)
 
     def test_brief_deadline_includes_startup_and_never_sends_late_text(self):
@@ -157,62 +158,53 @@ class Answers(unittest.TestCase):
             db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
                 VALUES(?,?,'main','Private label',-2500000,'housing')""",
                 [(self.last.isoformat(), "RUB"), (earlier.isoformat(), "USD")])
-        reply = self.process("Lorry, what are my housing expenses in RUB?", TimeoutError())
-        self.assertIn("50,000.00 RUB", reply)
-        self.assertNotIn("#4", reply)
-        reply = self.process("Lorry, how much did I spend on housing last month in RUB?", TimeoutError())
-        self.assertIn("50,000.00 RUB", reply)
-        self.assertNotIn("1,500.00", reply)
+        for question, excluded in [("what are my housing expenses in RUB?", "#4"),
+                                   ("how much did I spend on housing last month in RUB?", "1,500.00")]:
+            self.process("Lorry, " + question, final(lead("category")), *inspected(), final("Checked."), approval())
+            category = self.inputs[-1]["observations"]["R1"]
+            self.assertIn("50,000.00 RUB", category)
+            self.assertNotIn(excluded, category)
 
-    def test_model_can_request_one_read_and_go_straight_to_reasoning(self):
-        decision = response({"message": {"content": lookup("spending_overview", final_read=True)}, "done": True})
-        reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}),
-                             final("Essential categories total 9,600 RUB."), approval())
+    def test_single_lookup_gets_a_focused_binding_and_review(self):
+        reply = self.process("Lorry, what does everyday life cost me?", *first_read("spending_overview"),
+                             *inspected(), final("Essential categories total 9,600 RUB."), approval())
         self.assertIn("9,600", reply)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, True, False])
-        self.assertIn("final_read", self.requests[0]["format"]["properties"])
+        self.assertEqual([r["think"] for r in self.requests], [True, False, False, True, True, True])
+        self.assertEqual(self.inputs[1]["task_id"], "T1")
         self.assertNotIn("tools", self.inputs[-1])
         self.assertEqual(self.inputs[-2]["observations"]["spending_overview"]["total"], "9,800.00")
 
-    def test_comparison_selector_streams_thinking_and_reviews_both_periods(self):
-        first = response({"message": {"thinking": "internal"}},
-                         {"message": {"content": json.dumps({"tool": "spending_overview", "final_read": True,
-                                                            "arguments": {"month": "2025-01"}})}, "done": True})
-        data = json.loads(investigation_plan("Check January", "spending_overview", intent="compare",
-                                            months=["2025-01", "2025-02"]))
+    def test_comparison_streams_thinking_and_reviews_both_periods(self):
+        data = compare_plan()
         data["goals"].append("Check February")
-        plan = final(json.dumps(data))
         verify = final(json.dumps({"verdict": "complete", "coverage": {"G1": ["R1"], "G2": ["R2"]},
                                    "reason": "Both monthly totals checked."}))
-        reply = self.process("Lorry, compare spending in January and February 2025", plan, first,
-                             select("spending_overview", month="2025-02"), select("finish"), structured(json.loads(finding("R1", "R2"))), verify,
+        reply = self.process("Lorry, compare spending in January and February 2025", final(json.dumps(data)),
+                             structured({"month": "2025-01"}), structured({"month": "2025-02"}),
+                             structured(json.loads(finding("R1"))), structured(json.loads(finding("R2"))), verify,
                              final("No imported spending in either month."), final(ruling("R1", "R2")))
         self.assertIn("either month", reply)
         self.assertEqual(self.inputs[2]["outstanding"], ["month 2025-02"])
-        self.assertEqual(self.inputs[3]["outstanding"], [])
-        self.assertTrue(all(r["stream"] and r["think"] for i, r in enumerate(self.requests) if i != 4))
-        self.assertFalse(self.requests[4]["think"])
+        self.assertFalse(self.inputs[2]["observations"])
+        self.assertTrue(all(r["stream"] for r in self.requests if r["think"]))
+        self.assertEqual([r["think"] for r in self.requests], [True] + [False] * 4 + [True] * 3)
         self.assertEqual([r["options"]["num_predict"] for r in self.requests],
-                         [1536, 2048, 2048, 2048, 512, 2048, 3072, 1536])
+                         [1536, 384, 384, 512, 512, 2048, 3072, 1536])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("propose_target", self.inputs[0]["sources"])
         self.assertNotIn("tools", self.inputs[4])
         self.assertEqual(diagnostics.snapshot()["last"]["verdicts"], ["complete"])
-        self.assertNotIn("internal", str(self.inputs))
+        self.assertNotIn("hidden", str(self.inputs))
 
     def test_goal_limit_recovers_once_and_keeps_review(self):
         truncated = response({"done": True, "done_reason": "length", "eval_count": 1536,
                               "message": {"content": "discarded fragment"}})
-        plan = structured(json.loads(investigation_plan("Compare months", "spending_overview", intent="compare",
-                                                       months=["2025-01", "2025-02"])))
-        verify = structured({"verdict": "complete", "coverage": {"G1": ["R1", "R2"]},
-                             "reason": "Both checked."})
-        reply = self.process("Lorry, compare spending in January and February 2025", truncated, plan,
-                             select("spending_overview", month="2025-01"),
-                             select("spending_overview", month="2025-02"), select("finish"), structured(json.loads(finding("R1", "R2"))), verify,
-                             final("Both months checked."), final(ruling("R1", "R2")))
+        reply = self.process("Lorry, compare spending in January and February 2025", truncated,
+                             structured(compare_plan()), structured({"month": "2025-01"}),
+                             structured({"month": "2025-02"}), structured(json.loads(finding("R1"))), structured(json.loads(finding("R2"))),
+                             final(judge("R1", "R2")), final("Both months checked."), final(ruling("R1", "R2")))
         self.assertIn("Both months checked", reply)
-        self.assertEqual([r["think"] for r in self.requests], [True, False] + [True] * 3 + [False] + [True] * 3)
+        self.assertEqual([r["think"] for r in self.requests], [True] + [False] * 5 + [True] * 3)
         self.assertEqual(self.inputs[0], self.inputs[1])
         self.assertEqual(self.requests[0]["format"], self.requests[1]["format"])
         self.assertNotIn("discarded fragment", str(self.inputs))
@@ -252,29 +244,29 @@ class Answers(unittest.TestCase):
             with self.subTest(issue=issue), patch.object(worker, "time", wraps=worker.time) as clock:
                 clock.monotonic.return_value = 0
                 slow = SlowStream()
-                decision = structured(json.loads(lookup("spending_overview", final_read=True)))
-                reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), slow,
+                decision = final(lead("spending_overview"))
+                reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), slow,
                                      final("Essential categories total 9,600 RUB."), approval())
                 self.assertIn("9,600", reply)
                 self.assertTrue(slow.closed)
-                self.assertEqual(self.inputs[2], self.inputs[3])
+                self.assertEqual(self.inputs[4], self.inputs[5])
                 self.assertNotIn("private", str(self.inputs[-1]))
-                self.assertEqual([r["think"] for r in self.requests], [False, False, True, False, False])
+                self.assertEqual([r["think"] for r in self.requests], [True, False, False, True, True, False, True])
                 trace = diagnostics.snapshot()["last"]
                 self.assertEqual(len(trace["checks"]), 1)
                 self.assertEqual(trace["issue"], issue)
         self.process("Lorry, what does everyday life cost me?", *first_read("spending_overview"),
-                     select("finish"), final("9,600 RUB."), approval())
+                     *inspected(), final("9,600 RUB."), approval())
         self.assertTrue(self.requests[-2]["think"])
 
-    def test_second_limit_uses_checked_report(self):
+    def test_second_limit_withholds_unapproved_report(self):
         def limited():
             return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
-        decision = structured(json.loads(lookup("spending_overview", final_read=True)))
-        reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), limited(), limited())
-        self.assertEqual(len(self.requests), 4)
+        decision = final(lead("spending_overview"))
+        reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), limited(), limited())
+        self.assertEqual(len(self.requests), 6)
         self.assertNotIn("fragment", reply)
-        self.assertIn("9,600", reply)
+        self.assertNotIn("9,600", reply)
 
     def test_partial_category_is_distinct_from_household_total(self):
         reply = self.process("Lorry, how much does everyday life cost me?",
@@ -282,14 +274,14 @@ class Answers(unittest.TestCase):
         observation = next(iter(self.inputs[-1]["observations"].values()))
         self.assertIn("8,100.00", observation["category_detail"])
         self.assertEqual(observation["whole_month"]["essentials"], "9,600.00")
-        self.assertIn("9,600.00", reply)
-        self.assertIn("9,800.00", reply)
+        self.assertNotIn("9,600.00", reply)
+        self.assertNotIn("9,800.00", reply)
         self.assertNotIn("Private label", reply)
         self.assertNotIn("category_detail", reply)
 
     @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_repeated_read_can_finish_without_another_query(self):
-        result = self.process("Lorry, compare my expenses", *first_read("spending_overview"),
+        result = self.process("Lorry, compare my expenses", final(lookup("spending_overview")), structured({}),
                               select("spending_overview"), structured({}), final("Essential categories total 9,600 RUB."))
         self.assertIn("9,600", result)
         self.assertNotIn("format", self.requests[-1])
@@ -298,13 +290,13 @@ class Answers(unittest.TestCase):
 
     def test_unavailable_does_not_publish_transaction_rows_or_lose_followup(self):
         reply = self.process("Lorry, please explain these outgoings", *first_read("transactions"), TimeoutError())
-        self.assertIn("4 matching records", reply)
+        self.assertNotIn("4 matching records", reply)
         self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
         for value in ("Private label", "signed_total", "rows", "{", "main"):
             self.assertNotIn(value, reply)
         self.assertFalse(lorry.chat_history(self.db))
         self.process("Lorry, was that recurring?",
-                     response({"message": {"content": lookup("clarify", "Which payment?")}}))
+                     response({"message": {"content": lead(intent="clarify")}}))
         previous = self.inputs[0]["context"]["previous_incomplete_check"]
         self.assertIn("outgoings", previous["question"])
         self.assertEqual(previous["checks"], ["transactions"])
@@ -316,10 +308,9 @@ class Answers(unittest.TestCase):
                                       "message": {"content": "private partial"}}), "model_output_limit"),
                            (final('{"rows":[{"label":"private partial"}]}'), "unsafe_answer"),
                            (final("I saved private partial"), "unsafe_answer")]:
-            reply = self.process("Lorry, what are my housing expenses?", bad)
-            self.assertEqual(len(self.requests), 1)
-            self.assertNotIn("incomplete", reply)
-            self.assertIn("1,500.00", reply)
+            reply = self.process("Lorry, what are my housing expenses?", final(lead("category")),
+                                 *inspected(), bad, TimeoutError())
+            self.assertNotIn("1,500.00", reply)
             self.assertNotIn("Private label", reply)
             self.assertNotIn("private partial", reply)
             self.assertEqual(diagnostics.snapshot()["last"]["issue"], issue)

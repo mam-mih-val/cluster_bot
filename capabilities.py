@@ -348,6 +348,27 @@ def plan_tool(turn, con):
     turn.stops.add("propose_target")
 
 
+def reminder_tool(turn):
+    """Build a preview only. The owner must submit the literal /task command."""
+    def preview(day, clock, title):
+        if title.casefold() not in turn.question.casefold() or "/" in title:
+            return "No task created. What exact reminder text should I use?"
+        when = day + " " + clock
+        try:
+            due = secretary.stamp(when)
+            if due <= datetime.now(secretary.zone()).timestamp() or secretary.local(due) != when:
+                raise ValueError
+        except (ValueError, OverflowError):
+            return "No task created. Which future local date and time should I use?"
+        return f"Reminder draft. To create it, send\n/task {when} {title}"
+
+    turn.register("propose_task", "Draft a local reminder for confirmation. Copy its title from the request.",
+                  preview, day=dict(DAY, required=True),
+                  clock=dict(type="string", pattern=r"(?:[01]\d|2[0-3]):[0-5]\d", required=True),
+                  title=dict(type="string", maxLength=140, required=True))
+    turn.stops.add("propose_task")
+
+
 def collect_events(turn, reference):
     handles = []
     for event_id, title in reference.pop("event_titles", []):

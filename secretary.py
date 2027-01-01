@@ -571,9 +571,6 @@ def organizer(event_ids, question):
 
 
 def task_request(con, job, reference, question, ask):
-    if "organizer" in job:
-        reference["agenda"] = job["agenda"]
-        return organizer(job["agenda"], job["organizer"])
     words = job["prompt"].split()
     reply = handle(con, words, job["id"], ask, reference=reference)
     if words[0] == "/schedule" and len(words) >= 2 and reply.startswith("Choose a future time"):

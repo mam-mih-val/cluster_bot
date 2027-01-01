@@ -13,7 +13,7 @@ import production
 import relay
 import secretary
 import worker
-from test_delegation import finding, lookup, plan as investigation_plan, ruling
+from test_delegation import finding, scripted, lead, plan as investigation_plan, ruling
 
 
 FLO = "What’s the status of flo task?"
@@ -94,6 +94,7 @@ class AgentRequests(unittest.TestCase):
         self.chat.assert_not_called()
 
     def test_plain_flo_during_jane_chat(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         self.pending("Jane", "chat")
         self.assertEqual(self.ingest(FLO), (FLO, None))
@@ -101,19 +102,21 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(job["chat_hint"], "Jane")
         worker.process(job)
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         self.chat.assert_not_called()
 
     def test_paraphrases_and_true_followup(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         for text in [FLO, "How’s the FLO task going?", "Is my FLO task finished?",
                      "Any update on the FLO task?", "Is it done?", "/flo status"]:
             with self.subTest(text=text):
                 self.assertIn("demo/run42", self.process(text)["reply"])
         self.chat.assert_not_called()
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
 
-    def test_status_does_not_start_inference_when_queue_has_more_pages(self):
+    def test_status_plans_a_single_page_snapshot(self):
+        self.model.side_effect = scripted("jobs", answer="1 running, 9 pending on this page only. 12_1, Priority. More rows.")
         rows = ["12_1|RUNNING|02:15|cpu|None"] + [
             f"{i}|PENDING|00:00|cpu|Priority" for i in range(20, 30)]
         worker.cluster_read.return_value = "\n".join(rows)
@@ -123,35 +126,35 @@ class AgentRequests(unittest.TestCase):
             self.assertIn(part, reply)
         self.assertNotIn("29 ·", reply)
         self.assertNotIn("incomplete", reply)
-        self.model.assert_not_called()
-        self.assertFalse(worker.saved_investigation("Austin"))
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+        self.assertNotIn("active_investigation", worker.previous_read("Austin"))
 
-    def test_independent_status_is_direct_and_investigation_keeps_queue_on_limit(self):
+    def test_independent_status_is_planned_and_failure_never_preloads(self):
         worker.cluster_read.return_value = "42|PENDING|00:00|cpu|Priority"
+        self.model.side_effect = scripted("jobs", answer="1 pending")
         worker.process({"id": 1, "lease": "fake", "independent": True, "prompt": "Austin, how are my jobs?"})
         self.assertIn("1 pending", self.send.call_args.args[1]["reply"])
-        self.model.assert_not_called()
-        # The selector may still exhaust its generation limit during an investigation.
-        self.model.side_effect = ["", lookup("jobs"), "{}", ""]
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+        self.model.reset_mock()
+        worker.cluster_read.reset_mock()
+        self.model.side_effect = [""]
         reply = self.process("Austin, investigate the delay")["reply"]
-        self.assertIn("42 · PENDING", reply)
-        self.assertIn("Priority", reply)
-        self.assertNotIn("comparison", reply)
-        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal", "select", "bind", "select"])
-        self.assertFalse(self.model.call_args_list[1].kwargs["think"])
+        self.assertNotIn("Priority", reply)
+        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal"])
+        worker.cluster_read.assert_not_called()
 
     def test_all_jobs_reads_more_than_the_snapshot(self):
         worker.cluster_read.side_effect = [
             "\n".join(f"{i}|RUNNING|1:00|cpu|None" for i in range(1, 12)),
             "11|PENDING|0:00|cpu|Priority"]
         self.model.side_effect = [investigation_plan("Check the full queue", "jobs", pages=True),
-                                  '{"tool":"finish"}', finding("R1", "R2"),
+                                  '{}', finding("R1", "R2"),
                                   '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
                                   "10 running, 1 pending.", ruling("R1", "R2")]
         self.assertIn("1 pending", self.process("Austin, list all my jobs")["reply"])
         self.assertEqual([call.kwargs["page"] for call in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list],
-                         ["goal", "select", "assistant", "verify", "answer", "final"])
+                         ["goal", "bind", "assistant", "verify", "answer", "final"])
 
     def test_indirect_queue_request_routes_and_expands_without_a_phrase_match(self):
         worker.cluster_read.side_effect = [
@@ -159,16 +162,15 @@ class AgentRequests(unittest.TestCase):
             "110|PENDING|0:00|cpu|Priority"]
         self.model.side_effect = [
             '{"agent":"Austin"}',
-            '{"tool":"jobs","scope":{"intent":"lookup","months":[],"steps":'
-            '[{"source":"jobs","after":"none","all_pages":true}]},"final_read":true}',
-            "{}", '{"goals":["Read the whole queue"]}', finding("R1", "R2"),
+            investigation_plan("Read the whole queue", "jobs", pages=True), "{}",
+            finding("R1", "R2"),
             '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
             "100 through 110 are pending.", ruling("R1", "R2")]
         reply = self.process("Walk me through everything waiting to run from top to bottom.")["reply"]
         self.assertIn("110", reply)
         self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
-                         ["route", "select", "bind", "goal", "assistant", "verify", "answer", "final"])
+                         ["route", "goal", "bind", "assistant", "verify", "answer", "final"])
         self.chat.assert_not_called()
 
     def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):
@@ -182,25 +184,26 @@ class AgentRequests(unittest.TestCase):
                 db.execute("UPDATE chains SET detail=? WHERE run='older'", (stage + " · SSH timeout",))
             self.model.reset_mock()
             self.model.side_effect = [
-                investigation_plan("Identify failed stage", "flo_status"), '{"tool":"finish"}', finding(),
+                investigation_plan("Identify failed stage", "flo_status"), finding(),
                 '{"verdict":"complete","reason":"Stage recorded.","coverage":{"G1":["R1"]}}',
                 f"The {stage} step timed out.", ruling()]
             self.assertIn(stage, self.process(question)["reply"])
             selector = self.model.call_args_list[1].args[1]
-            self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["flo_status"])
+            self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["R1"])
             self.assertNotIn("current_flo", selector["context"])
             self.assertEqual(self.model.call_args_list[-2].args[1]["support"], {"G1": ["flo_status"]})
         worker.cluster_read.assert_not_called()
         self.model.reset_mock()
+        self.model.side_effect = scripted("flo_status")
         self.assertIn("No recorded", self.process("Austin, why did FLO demo/missing fail?")["reply"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
 
     def test_job_diagnosis_preserves_array_task(self):
         self.record_run()
         worker.cluster_read.return_value = "123_7|TIMEOUT|1:00|1:0"
         for text in ("Austin, why did job #123_7 fail?", "Why did it fail?"):
             self.model.reset_mock()
-            self.model.side_effect = ["", ""]
+            self.model.side_effect = scripted("job", arguments={"job": {"job_id": "123_7"}})
             reply = self.process(text)["reply"]
             self.assertIn("123_7", reply)
             self.assertNotIn("current_flo", self.model.call_args.args[1]["context"])
@@ -208,6 +211,7 @@ class AgentRequests(unittest.TestCase):
             worker.cluster_read.reset_mock()
 
     def test_plural_flo_jobs_preserves_explicit_targets(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         reply = self.process("Austin, what's the status of flo jobs?")["reply"]
         self.assertIn("demo/run42", reply)
@@ -215,10 +219,11 @@ class AgentRequests(unittest.TestCase):
         for text in ("Austin, status of flo jobs for demo/run99?",
                      "Austin, status of flo run called jobs?"):
             self.assertIn("No recorded FLO run matching", self.process(text)["reply"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         worker.cluster_read.assert_not_called()
 
     def test_no_automation_does_not_substitute_total_jobs(self):
+        self.model.side_effect = scripted("flo_status")
         self.assertIn("No automation recorded", self.process(FLO)["reply"])
         worker.cluster_read.assert_not_called()
 
@@ -229,6 +234,7 @@ class AgentRequests(unittest.TestCase):
         self.assertNotIn("demo/run42", self.process("Is it done?")["reply"])
 
     def test_explicit_run_must_match(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         for request in ("/flo demo run99 status", "Austin, is flo run99 done?",
                         "Is FLO run Zeta finished?", "How is FLO other/run42 going?"):
@@ -242,6 +248,7 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("other/run42", self.process("Is it done?")["reply"])
 
     def test_compound_request_executes_both_reads(self):
+        self.model.side_effect = scripted("flo_status", "quota")
         self.record_run()
         with patch.object(worker, "route_voice", wraps=worker.route_voice) as route:
             reply = self.process("Austin, show flo status and check my quota")["reply"]
@@ -249,7 +256,7 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("demo/run42", reply)
         self.assertIn("fake queue", reply)
         worker.cluster_read.assert_called_once_with("quota")
-        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"flo_status", "quota"})
+        self.assertEqual(set(self.model.call_args.args[1]["sources"].values()), {"flo_status", "quota"})
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','run99','{}','complete','done')")
         reply = self.process("Austin, check my quota and show FLO demo/run42 status")["reply"]
@@ -257,7 +264,7 @@ class AgentRequests(unittest.TestCase):
         self.assertNotIn("demo/run99", reply)
         with patch.object(worker, "flo_status") as read:
             reply = self.process("Austin, show FLO run42 status and show FLO run99 status")["reply"]
-            self.assertIn("Which FLO run", reply)
+            self.assertIn("Which project and FLO run", reply)
             read.assert_not_called()
 
     def test_team_is_known_to_all_agents(self):
@@ -271,7 +278,7 @@ class AgentRequests(unittest.TestCase):
         self.chat.assert_not_called()
 
     def test_failed_selection_distinct_from_unsupported(self):
-        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), (lookup("chat", "Hello"), "match")]:
+        for raw, expected in [("", "unavailable"), ("malformed", "invalid"), (lead(intent="chat"), "match")]:
             self.model.return_value = raw
             reply = self.process("Jane, am I free on Friday?")["reply"]
             self.assertIn(expected, reply)
@@ -285,12 +292,13 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(worker.route_voice("Jane, /schedule 3"), ("Jane", ""))
 
     def test_active_chat_cannot_take_other_agent_request(self):
+        self.model.side_effect = scripted("jobs")
         self.pending("Jane", "chat")
         self.ingest("Show my jobs")
         worker.process(asyncio.run(relay.poll("Bearer probe")))
         worker.cluster_read.assert_called_once_with("jobs", page=1)
         self.assertIn("fake queue", self.send.call_args.args[1]["reply"])
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
 
     def test_account_prompt_does_not_swallow_other_requests(self):
         with closing(relay.db()) as db:
@@ -326,20 +334,23 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(self.ingest("demo", reply_to_message=reply_ref)[0], "/build demo")
 
     def test_calendar_reference_is_scoped_and_expires(self):
+        self.model.side_effect = scripted("tomorrow", role="Jane")
         with patch.object(secretary, "meetings", return_value=[("e", None, "2030-01-02", "Orbit seminar")]):
             self.assertIn("Orbit seminar", self.process("Jane, show my calendar tomorrow")["reply"])
         self.assertFalse(worker.previous_read("Austin"))
+        self.assertIn("tomorrow", self.model.call_args.args[1]["sources"].values())
+        self.model.side_effect = scripted("organizer", role="Jane")
         with patch.object(secretary, "api", return_value={"organizer":{"displayName":"Sam"}}) as api:
             self.assertIn("Sam", self.process("Jane, who organized that?")["reply"])
             self.assertEqual(api.call_args.args[0], secretary.EVENTS + "/e")
             with patch.object(worker.time, "time", return_value=time.time()+1900):
                 self.assertIn("Which event", self.process("Jane, who organized that?")["reply"])
             self.assertEqual(api.call_count, 1)
-        self.model.assert_called_once()
-        self.assertIn("tomorrow", self.model.call_args.args[1]["observations"])
+        self.assertIn("organizer", self.model.call_args.args[1]["sources"].values())
         self.chat.assert_not_called()
 
     def test_missed_meeting_checks_elapsed_day(self):
+        self.model.side_effect = scripted("earlier", role="Jane")
         with patch.object(secretary.time, "time", return_value=43200), patch.object(
                 secretary, "meetings", return_value=[]) as meetings:
             response = self.process("Jane, did I miss any meetings today?")["reply"]
@@ -347,17 +358,16 @@ class AgentRequests(unittest.TestCase):
             meetings.assert_called_once_with(0, 43200)
 
     def test_short_mail_name_and_sender(self):
+        self.model.side_effect = scripted("mail_review", role="Jane")
         self.assertIn("Sam", secretary.preview({"text": "x" * 950 + " Sam sent a note."}, "Any emails about Sam?"))
         for text in ["Jane, any emails from Sam?", "Any emails from Sam?"]:
             with patch.object(secretary, "api", return_value={"messages":[]}) as mail:
                 self.assertIn("Sam", self.process(text)["reply"])
                 self.assertIn('from:"Sam"', mail.call_args.args[1]["q"])
-        self.assertEqual(self.model.call_count, 2)
-        self.assertIn("Sam", self.model.call_args.args[1]["observations"]["mail_review"])
+        self.assertIn("Sam", self.model.call_args.args[1]["observations"]["R1"])
 
     def test_model_mail_selection_preserves_filter(self):
-        self.model.side_effect = ['{"agent":"Jane"}', lookup("mail_review"),
-                                  '{"tool":"finish","summary":"Sam was mentioned."}', ruling()]
+        self.model.side_effect = scripted("mail_review", role="Jane")
         with patch.object(secretary, "review", return_value="results") as review:
             self.process("Was there an email concerning Sam?")
             self.assertIn("Sam", review.call_args.args[1])
@@ -392,6 +402,7 @@ class AgentRequests(unittest.TestCase):
             scan.assert_called_once()
 
     def test_check_monthly_payment(self):
+        self.model.side_effect = scripted("payments", role="Lorry")
         from datetime import date
         with closing(personal.database()) as db, db:
             db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
@@ -420,10 +431,10 @@ class AgentRequests(unittest.TestCase):
             self.assertNotIn("Combined budget", answer)
         with closing(personal.database()) as db:
             self.assertEqual(before, list(db.iterdump()))
-        self.model.assert_called_once()
-        self.assertIn("payments", self.model.call_args.args[1]["observations"])
+        self.assertIn("payments", self.model.call_args.args[1]["sources"].values())
 
     def test_payment_amount_and_date_ranking(self):
+        self.model.side_effect = scripted("payments", role="Lorry")
         from datetime import date
         with closing(personal.database()) as db, db:
             db.executemany("""INSERT INTO entries(id,day,currency,account,description,cents,category)
@@ -448,8 +459,7 @@ class AgentRequests(unittest.TestCase):
             explicit = self.process(prompt + " around the 25th")["reply"]
             self.assertIn("Day 25 ±3 days · specified", explicit)
             self.assertIn("#3 ·", explicit)
-        self.assertEqual(self.model.call_count, 2)
-        self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
+        self.assertNotIn("record_rent", self.model.call_args_list[0].args[1]["sources"])
 
     def test_due_date_boundaries(self):
         from datetime import date
@@ -471,6 +481,7 @@ class AgentRequests(unittest.TestCase):
             self.assertFalse(db.execute("SELECT * FROM needs").fetchall())
 
     def test_spending_keeps_month_and_merchant(self):
+        self.model.side_effect = scripted("spending", role="Lorry")
         self.seed()
         for text in ["Lorry, how much did I spend in 2020-01 USD?",
                      "What did I spend in January 2020 USD?", "Lorry, what did I spend in Jan 2020?"]:
@@ -480,9 +491,11 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("No matching", self.process("Lorry, what did I spend at XYZ in USD?")["reply"])
 
     def test_previous_month_and_job_references(self):
+        self.model.side_effect = scripted("spending", role="Lorry")
         self.seed()
         self.process("/month 2020-01 USD")
         self.assertIn("34.56", self.process("And February 2020?")["reply"])
+        self.model.side_effect = scripted("job", arguments={"job": {"job_id": "456"}})
         self.process("/job 456")
         self.process("Is it done?")
         worker.cluster_read.assert_called_with("job", "456")
@@ -490,6 +503,7 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual(worker.previous_read("Austin"), {})
 
     def test_independent_read_lease_during_slow_scan(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         self.ingest("Jane, check my inbox")
         self.ingest(FLO)
@@ -501,7 +515,7 @@ class AgentRequests(unittest.TestCase):
         worker.process({**read, "independent": True})
         self.assertIn("demo/run42", self.send.call_args.args[1]["reply"])
         self.assertFalse(worker.FILE.exists())
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
 
     def test_read_cannot_skip_queued_write(self):
         for text in ["/mail", "/schedule 1", "/jobs"]:
@@ -512,6 +526,7 @@ class AgentRequests(unittest.TestCase):
             asyncio.run(relay.poll_read("Bearer wrong"))
 
     def test_blocked_scan_does_not_delay_flo_in_worker_loop(self):
+        self.model.side_effect = scripted("flo_status")
         """Exercise the actual worker threads and relay endpoints with no network."""
         import threading
 
@@ -591,11 +606,13 @@ class AgentRequests(unittest.TestCase):
         self.chat.assert_not_called()
 
     def test_reads_without_an_agent_name(self):
+        self.model.side_effect = scripted("jobs", "quota")
         self.process("Show my jobs and check my quota")
         self.assertEqual([c.args[0] for c in worker.cluster_read.call_args_list], ["jobs", "quota"])
-        self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"jobs", "quota"})
+        self.assertEqual(set(self.model.call_args.args[1]["sources"].values()), {"jobs", "quota"})
 
     def test_sender_search_requests_only_metadata(self):
+        self.model.side_effect = scripted("mail_review", role="Jane")
         results = [{"messages":[{"id":"abc"}]}, {"payload":{"headers":[
             {"name":"Subject","value":"Project review"},{"name":"From","value":"Sam"}]}}]
         with patch.object(secretary, "api", side_effect=results) as api:
@@ -603,10 +620,10 @@ class AgentRequests(unittest.TestCase):
             self.assertIn("Project review", reply)
             self.assertEqual(api.call_args.args[1]["format"], "metadata")
             self.assertEqual(api.call_args.args[1]["metadataHeaders"], ["From","Subject"])
-        self.model.assert_called_once()
-        self.assertIn("Project review", self.model.call_args.args[1]["observations"]["mail_review"])
+        self.assertIn("Project review", self.model.call_args.args[1]["observations"]["R1"])
 
     def test_explicit_status_keeps_target_for_followup(self):
+        self.model.side_effect = scripted("flo_status")
         self.record_run()
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','older','{}','complete','finished')")

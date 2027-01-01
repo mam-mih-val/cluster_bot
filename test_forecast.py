@@ -95,7 +95,7 @@ class ForecastTests(unittest.TestCase):
         self.assertIn("#4 · “cloud”", self.cmd("/classify #1 utilities bill"))
         self.assertIn("Updated 2 charges", self.cmd("/classify #4 shopping flexible"))
         self.assertIn("No unclear", self.cmd("/recurring"))
-        self.assertEqual(worker.route_voice("Lorry, show spending IDs"), ("Lorry", "/classify"))
+        self.assertEqual(worker.route_voice("Lorry, show spending IDs"), ("Lorry", "show spending IDs"))
 
     def test_classification_help_without_recurring_charges(self):
         self.assertIn("No spending", self.cmd("/classify"))

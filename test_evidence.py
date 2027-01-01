@@ -13,7 +13,7 @@ import personal
 import production
 import reasoning
 import worker
-from test_delegation import finding, plan as investigation_plan, ruling
+from test_delegation import finding, scripted, plan as investigation_plan, ruling
 
 
 class InvestigationMemory(unittest.TestCase):
@@ -30,12 +30,12 @@ class InvestigationMemory(unittest.TestCase):
     def run_turn(self, uid, question, verdict="partial"):
         self.model.reset_mock()
         self.model.side_effect = [
-            investigation_plan("Explain delay", "jobs"), '{"tool":"jobs"}', '{"tool":"finish"}', finding(),
+            investigation_plan("Explain delay", "jobs"), '{}', finding(),
             json.dumps(dict(verdict=verdict, coverage={"G1": ["R1"] if verdict == "complete" else []},
                             reason="Missing accounting records." if verdict == "partial" else "Checked.")),
         ] + (["The queue was checked.", ruling()] if verdict == "complete" else [])
         worker.process(dict(id=uid, prompt=question, lease="test"))
-        self.assertEqual(self.model.call_count, 7 if verdict == "complete" else 5)
+        self.assertEqual(self.model.call_count, 6 if verdict == "complete" else 4)
         return self.model.call_args_list[0].args[1]
 
     def test_restart_and_fresh_evidence_on_follow_up(self):
@@ -52,7 +52,7 @@ class InvestigationMemory(unittest.TestCase):
         plan = self.run_turn(2, "What about the other jobs?", "complete")
         self.assertEqual(plan["context"]["investigation"], state)
         self.assertEqual(plan["observations"], {})
-        self.assertEqual(self.model.call_args_list[4].args[1]["observations"], {"R1": "fresh queue"})
+        self.assertEqual(self.model.call_args_list[3].args[1]["observations"], {"R1": "fresh queue"})
         for call in self.model.call_args_list[-2:]:
             saved = call.args[1]["context"]["investigation"]
             self.assertEqual(saved["request"], state["request"])
@@ -80,9 +80,9 @@ class InvestigationMemory(unittest.TestCase):
     def test_explicit_resume_survives_unrelated_read_without_polluting_new_task(self):
         self.run_turn(1, "Austin, investigate the delay")
         self.model.reset_mock()
-        self.model.side_effect = AssertionError("Queue snapshots must not call Ollama")
+        self.model.side_effect = scripted("jobs")
         worker.process(dict(id=2, prompt="Austin, show my jobs", lease="test"))
-        self.model.assert_not_called()
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         self.assertNotIn("active_investigation", worker.previous_read("Austin"))
         data = self.run_turn(3, "Austin, resume the investigation", "complete")
         self.assertEqual(data["context"]["investigation"]["request"], "investigate the delay")
@@ -92,12 +92,13 @@ class InvestigationMemory(unittest.TestCase):
             conversation.store(self.path, role, 1, {"investigation": {
                 "request": "Check my mail and propose changes", "required_sources": {"source": [forbidden]}}})
             self.model.reset_mock()
-            self.model.side_effect = [investigation_plan("Check source", "tasks" if role == "Jane" else "accounts"), '{"tool":"clarify","summary":"Which source?"}']
+            self.model.side_effect = [investigation_plan("Clarify", intent="clarify")]
             worker.process(dict(id=2, prompt=role + ", continue", lease="test"))
             data = self.model.call_args.args[1]
-            self.assertNotIn(forbidden, data["tools"])
+            self.assertNotIn(forbidden, data["sources"])
+            self.assertNotIn(forbidden, data["proposals"])
             self.assertIn("source", data["outstanding"])
-            self.assertNotIn("finish", self.model.call_args.args[2]["properties"]["tool"]["enum"])
+            self.assertNotIn("finish", self.model.call_args.args[2]["properties"]["scope"]["properties"]["intent"]["enum"])
 
 
 class Handoff(unittest.TestCase):

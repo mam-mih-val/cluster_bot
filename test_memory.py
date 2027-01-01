@@ -58,7 +58,7 @@ class Memory(unittest.TestCase):
         self.command(1, "/memory Austin on")
         self.send.return_value = {"accepted": False}
         self.command(2, "/memory Austin prefer terse")
-        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{"tool":"jobs","final_read":true}', finding(),
+        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{}', finding(),
                                   '{"verdict":"complete","reason":"Checked","coverage":{"G1":["R1"]}}',
                                   "Disk quota.", ruling()]
         with patch.object(worker, "cluster_read", return_value="Report"):
@@ -134,7 +134,7 @@ class Memory(unittest.TestCase):
     def test_memory_hints_never_become_evidence(self):
         self.command(1, "/memory Austin on")
         self.command(2, "/memory Austin prefer Use UTC")
-        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{"tool":"jobs","final_read":true}', finding(),
+        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{}', finding(),
                                   '{"verdict":"complete","reason":"Checked","coverage":{"G1":["R1"]}}',
                                   "Disk quota.", ruling()] * 2
         with patch.object(worker, "cluster_read", return_value="Evidence"):
@@ -145,7 +145,7 @@ class Memory(unittest.TestCase):
         self.assertNotIn("saved_memory", assistant)
         self.assertNotIn("saved_memory", audit)
         self.assertIn("Disk quota", str(goal["saved_memory"]))
-        self.assertIn("Disk quota", str(select["saved_memory"]))
+        self.assertNotIn("saved_memory", select)
         self.assertNotIn("saved_memory", verify)
         self.assertEqual(verify["observations"], {"R1": "Evidence"})
         self.assertEqual(answer["saved_memory"], {"owner_notes": ["Use UTC"]})

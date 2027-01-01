@@ -461,54 +461,40 @@ from Sam about invoices”, Jane applies the sender, unread and topic
 filters in Gmail before reading messages. If a sender restriction is
 ambiguous, she asks for clarification.
 
-A short list of exact commands and read shortcuts works without model
-routing. For “show my jobs and check my quota”, Austin reuses the two
-reads identified during routing. Only a complete set of up to three
-shortcuts for one specialist qualifies. The worker never treats a clause
-as a separate command. For other requests, it validates the local model’s
-structured selection or investigation plan as a `ReadPlan` before using
-it. The plan can choose only available tools and must cover required
-sources. The worker checks restricted arguments again before each read,
-including follow-ups from assistants.
+With the default settings, a named specialist receives the original
+question. For unaddressed requests, Ornith asks Ollama to choose a role.
+A question naming several personal data sources can go to a team. “Check
+my calendar and spending” and “check my calendar and my spending” both
+offer Jane and Lorry. The relay still recognizes some common questions to
+schedule work while a different specialist is busy.
 
-With delegation enabled, Jane plans a combined calendar and mail check
-before opening Gmail. Each source keeps its own filters. A reminder to
-check your inbox gives Jane no permission to open it. For Austin, a
-project/run pair or a run identifier can appear on either side of “FLO”.
-If a bare name cannot be matched to one saved run, specify the project
-and run with `/flo PROJECT RUN status`.
+The specialist's first model call combines the goals and the read plan.
+For example, “Austin, show my jobs and check my quota” can produce two
+assignments. The worker checks the entire plan before running either
+lookup. Conversation history, saved references and available currency
+codes can help with planning. They cannot establish the answer.
 
-Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
-sees its own recent exchanges, available tools, checked sources and outstanding
-work. It can choose several checks, inspect one result, then refine the next
-query. Exact requests can supply the first result immediately.
+A plan can contain up to six assignments. Each has an ID such as T1, a
+permitted source, and a focus. Two assistants can use the same source for
+different checks. Shell and Aldi can each have a transactions lookup.
+Each assistant binds inputs in a separate fast call using its own schema,
+the question and any required earlier result. Fixed reads need no binding
+call. The worker checks field types, literal restrictions, dates and
+pagination. Austin checks job IDs against the request, a previous job
+reference or a fresh record.
 
-For a complex read request the specialist first defines its goals and read
-plan. A simpler request can become an investigation when the first tool
-selection includes a comparison, a complete listing or multiple sources.
-The specialist reuses that plan. With delegation enabled a missing required
-plan triggers a correction before a selected read can run.
+Jane accepts “has Sam emailed me?” and “check my emails sent by Sam”
+as sender searches. For “check my inbox only if my calendar is clear
+tomorrow”, the plan must put the calendar first. Gmail requires a
+successful, complete, empty result for tomorrow in the worker's local
+time zone. An unavailable calendar, unknown filter or unsupported
+condition keeps Gmail closed. For “remind me to call Sam tomorrow at
+09:00”, Jane can draft a local reminder. Send the displayed `/task`
+command to create it.
 
-A plan can name up to six distinct sources, require all pages, specify
-comparison months and identify prerequisites. For example, Austin can
-check recent runs before looking up a particular job. The selector gets
-one ready assignment at a time while the plan has unfinished sources.
-When several tools are available, the selector chooses a source and
-scope from short descriptions. It cannot supply arguments in that decision.
-For a tool with inputs, a separate fast `bind` call receives only that
-tool's field definitions, the request, context and usable observations.
-For a single available tool, selection and binding share one call.
-Fixed reads need no generated arguments. The worker validates field types,
-calendar dates, and date order. Austin checks proposed job IDs against the
-request, previous job reference and fresh records. Dependent tools stay
-blocked until their prerequisites succeed. The plan cannot grant Gmail access,
-change the specialist, propose a draft or authorize a write.
-
-The worker allows four reads for ordinary requests, six for comparisons and multi-source
-checks, and ten for investigations such as diagnosing a failure. Initial
-reads and extra pages count against these budgets. During read-only review,
-a new required month with more months outstanding or a validated next page
-in an exhaustive listing can extend the budget one read at a time up to 12.
+The default read budget is six, increasing to ten for investigations.
+Each page counts. During review, progress on required months or pages
+can extend the budget one read at a time up to 12.
 An error or a request for missing inputs does not satisfy a required check. For monthly comparisons,
 Lorry tracks planned periods, English and Russian month names, YYYY-MM
 dates and explicit currencies. For example, comparing January and February
@@ -523,12 +509,10 @@ Lorry checks that account amounts add up to the category totals and that the
 quoted accounts are present. A zero means no matching imported spending.
 The statements themselves may be incomplete.
 
-The worker can return one invalid read decision for correction. If a tool was selected with
-invalid arguments, the retry shows only that tool's fields and allows
-a clarification. When the model marks a lookup as the last one needed,
-the worker checks for outstanding requirements and failures. With supervision,
-a successful final lookup can go straight to independent review. Simple
-lookups can go directly to the answer step.
+The worker permits one correction to a rejected scope or binding. A
+binding retry exposes only the assigned tool's fields. A missing input
+can prompt a focused question, such as which merchant to check. No
+proposed read, draft or clarification can authorize a write.
 
 For explicit requests such as “list all my jobs”, the worker follows
 consecutive pages of a structured result with the same filters. Each page
@@ -545,10 +529,9 @@ every change. Context and reply size can further limit long listings.
 
 #### Assistants and final approval
 
-Complex read-only requests use the same local model in separate calls.
-Each assistant checks one source. The worker validates the lead's plan
-and executes all reads. A simple plan that grows to a second read also
-requires review, even when the selector marks that read as final.
+Read-only questions use the same local model in separate calls.
+The worker assigns checks before fetching records. A one-source
+lookup goes through the same review as a comparison.
 
 | Lead | Examples of separate assignments |
 | --- | --- |
@@ -556,18 +539,17 @@ requires review, even when the selector marks that read as final.
 | Jane | Identify requests in email, check task deadlines, compare calendar times |
 | Lorry | Check imported transactions, compare monthly spending, reconcile possible payments |
 
-1. The lead defines up to five goals and optionally up to three possible
-   causes in the `goal` call. Only the owner's request and role context
-   inform the goals. The planner can see which tools have already run.
-2. Each `assistant` call sees the question, limited context for follow-ups
-   and the observations from one tool. Pages and months for that tool stay
-   together. It returns a short finding, uncertainty and citations for
-   every read. It cannot see other reports or conversation history.
+1. The lead defines up to five goals, the intent, assignments and up to
+   three possible causes in the `goal` call.
+2. Each `assistant` call sees the question, its assigned focus, limited
+   context and its own observations. Pages stay with their assignment.
+   The assistant supplies a short finding, uncertainty and citations.
+   Other reports and private chat history stay outside this call.
    An assistant can request a next page with unchanged filters or details
    for a Slurm job ID present in both the question and the records. The
    worker offers fixed choices and allows up to two such follow-up reads
-   per specialist turn within the existing read budget. Assistants cannot
-   supply arguments, run commands or change data.
+   per specialist turn within the existing read budget. These follow-ups use fixed options. Assistants
+   cannot run commands or change data.
 3. The lead judges the reports against the original observations in
    `verify`. Each goal needs support. Citations must cover every checked
    source, requested month and currency pair, and required page. For proposed causes the
@@ -603,8 +585,7 @@ A local consistency check and final approval are recorded separately.
 Joint answers require approval of each specialist's contribution.
 
 A rejected draft stays private. When a check fails, the worker can ask for
-clarification, return a limited source report or mark the investigation
-incomplete. Missing pages, inconsistent ledger totals, unreviewed mail and
+clarification or mark the investigation incomplete. Missing pages, inconsistent ledger totals, unreviewed mail and
 clipped evidence cannot establish a verified answer. The same model can
 repeat errors across calls. A separate review adds a check, with no
 guarantee of correctness.
@@ -615,12 +596,11 @@ the configured host can select a log. The model receives a fixed diagnostic
 hint, status and scope. Raw log text and arbitrary paths stay outside
 inference. Other job queries still depend on Slurm and recorded run data.
 
-An ordinary lookup skips assistant assignments. With supervision and
-delegation enabled, a model-written answer about retrieved records still
-needs a separate `final` call. The verifier checks the exact answer against
-the original question and fresh evidence. A rejected draft stays private.
-Direct status reports, command receipts and general chat skip this check.
-Assistants and the short lookup verifier work with thinking off. The [specialist token budgets](#specialist-token-budgets)
+Exact slash commands and worker-generated receipts stay deterministic.
+Use `/jobs` or `/flo status` for a quick status without Ollama. A named
+plain-English lookup typically takes five model calls, plus one for
+binding if it needs inputs. The analyst and binder use thinking off.
+The [specialist token budgets](#specialist-token-budgets)
 allow more space for analysis on larger windows. Check `/health jane` in
 split mode for timings, verdicts and reductions in output limits.
 Set `AGENT_DELEGATION=false` for the previous goal and evidence review,
@@ -629,12 +609,10 @@ worker or specialist services after changing the environment.
 
 #### Specialist replies
 
-When a single category, spending or plan query already resolves the whole
-request, Lorry skips selection. The `brief` call sees the question and
-the report, with no tool menu or old dialogue. It uses up to 256 tokens
-with thinking off, a 30-second socket timeout and a 30-second stream
-deadline. If this call fails, Lorry returns the worker's report. Otherwise
-the default `final` review adds one model call before delivery.
+Lorry offers fixed queries for fully specified spending and plan requests.
+The lead must still select the read and get approval for the reply. If
+planning fails, the worker withholds the answer. There is no free-form
+budget advice fallback.
 A category report compares the current month with up to six prior recorded
 months. If spending is unusually low, it can flag a larger charge seen in
 at least two prior months and a possible match within 10% elsewhere in
@@ -670,16 +648,11 @@ uses the configured preference again. A repeated stage in `/health` with
 `model_thinking_limit`, `model_timeout` or `model_output_limit` can indicate
 this recovery even when the final answer succeeded.
 
-Ordinary tool selection uses up to 512 tokens with thinking disabled.
-When reviewing complex requests, the selector uses the specialist thinking
-setting and up to 2,048 tokens capped by AGENT_MAX_TOKENS. For
-the final explanation, the selector can hand off to a separate plain-text
-call with thinking enabled. That call has no tool controls or command parser.
-The worker reads its stream privately and sends the completed reply to
-Telegram. A failed analysis can show a short report from checked sources.
-Structured transaction pages stay out of fallback messages. A repeat
-lookup of page 1 with the same filters counts as the original read even
-if the selector left the page number out on one call. With history
+The lead uses the specialist thinking setting. The worker reads the
+model stream privately and sends the approved draft to Telegram. A
+timeout leaves unapproved answers and transaction rows private. A repeat
+lookup of page 1 with the same filters counts as the original read.
+With history
 enabled, the specialist keeps an incomplete question and the names of its
 checks in short-lived context for follow-ups. It rechecks the source for facts.
 
@@ -794,11 +767,10 @@ model decisions and run without Ollama.
 | Lorry (`/lorry`) | A meticulous accountant who calls out overspending | “Lorry, show my spending for 2026-12 USD” |
 | Jane (`/jane`) | A cheerful secretary who helps you plan a busy day | “Jane, show my tasks” or “Jane, what’s on my calendar?” |
 
-“Austin, how are my jobs?” reads the first Slurm page directly without
-calling Ollama. Counts describe up to ten visible rows, and array tasks
-may share a row. Use `/jobs count` for the full running task count.
-“Austin, what’s the status of FLO jobs?” checks the focused FLO run
-directly. For a run literally named `jobs`, use `/flo PROJECT jobs status`.
+“Austin, how are my jobs?” can use a first-page snapshot. Counts describe
+up to ten visible rows and array tasks may share a row. Use `/jobs count`
+for the full running task count. For a run literally named `jobs`, use
+`/flo PROJECT jobs status`.
 
 For a diagnosis, try “Austin, why did FLO ncx-flo/run42 fail?” or
 “Austin, why did job 123_7 fail?” Austin checks the run checkpoint or
@@ -808,11 +780,11 @@ explicit historical target. Diagnosis is read-only.
 
 Ask “Oi Austin, what’s the progress?” or send `/flo status` for the active
 production run or recent results. During array jobs, Austin checks Slurm
-accounting and marks tasks without records as unreported. “Austin, what’s
-new?” also shows the total number of running tasks. Use `/jobs` for individual
+accounting and marks tasks without records as unreported. Ask for the running task
+count to include it in a status check. Use `/jobs` for individual
 rows. You can ask “What’s the status of flo task?” or “Where’s the report?”
 without repeating the run name for an active automation. “How’s the FLO
-task going?” and “Is FLO run42 done?” also work without Ollama. A specific
+task going?” and “Is FLO run42 done?” use the same planning flow. A specific
 run must match a recorded run. If several projects use the same name,
 send `/flo PROJECT RUN status`. For a separately submitted job, use `/jobs ID`.
 
@@ -822,8 +794,7 @@ name, Austin can suggest the matching project. Check the name in the preview
 before approving.
 
 Austin also recognizes “what failed” and “show my projects”. Jane recognizes
-“show my agenda” and “check my mail”. These shortcuts use the same checks
-and approvals as the corresponding commands. The agent name appears on
+“show my agenda” and “check my mail”. The agent name appears on
 replies and alerts. The worker formats financial totals, reminders and
 approval previews directly.
 
@@ -1314,7 +1285,7 @@ in place of that category’s historical estimate. Plans never create charges.
 “Oi, Lorry, what’s the budget for January?” reads the saved plan and
 limits for that month. If the ledger has several currencies, each has a
 separate report. “Okay, please plan 45000 as a housing for January”
-produces a one-month draft. Both examples work without a model call.
+produces a one-month draft.
 If several currencies are available, Lorry asks which to use. With history
 enabled, reply with a listed currency code within 30 minutes to complete
 the preview. Sending a currency alone does not save this draft.

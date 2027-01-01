@@ -15,7 +15,7 @@ import worker
 from test_delegation import finding, judge, plan, ruling
 
 
-QUESTION = "Investigate whether Sam confirmed the session in my email."
+QUESTION = "Investigate my email about the session."
 
 
 class JaneMail(unittest.TestCase):
@@ -75,7 +75,7 @@ class JaneMail(unittest.TestCase):
 
     def test_contradictory_title_and_approving_reviewer_cannot_confirm_cancellation(self):
         turn = self.turn()
-        answers = [self.extraction(), plan("Identify meeting status", "mail_review"), '{"tool":"finish"}',
+        answers = [plan("Identify meeting status", "mail_review"), self.extraction(),
                    finding(), judge(), "Meeting confirmed.", "Meeting confirmed.", ruling()]
         with patch.object(worker, "personal_model", side_effect=answers):
             text, status = worker.run_specialist(turn, think=False)
@@ -92,7 +92,7 @@ class JaneMail(unittest.TestCase):
 
     def test_filtered_excerpts_reach_verifier_but_not_local_history(self):
         self.msg["text"] += " Code 415993. See https://private.example and sam@example.test."
-        answers = [self.extraction(), plan("Check session", "mail_review"), '{"tool":"finish"}',
+        answers = [plan("Check session", "mail_review"), self.extraction(),
                    finding(), judge(), "Sam's session was cancelled.", ruling()]
         with patch.object(worker, "personal_model", side_effect=answers) as model:
             worker.process(dict(id=5, prompt="Jane, " + QUESTION, lease="fixture"))

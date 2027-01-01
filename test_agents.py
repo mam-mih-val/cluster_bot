@@ -141,11 +141,16 @@ class Split(unittest.TestCase):
                     payload = json.loads(body)
                     properties = payload.get("format", {}).get("properties", {})
                     if "goals" in properties:
-                        role = json.loads(payload["messages"][1]["content"])["specialist"]
-                        source = "tasks" if role == "Jane" else "accounts"
+                        data = json.loads(payload["messages"][1]["content"])
+                        turns.append(data)
+                        role = data["specialist"]
+                        source = ("tasks" if role == "Jane" else "accounts" if data["context"].get("consultation")
+                                  else "category" if "category" in data["sources"] else "rent_history")
                         answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"],
                                       scope=dict(intent="lookup", steps=[dict(source=source, after="none",
                                                                               all_pages=False)], months=[]))
+                    if "page" in properties:
+                        answer = {}
                     if "finding" in properties:
                         answer = dict(finding="Checked.", uncertainty="", citations=["R1"])
                     if "ruling" in properties:
@@ -181,8 +186,9 @@ class Split(unittest.TestCase):
                     content = json.dumps(answer)
                     if payload.get("stream") and not payload.get("format"):
                         data = json.loads(payload["messages"][1]["content"])
-                        content = ("Checked my source." if data.get("goals")
-                                   else data["observations"]["category"])
+                        turns.append(data)
+                        content = data["observations"].get("category", "No matching debit in the imported months."
+                                                          if "rent_history" in data["observations"] else "Checked my source.")
                     raw = json.dumps({"message": {"content": content}, "done": True}).encode()
                 else:
                     result = client.post(self.path, json=json.loads(body))
@@ -259,7 +265,7 @@ class Split(unittest.TestCase):
         self.assertNotIn("Lorry", turns[-2]["observations"])
         for turn in turns:
             if turn["context"].get("consultation"):
-                self.assertNotIn("propose_target", turn["tools"])
+                self.assertNotIn("propose_target", turn.get("proposals", {}))
         with closing(sqlite3.connect(self.root / "agents/lorry.db")) as db:
             self.assertEqual(db.execute("SELECT category,cents,recurring FROM spending_plans").fetchall(),
                              [("housing", 3400000, 1)])

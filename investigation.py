@@ -14,7 +14,7 @@ MERCHANT = re.compile(r'\bat (?:"([^"]+)"|([\w.&+-]+)(?= (?:each|every|per|by|an
 
 
 def categories(text):
-    return list(dict.fromkeys(lorry.CATEGORY_ALIASES.get(k, k) for k in CATEGORY.findall(text.casefold())))
+    return list(dict.fromkeys(lorry.CATEGORY_ALIASES.get(k, k) for k in CATEGORY.findall(routing.unquoted(text).casefold())))
 
 
 def comparison_months(question, *, include_single=False):
@@ -72,12 +72,6 @@ def constraints(question, purchase=None):
         if len(units) == 1 and "month" not in result and not re.search(r"\b(?:average|typical|budget|target|limit|plan)\b", q):
             result["group_by"] = units.pop()
     return result
-
-
-def requested(text):
-    return (re.search(r"\b(?:investigate|audit|why|unusual|suspiciously|unexpectedly|too (?:low|high)|"
-                      r"doesn't add up|missing payments?)\b", text, re.I)
-            and (categories(text) or re.search(r"\b(?:expenses?|spending|budget|charges?|payments?|forecast)\b", text, re.I)))
 
 
 def trace(con, currency, category, now):
