@@ -2,6 +2,7 @@
 
 import json
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import os
 import re
 import shlex
@@ -27,6 +28,7 @@ import investigation
 import reasoning
 import capabilities as tools
 import conversation
+import delegation
 import teamwork
 import evidence
 import secretary
@@ -65,6 +67,9 @@ LIMIT = max(0, int(os.getenv("HISTORY_MESSAGES", "10")) // 2)
 AUSTIN_THINKING = os.getenv("AUSTIN_THINKING", "true").lower() == "true"
 PERSONAL_THINKING = os.getenv("PERSONAL_THINKING", "true").lower() == "true"
 AGENT_SUPERVISION = os.getenv("AGENT_SUPERVISION", "true").lower() == "true"
+AGENT_DELEGATION = os.getenv("AGENT_DELEGATION", "true").lower() == "true"
+AGENT_MAX_CALLS = max(1, int(os.getenv("AGENT_MAX_CALLS", "32")))
+SERIAL_INFERENCE = os.getenv("SERIAL_INFERENCE", "true").lower() == "true"
 AGENT_CONTEXT_SIZE = int(os.getenv("AGENT_CONTEXT_SIZE", "16384"))
 AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "3072"))
 TEAM_PARALLEL = os.getenv("TEAM_PARALLEL", "true").lower() == "true"
@@ -205,8 +210,8 @@ def cluster_read(key, job_id=None, *, page=None):
     if page is not None:
         if type(page) is not int or not 1 <= page <= 1000 or key not in {"jobs", "failed", "history"}:
             raise ValueError("Invalid Slurm page")
-        first = (page-1)*tools.SIZE + 1
-        last = first + tools.SIZE
+        first, size = tools.queue_window(page)
+        last = first + size
     command = REMOTE[key][1]
     if key == "job":
         if not isinstance(job_id, str) or not re.fullmatch(JOB_ID, job_id):
@@ -222,7 +227,7 @@ def cluster_read(key, job_id=None, *, page=None):
 
     def run(query):
         remote = "bash -o pipefail -c " + shlex.quote(
-            "LC_ALL=C " + query + f" | cut -c1-180 | sed -n '{first},{last}p'"
+            "LC_ALL=C " + query + f" | cut -c1-181 | sed -n '{first},{last}p'"
         )
         return subprocess.run(
             [*ssh, HOST, remote],
@@ -284,10 +289,11 @@ def cluster_read(key, job_id=None, *, page=None):
             return reasoning.Unavailable("quota -s returned no data. Your storage limit is unknown. Check the site's quota command.")
         return f"No records returned for /{key}."
     header = HEADERS.get(key, REMOTE[key][0])
-    text = "\n".join([header, *lines[:30]])
-    return text[:3800] + (
-        "\n[truncated]" if len(lines) > 30 or len(text) > 3800 else ""
-    )
+    # Request one extra character so clipped evidence never looks complete.
+    clipped = any(len(line) > 180 for line in lines)
+    text = "\n".join([header, *(line[:180] for line in lines[:30])])
+    limit = 3900 if page is not None else 3800
+    return text[:limit] + ("\n[truncated]" if clipped or len(lines) > 30 or len(text) > limit else "")
 
 
 TOOLS = {fn.__name__: fn for fn in SHORTCUTS.values()}
@@ -468,7 +474,7 @@ def command(prompt, data):
             f"{MODEL} · {status} · thinking {data['think']} · keep alive {KEEP}\n"
             + " · ".join(f"{k}={v}" for k, v in OPTIONS.items())
             + f"\nSpecialists · context {AGENT_CONTEXT_SIZE} · answer limit {AGENT_MAX_TOKENS}"
-            + f" · supervision {AGENT_SUPERVISION}"
+            + f" · supervision {AGENT_SUPERVISION} · delegation {AGENT_SUPERVISION and AGENT_DELEGATION}"
             + f" · thinking Austin {AUSTIN_THINKING}, Jane/Lorry {PERSONAL_THINKING}"
         )
 
@@ -530,6 +536,8 @@ def route_voice(prompt):
         return direct
 
     if voice in (None, "Austin"):
+        if production.build_diagnosis_target(prompt):
+            return "Austin", prompt
         if re.fullmatch(
                 r"(?:(?:can|could|would) you )?(?:please )?"
                 r"(?:re-?merge|merger?(?: (?:the )?(?:fill|calibration)(?: files)?)? (?:again|one more time))"
@@ -585,7 +593,7 @@ def route_voice(prompt):
         if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
             return voice, "/jobs"
 
-    if voice in (None, "Jane") and not routing.NEGATIVE.search(phrase):
+    if voice in (None, "Jane") and not routing.denied(phrase, private=True):
         if re.fullmatch(r"(?:did i miss (?:any |my )?(?:meetings?|appointments?)|"
                         r"what (?:meetings?|appointments?) did i miss) today", phrase):
             return "Jane", "/agenda earlier"
@@ -598,12 +606,14 @@ def route_voice(prompt):
                         r"(?:from|about|regarding|by|with) .+", phrase):
             return "Jane", "/mail " + prompt
 
+    if not voice and routing.russian_mail_request(phrase):
+        return "Jane", "/mail " + prompt
     if voice == "Jane" or (not voice and re.fullmatch(
             r"(?:did i miss anything in (?:my )?(?:gmail|inbox|emails?)|any (?:new |unread )?emails?(?: about .+)?)", phrase)):
-        if re.search(r"\b(?:don't|do not|never|avoid|stop|without)\b", phrase):
+        if routing.denied(phrase, private=True):
             return voice, prompt
-        if re.search(r"\b(?:miss(?:ed|ing)? anything|e-?mails?|mail(?:box)?|inbox|gmail|unread|correspondence|"
-                     r"replied|replies|пропустил[аи]?|почт\w*|писем|письм\w*)\b", phrase):
+        if routing.mail_allowed(phrase) or re.search(
+                r"\b(?:miss(?:ed|ing)? anything|unread|replied|replies|пропустил[аи]?)\b", phrase):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
@@ -727,32 +737,35 @@ def messages(prompt, pairs, voice=None):
 
 
 INFERENCE_GATE = None
+LOCAL_SLOT = threading.Lock()
+calls_left = ContextVar("calls_left", default=None)
 
 
 @contextmanager
 def foreground_model():
-    """Let classification yield between batches to active interactive calls."""
-    if INFERENCE_GATE is None:
+    """Serialize Ollama calls across threads or split worker processes, never tool I/O."""
+    if not SERIAL_INFERENCE:
         yield
+        return
+    if INFERENCE_GATE is None:
+        while not LOCAL_SLOT.acquire(timeout=min(.1, reasoning.seconds_left())):
+            pass
+        try:
+            reasoning.seconds_left()
+            yield
+        finally:
+            LOCAL_SLOT.release()
         return
     import fcntl
     with INFERENCE_GATE.open("a") as gate:
-        fcntl.flock(gate, fcntl.LOCK_SH)
-        yield
-
-
-def yield_to_foreground():
-    if INFERENCE_GATE is None:
-        return
-    import fcntl
-    with INFERENCE_GATE.open("a") as gate:
-        deadline = time.monotonic() + 15
-        while time.monotonic() < deadline:
+        while True:
+            reasoning.seconds_left()
             try:
                 fcntl.flock(gate, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except BlockingIOError:
-                time.sleep(.1)
+                time.sleep(.05)
+        yield
 
 
 @foreground_model()
@@ -954,23 +967,27 @@ def run_specialist(turn, *, think, recalled=None):
         return turn.run(ask, think=think)
     end = reasoning.time.monotonic() + AGENT_TURN_SECONDS
     token = reasoning.deadline.set(min(end, reasoning.deadline.get() or end))
+    budget = calls_left.set(AGENT_MAX_CALLS)
     try:
         return turn.run(ask, think=think)
     except reasoning.BudgetExpired:
-        diagnostics.issue("investigation_deadline")
+        exhausted = calls_left.get() == 0 and reasoning.deadline.get() > reasoning.time.monotonic()
+        diagnostics.issue("investigation_call_limit" if exhausted else "investigation_deadline")
         result, status = turn.incomplete("partial", allow_reads=False)
-        return ("Time limit reached. " + result).strip(), status
+        return (("Model call limit reached. " if exhausted else "Time limit reached. ") + result).strip(), status
     finally:
+        calls_left.reset(budget)
         reasoning.deadline.reset(token)
 
 
 def personal_model(system, data, structured, *, think=None, strict=False, stage=None):
-    if strict:
-        yield_to_foreground()
-        with diagnostics.inference():
-            return model_request(system, data, structured, think=think, strict=True, stage=stage)
+    left = calls_left.get()
+    if left is not None:
+        if left <= 0:
+            raise reasoning.BudgetExpired
+        calls_left.set(left - 1)
     with foreground_model(), diagnostics.inference(stage):
-        return model_request(system, data, structured, think=think, stage=stage)
+        return model_request(system, data, structured, think=think, strict=strict, stage=stage)
 
 
 def model_request(system, data, structured, *, think=None, strict=False, stage=None):
@@ -986,21 +1003,26 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
     if not re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", URL):
         return failure("Lorry requires a local model and loopback Ollama URL.")
     think = PERSONAL_THINKING if think is None else think
-    options = {"temperature": 0, "num_predict": 3072 if think else 1024 if isinstance(structured, dict) else 512}
+    default_limit = 3072 if think else 1024 if isinstance(structured, dict) else 512
+    options = {"temperature": 0, "num_ctx": AGENT_CONTEXT_SIZE, "num_predict": min(default_limit, AGENT_MAX_TOKENS)}
     if stage == "route":
-        options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=128)
+        options["num_predict"] = min(128, AGENT_MAX_TOKENS)
     elif stage:
         limit = {"select": min(2048 if think else 512, AGENT_MAX_TOKENS),
                  "goal": min(1536 if think else 512, AGENT_MAX_TOKENS),
+                 "assistant": min(512, AGENT_MAX_TOKENS),
+                 "final": min(1536 if think else 512, AGENT_MAX_TOKENS),
                  "verify": min(2048 if think else 768, AGENT_MAX_TOKENS),
                  "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
-        options.update(num_ctx=AGENT_CONTEXT_SIZE, num_predict=limit)
+        options["num_predict"] = limit
         original = data
         data = reasoning.compact(system, data, AGENT_CONTEXT_SIZE - limit)
-        if data is None or (stage == "team" and data["observations"] != original["observations"]):
+        if data is None or (stage in ("team", "final", "assistant") and data["observations"] != original["observations"]):
             return failure("Specialist input too large.", "model_context_limit")
+    if stage in (None, "route") and not reasoning.fits(system, data, AGENT_CONTEXT_SIZE - options["num_predict"]):
+        return failure("Specialist input too large.", "model_context_limit")
     # Stream privately so long thinking phases don't hit the old 90s whole-response timeout.
-    stream = stage in ("answer", "brief") or (stage in ("select", "goal", "verify") and think)
+    stream = stage in ("answer", "brief") or (stage in ("select", "goal", "verify", "final") and think)
     thinking_since = None
     chunks = []
     payload = {"model": MODEL, "stream": stream, "think": think, "options": options,
@@ -1048,10 +1070,9 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
             else:
                 event = json.load(response)
                 result = event["message"]["content"]
-        if stage:
-            diagnostics.generation(stage, event, AGENT_CONTEXT_SIZE)
+        diagnostics.generation(stage or "helper", event, AGENT_CONTEXT_SIZE)
         if event.get("done_reason") == "length":
-            if think and stage in ("goal", "select", "verify", "answer"):
+            if think and stage in ("goal", "select", "verify", "answer", "final"):
                 diagnostics.issue("model_output_limit")
                 raise ThinkingLimit
             return failure("Ollama reached its output limit.", "model_output_limit")
@@ -1176,9 +1197,9 @@ def specialist_history(voice, con):
         pairs = load().get("chats", {}).get(voice, [])
     # Fit recent dialogue in a bounded budget. Task state and IDs are kept
     # separately so a long exchange cannot evict a pending clarification.
-    recent, budget = [], 4000
+    recent, budget = [], min(8000, max(2000, (AGENT_CONTEXT_SIZE - AGENT_MAX_TOKENS) // 2))
     for question, answer in reversed(pairs):
-        pair = [reasoning.excerpt(question, 500), reasoning.excerpt(answer, 700)]
+        pair = [reasoning.excerpt(question, 800), reasoning.excerpt(answer, 1200)]
         cost = sum(map(len, pair))
         if cost > budget:
             break
@@ -1196,7 +1217,7 @@ def save_turn(voice, turn, reply):
     elif LIMIT:
         data = load()
         history = data["chats"].get(voice, [])
-        data["chats"][voice] = (history + [[question, summary[:1200]]])[-LIMIT:]
+        data["chats"][voice] = (history + [[question, reasoning.excerpt(summary, 1200)]])[-LIMIT:]
         save_chat({"chats": data["chats"]}, voice)
 
 
@@ -1215,9 +1236,32 @@ def austin_tools(turn, targets, reference):
             return read_tool(SHORTCUTS[cmd].__name__)
         return cluster_read(cmd[1:])
 
+    boundaries = {}
+
     def listing(key, page=1):
         report = cluster_read(key, page=page)
-        return tools.queue_page(report, page)
+        if isinstance(report, reasoning.Unavailable):
+            return report
+        return tools.queue_page(report, page, boundaries.setdefault(key, {}))
+
+    project = production.build_diagnosis_target(turn.question)
+    if project:
+        def build_log():
+            if not HOST or AUTH not in ("key", "password"):
+                return reasoning.Unavailable("Build log lookup requires configured cluster access.")
+            try:
+                return production.build_evidence(project, [*ssh_args(), HOST])
+            except (production.PreflightError, sqlite3.Error, OSError):
+                return reasoning.Unavailable("No verified build log for this project. Check /projects and /buildlog.")
+
+        # This lookup is about one recorded build. Unrelated jobs and active
+        # pipeline checkpoints cannot establish its cause.
+        turn.tools["build_log"] = ("Inspect the last recorded build for the requested project", build_log)
+        turn.tools["quota"] = (REMOTE["quota"][0], lambda: cluster_read("quota"))
+        turn.requirements["recorded build"] = {"build_log"}
+        turn.initial = ["build_log"]
+        turn.enable_review()
+        return
 
     # An explicit historical target must not compete with an unrelated active run.
     if "flo_status" not in targets or not routing.flo_targets(targets["flo_status"]):
@@ -1237,8 +1281,15 @@ def austin_tools(turn, targets, reference):
 
 
 def jane_tools(turn, con, job_id, reference):
+    mail = routing.mail_allowed(turn.question)
+    calendar = re.search(rf"\b(?:calendar|agenda|my schedule|meetings?|appointments?|free slot|{routing.RU_CALENDAR})\b",
+                         turn.question, re.I)
+    tasks = re.search(rf"\b(?:(?:my|and|with|open|list|check) tasks|my deadlines|to-do list|{routing.RU_TASKS})\b",
+                      turn.question, re.I)
+
     def read(args):
-        result = secretary.handle(con, args, job_id, personal_model, reference=reference)
+        result = secretary.handle(con, args, job_id, personal_model, reference=reference,
+                                  structured_tasks=True)
         if args[0] == "/agenda":
             tools.collect_events(turn, reference)
         return result
@@ -1249,7 +1300,7 @@ def jane_tools(turn, con, job_id, reference):
                   start=tools.DAY, end=tools.DAY, page=tools.PAGE)
     for key, (cmd, description) in AGENT_READS["Jane"].items():
         if key == "mail_review":
-            if not routing.mail_allowed(turn.question):
+            if not mail:
                 continue
             args = ["/mail", turn.question]
         else:
@@ -1257,16 +1308,24 @@ def jane_tools(turn, con, job_id, reference):
         if key == "tasks":
             turn.register(key, description, lambda page=1: read(["/tasks"] if page == 1 else ["/tasks", str(page)]),
                           page=tools.PAGE)
+            turn.short_reports[key] = secretary.task_summary
         else:
             turn.tools[key] = (description, lambda a=args: read(a))
     # These are coverage requirements, never executable commands. A combined
     # question must not silently terminate after just one source was checked.
     if "mail_review" in turn.tools:
         turn.requirements["mail"] = {"mail_review"}
-    if re.search(r"\b(?:calendar|agenda|meetings?|appointments?|free slot)\b", turn.question, re.I):
+    if calendar:
         turn.requirements["calendar"] = {"calendar", "today", "tomorrow", "week", "agenda"}
-    if re.search(r"\b(?:my tasks|my deadlines|to-do list)\b", turn.question, re.I):
+    if tasks:
         turn.requirements["tasks"] = {"tasks"}
+    # A consultation about named sources cannot authorize additional reads. Leave
+    # ordinary follow-ups to the selector when the source isn't named explicitly.
+    if (mail or turn.context.get("consultation")) and turn.requirements:
+        allowed = set.union(*turn.requirements.values()) | set(turn.initial)
+        for name in set(turn.tools) - allowed:
+            turn.tools.pop(name)
+            turn.parameters.pop(name, None)
 
 
 def lorry_tools(turn, con, job_id, reference):
@@ -1349,6 +1408,8 @@ def saved_investigation(voice):
 def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed, consultation=False, continuation=False):
     """Create one capability set from the original goal. No model text goes through routing."""
     turn = reasoning.Turn(text, SPECIALIST_PROMPTS[voice], supervisor_role=voice if AGENT_SUPERVISION else "")
+    if AGENT_SUPERVISION and AGENT_DELEGATION:
+        turn.department = delegation.Department(voice)
     prior = {} if consultation else previous_read(voice)
     if consultation:
         turn.context["consultation"] = True
@@ -1774,7 +1835,8 @@ def collaborate(roles, text, job_id, read):
     end = time.monotonic() + AGENT_TURN_SECONDS
     token = reasoning.deadline.set(min(end, reasoning.deadline.get() or end))
     try:
-        return teamwork.run(roles, text, job_id, read, personal_model, signed, TEAM_PARALLEL)
+        return teamwork.run(roles, text, job_id, read, personal_model, signed, TEAM_PARALLEL,
+                            audit_final=AGENT_SUPERVISION and AGENT_DELEGATION)
     finally:
         reasoning.deadline.reset(token)
 

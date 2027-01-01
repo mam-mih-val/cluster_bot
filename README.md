@@ -234,7 +234,9 @@ When Ollama supplies its internal timings, the Ollama line separates model
 loading, prompt processing and generation and shows generated tokens per
 second. Timings from calls that overlap are cumulative.
 For the latest request, the Calls line gives the duration of each routing,
-selection, verification, brief, answer or team call, including calls that timed out. Completed
+selection, assistant, verification, brief, answer, final review or team call,
+including calls that timed out. Assistant reports and Final review show
+counts for the latest request, without report or draft text. Completed
 calls also show Ollama's prompt tokens, requested context size and generated tokens.
 Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
@@ -307,8 +309,10 @@ relay lease for progress, attachments and results. The relay allows an
 independently targeted request for a different specialist while work is in
 flight. A queued request for the same specialist or an ambiguous continuation
 waits in order. A slow model call already in progress cannot be preempted.
-Vendor classification yields up to 15 seconds between batches for interactive
-model calls.
+By default the worker serializes local inference, including classification,
+with a process lock or the shared lock file in split mode. Database and
+cluster reads can still overlap. Set `SERIAL_INFERENCE=false` on all workers
+only if the serving hardware can handle concurrent model requests.
 
 This separates processes and data ownership. All four services still trust
 the same Linux user and worker credentials, share Python handler code and
@@ -450,23 +454,19 @@ sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
 query. Exact requests can supply the first result immediately.
 
-For other read requests the first tool choice includes a structured plan.
-The local model interprets the wording in the owner's language and chooses
-a lookup, comparison, investigation or chat. It can name up to six distinct
-read sources, mark which lists need every page, specify comparison months
-and identify prerequisites. For example, “What made the latest submission
-crash?” can require looking up recent runs before reading a specific job.
-A failed prerequisite keeps the dependent tool unavailable. Each subsequent
-decision uses the actual results to choose arguments. The worker validates
-those arguments separately.
+For a complex read request the specialist first defines its goals and read
+plan. A simpler request can become an investigation when the first tool
+selection includes a comparison, a complete listing or multiple sources.
+The specialist reuses that plan. With delegation enabled a missing required
+plan triggers a correction before a selected read can run.
 
-The plan shares the first selection call. A newly identified investigation
-can still trigger goal and verification calls. Exact shortcuts and explicit
-coverage rules remain in effect. Only tools already available for this
-message can appear in a plan. It cannot grant Gmail access, change the
-specialist, propose a draft or authorize a write. Recognition quality
-depends on the local model. The worker can still handle older decisions
-without a plan using the existing coverage checks.
+A plan can name up to six distinct sources, require all pages, specify
+comparison months and identify prerequisites. For example, Austin can
+check recent runs before looking up a particular job. The selector gets
+one ready assignment at a time while the plan has unfinished sources.
+The worker validates the actual arguments and blocks dependent tools
+until their prerequisites succeed. The plan cannot grant Gmail access,
+change the specialist, propose a draft or authorize a write.
 
 The worker allows four reads for ordinary requests, six for comparisons and multi-source
 checks, and ten for investigations such as diagnosing a failure. Initial
@@ -488,70 +488,69 @@ For explicit requests such as “list all my jobs”, the worker follows
 consecutive pages of a structured result with the same filters. Each page
 uses one read from the existing budget. A missing required page keeps the
 request incomplete. Ordinary snapshots and total-only lookups do not trigger
-automatic paging. Live Slurm results can change between pages.
-An identical lookup does not run twice. On supervised turns it triggers
-review when no required checks remain.
+automatic paging. Jane reads 15 open tasks per page. Austin reads 10
+Slurm rows on the first page and up to 20 on later pages. A queue-only
+investigation can read up to 230 rows within the 12-read ceiling. Live
+queues can change during pagination. A different job ID at a checked
+page boundary makes the result incomplete. This check cannot detect
+every change. Context and reply size can further limit long listings.
 
-#### Independent goal review
+#### Assistants and final approval
 
-Each specialist uses the same local model for two additional calls on complex
-read-only requests. The `goal` call derives up to five criteria from the
-original request, role, available sources and that role's context. It cannot
-see the current results. The `verify` call sees the request, criteria and
-fresh evidence, without the selector's proposed answer. It must cite at
-least one successful read for each criterion to approve completion. The
-worker validates citation IDs and enforces its own coverage checks. The
-answer writer receives the mapping from each goal to its supporting
-observations and any unresolved gap. The model still judges whether the
-cited evidence actually supports the claim.
+Complex read-only requests use the same local model in separate calls.
+Each assistant checks one source. The worker executes all reads using the
+lead's validated plan. Assistants have no tool or action authority.
 
-After composition, Python checks explicit Slurm job IDs and common English
-state or failure descriptions when one job has a single known state. For
-supported category, monthly spending and single-page ledger reports it
-compares recognized amounts and currencies against retrieved values.
-It also checks explicit ISO months where the report bounds the period.
-A mismatch yields a partial reply with available source summaries. This
-step uses no extra inference or tool calls. It cannot establish causality,
-pair every amount with the right category, or validate arbitrary prose.
+| Lead | Examples of separate assignments |
+| --- | --- |
+| Austin | Match Slurm jobs to their states, check resource limits, inspect a recorded build failure |
+| Jane | Identify requests in email, check task deadlines, compare calendar times |
+| Lorry | Check imported transactions, compare monthly spending, reconcile possible payments |
 
-Gmail reviews distinguish zero matches from unreviewed messages and
-clipped results. Incomplete reviews and explicitly truncated cluster reads
-leave required checks open. Shortened replies and rejected claims cannot
-qualify for verified consultation or long-term investigation memory.
+1. The lead defines up to five goals and optionally up to three possible
+   causes in the `goal` call. Only the owner's request and role context
+   inform the goals. The planner can see which tools have already run.
+2. Each `assistant` call sees the question, limited context for follow-ups
+   and the observations from one tool. Pages and months for that tool stay
+   together. It returns a short finding, uncertainty and citations for
+   every read. It cannot see other reports or conversation history.
+3. The lead judges the reports against the original observations in
+   `verify`. Each goal needs support. Citations must cover every checked
+   source, requested month and required page. For proposed causes the
+   lead checks evidence for and against each explanation. An unsupported
+   cause or conflicting reports can trigger another lookup.
+4. The lead writes an answer. Python checks recognized Slurm job and state
+   pairs, monthly amounts, currencies, categories and changes. It computes
+   supported differences in integer cents. These checks cover common
+   phrasings and cannot establish causality or validate arbitrary prose.
+5. A separate `final` call checks the exact draft against the question,
+   goals, reports and fresh observations. Approval requires all supporting
+   citations. It can instead request a revision, ask for another read or
+   declare insufficient evidence. The worker allows one rewrite and up to
+   two rounds of additional reads across both reviews. A revised answer
+   must pass review again. Only assistants with new observations rerun.
 
-For causal questions the planner may propose up to three explanations.
-The verifier cites successful reads for and against each. Python tracks each
-explanation as untested, supported, challenged or conflicting. If the model
-proposes causes but cannot support any of them, the worker requests another
-check when possible or returns a partial answer. The next selection sees
-the assessments. A fresh review gets the hypotheses and observations
-without the earlier verdict. These assessments stay within the turn.
+A rejected draft stays private. When a check fails, the worker can ask for
+clarification, return a limited source report or mark the investigation
+incomplete. Missing pages, inconsistent ledger totals, unreviewed mail and
+clipped evidence cannot establish a verified answer. The same model can
+repeat errors across calls. A separate review adds a check, with no
+guarantee of correctness.
 
-Python also checks that citations collectively cover required tools, explicit
-comparison months and every read page of an exhaustive listing. It checks
-monthly spending and essential totals against categories and reconciles
-complete ledger results in cents. Pages with identical filters must agree on
-scope and totals. Duplicate ledger IDs across those pages or changing totals
-prevent completion. Matching numbers alone cannot establish causality.
+For “Austin, why did the ncx-flo build fail?” the worker looks up the last
+recorded build for the named registered project. Only a saved receipt on
+the configured host can select a log. The model receives a fixed diagnostic
+hint, status and scope. Raw log text and arbitrary paths stay outside
+inference. Other job queries still depend on Slurm and recorded run data.
 
-For example, Austin may know a job failed from its queue entry. If the
-owner asked why, the reviewer can flag the missing cause. Austin selects
-the next read. A `continue` or `contradiction` verdict permits up to two
-corrective rounds within the existing read limit. Another review requires
-a new observation. The reviewer can also ask for clarification, mark a
-partial or blocked result, or approve completion. Invalid reviews fall
-back to checked reports. Goal review has no action or approval authority.
-
-Ordinary lookups, fixed greetings and pre-authorized action flows skip
-supervision. Each specialist in a joint consultation gets a separate review.
-Multi-source requests, comparisons, investigations and
-lookups that expand into review during selection can use it. The extra
-calls increase latency. With specialist thinking enabled the goal and
-verification limits are 1,536 and 2,048 tokens respectively, each capped
-by `AGENT_MAX_TOKENS`. Check `/health jane` in split mode for stage timing
-and verdicts. Set `AGENT_SUPERVISION=false` in the worker environment and
-restart the worker or specialist services to keep the adaptive selector
-without independent review.
+Ordinary lookups, greetings and pre-authorized actions skip delegation.
+The `assistant` stage uses up to 512 tokens with thinking off. With thinking
+on, the goal, evidence check and final review use up to 1,536, 2,048 and
+1,536 tokens respectively, each capped by `AGENT_MAX_TOKENS`. These calls
+add latency. Check `/health jane` in split mode for timings and verdicts.
+Set `AGENT_DELEGATION=false` for the previous goal and evidence review,
+or `AGENT_SUPERVISION=false` to disable both review layers. Restart the
+worker or specialist services after changing the environment.
 
 #### Specialist replies
 
@@ -567,8 +566,9 @@ the same currency. These leads never change a total or a classification.
 Questions about discrepancies and combined requests can still use the
 full investigation loop.
 
-The read-only specialist loop has a shared time budget of 360 seconds by
-default. Set `AGENT_TURN_SECONDS` in the worker environment to adjust it.
+Each read-only specialist turn allows up to 32 model calls, including
+inference retries and nested helpers. Set `AGENT_MAX_CALLS` to change it.
+The default time limit is 360 seconds, set by `AGENT_TURN_SECONDS`.
 For a single specialist this clock starts when its reasoning loop begins.
 For joint checks, the branches, recheck and synthesis share one budget
 starting after routing. In the final 60
@@ -637,12 +637,11 @@ Jane can check the calendar and Austin can inspect the cluster. A queue
 snapshot alone may leave the finishing time unknown. Ask for mail explicitly
 to include a Gmail review.
 
-By default, independent specialists start in parallel in both worker modes.
-Each gets its own read-only turn. The model server may still queue requests.
-If concurrent calls strain GPU memory or trigger timeouts, set
-`TEAM_PARALLEL=false` in the worker environment and restart the worker.
-This runs the same checks sequentially. Update all worker modules together
-so the coordinator and specialist services use matching report formats.
+By default independent specialists start in parallel in both worker modes.
+Each gets its own read-only turn. With `SERIAL_INFERENCE=true` only one
+worker model call runs at once. Set `TEAM_PARALLEL=false` to run entire
+branches sequentially. Update all worker modules together so the coordinator
+and specialist services use matching report formats.
 
 Ornith accepts reports tied to the requested role, job and check. A
 specialist can request a peer check, or Ornith can request one when
@@ -662,7 +661,9 @@ The final review checks dates, scope, units and disagreements. Python
 requires the supporting reads cited for every goal from each role and
 rejects disjoint date ranges for explicit
 same-day or same-month requests when comparable ranges are available.
-The model judges other semantic conflicts. When checks remain unresolved,
+The model judges other semantic conflicts. With delegation enabled the
+combined draft needs its own final approval against the specialist reports.
+If that approval fails, the combined draft is withheld. When checks remain unresolved,
 Ornith returns labeled results in role order, flags incomplete findings and
 withholds expired answers. Only the coordinator sends a Telegram reply.
 
@@ -1487,8 +1488,10 @@ Austin and Jane. The histories are separate and stored in plain text in
 bytes and fits the most recent exchanges that have room. Direct command results do not
 automatically enter these histories. To stop saving them, send `/clear` and
 then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
-separately in the local ledger database. Specialists use a shared limit of 4,000 characters for
-their own recent dialogue excerpts per turn. After the relay accepts a reply, the specialist
+separately in the local ledger database. Each specialist budgets half its remaining token count
+as characters for recent dialogue, bounded to 2,000–8,000 characters.
+With the settings below that allows up to 6,656 characters, with at most
+800 per question and 1,200 per answer. Current evidence takes priority. After the relay accepts a reply, the specialist
 stores the question, the names of checks and a reply excerpt. This may
 include sensitive details from your calendar, finances or cluster. The
 worker does not store hidden model reasoning in conversation memory. Clearing general chat leaves finance history, saved rules,
@@ -1502,6 +1505,9 @@ an older explicit 8192-token limit.
 AGENT_CONTEXT_SIZE=16384
 AGENT_MAX_TOKENS=3072
 AGENT_SUPERVISION=true
+AGENT_DELEGATION=true
+AGENT_MAX_CALLS=32
+SERIAL_INFERENCE=true
 PERSONAL_THINKING=true
 AUSTIN_THINKING=true
 ```
@@ -1509,7 +1515,9 @@ AUSTIN_THINKING=true
 Restart with `systemctl --user restart ornith.service` after editing.
 Check `/model` for the requested settings and `/ollama` for loaded context
 when the server provides it. AGENT_MAX_TOKENS covers thinking and the
-visible answer together. By default the worker estimates input size before each
+visible answer together. Nested helpers also request the specialist context
+size. A helper request that cannot fit intact fails before inference.
+By default the worker estimates input size before each
 specialist decision and explanation. To use a matching local tokenizer,
 see [token counting](BENCHMARKS.md#local-token-counting). It drops older exchanges and shortens
 the previous reply before trimming current rows. It preserves totals and

@@ -15,6 +15,7 @@ import production
 import reasoning
 import secretary
 import worker
+from test_delegation import finding, lookup, plan as investigation_plan, ruling
 
 
 def decision(tool, summary="", **fields):
@@ -82,7 +83,7 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
         self.request("Lorry, how much did I earmark for the third month of 2028?",
-                     decision("plan", arguments=dict(month="2028-03", currency="RUB"), final_read=True),
+                     lookup("plan", arguments=dict(month="2028-03", currency="RUB"), final_read=True),
                      "55,500 RUB.")
         report = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(report["month"], "2028-03")
@@ -150,7 +151,7 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("pending_rent", worker.previous_read("Lorry"))
         self.request("Lorry, show my plan", "Housing.")
         self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
-        self.request("Did I pay it last month?", '{"agent":"Lorry"}', decision("rent_history"),
+        self.request("Did I pay it last month?", '{"agent":"Lorry"}', lookup("rent_history"),
                      decision("finish", "One transfer, payee uncertain."))
         self.assertIn("transfer · Oak", self.model.call_args.args[1]["observations"]["rent_history"])
         # A delayed redelivery cannot overwrite a new plan or create another receipt.
@@ -165,16 +166,16 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
         self.request("Lorry, my monthly rent is 34k")
-        self.request("Lorry, RUB", decision("clarify", "What should I check?"))
+        self.request("Lorry, RUB", lookup("clarify", "What should I check?"))
         self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
 
     def test_invented_change_rejected_and_proposals_never_execute(self):
-        claim = decision("chat", "I saved 55,000 RUB.")
+        claim = lookup("chat", "I saved 55,000 RUB.")
         reply = self.request("Lorry, put aside 55000 RUB for me.", claim, claim)
         self.assertNotIn("saved", reply)
         reply = self.request("Lorry, could we reserve 55k RUB for housing?",
-                             decision("propose_target", arguments=dict(category="housing",
+                             lookup("propose_target", arguments=dict(category="housing",
                                                                        amount=55000, currency="RUB")))
         self.assertIn("No change made", reply)
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
@@ -184,7 +185,8 @@ class Runtime(unittest.TestCase):
             clock.today.return_value = date(2026, 12, 31)
             proposal = decision("propose_target", final_read=True, arguments=dict(
                 amount=47000, category="housing", period="January"))
-            reply = self.request("Okay, put aside 47000 for my place in January", '{"agent":"Lorry"}', proposal)
+            reply = self.request("Okay, put aside 47000 for my place in January", '{"agent":"Lorry"}',
+                                 lookup(**json.loads(proposal)))
             self.assertIn("2027-01 only", reply)
             self.assertIn("47,000.00 RUB", reply)
             self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
@@ -233,8 +235,8 @@ class Runtime(unittest.TestCase):
     def test_dated_lookup_keeps_exact_totals_and_separates_possible_transfers(self):
         day = self.last.isoformat()
         question = "Lorry, actually I paid 34000 on " + day
-        lookup = decision("transactions", arguments=dict(start=day, end=day, category="housing", amount=34000))
-        reply = self.request(question, lookup, "")
+        choice = lookup("transactions", arguments=dict(start=day, end=day, category="housing", amount=34000))
+        reply = self.request(question, choice, "")
         result = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(result["matched"], 0)
         self.assertEqual(result["signed_total"], "0.00")
@@ -249,7 +251,7 @@ class Runtime(unittest.TestCase):
     def test_empty_search_without_an_amount_discloses_its_scope(self):
         day = self.last.isoformat()
         reply = self.request("Lorry, did anything post on " + day + "?",
-                             decision("transactions", arguments=dict(start=day, end=day)), "")
+                             lookup("transactions", arguments=dict(start=day, end=day)), "")
         self.assertIn("No imported records matched those filters", reply)
         self.assertIn("excluding transfers", reply)
         self.assertIn(day, reply)
@@ -264,13 +266,13 @@ class Runtime(unittest.TestCase):
                 ((day - timedelta(days=4)).isoformat(), "RUB", -7181),
                 (self.last.isoformat(), "RUB", -7181)])
         args = dict(amount=71.81, day=day.isoformat(), currency="RUB")
-        reply = self.request("Lorry, I paid 71.81 RUB that day", decision("payment_matches", arguments=args), "")
+        reply = self.request("Lorry, I paid 71.81 RUB that day", lookup("payment_matches", arguments=args), "")
         self.assertIn("71.81 RUB", reply)
         self.assertIn("within three days", reply)
         self.assertIn("#5", reply)
         for text in ("#2", "#3", "#4", "Private", "incomplete"):
             self.assertNotIn(text, reply)
-        reply = self.request("Lorry, I paid 72 RUB that day", decision(
+        reply = self.request("Lorry, I paid 72 RUB that day", lookup(
             "payment_matches", arguments=dict(args, amount=72)), "")
         self.assertIn("no imported debit", reply)
         self.assertIn("including transfers", reply)
@@ -288,7 +290,7 @@ class Runtime(unittest.TestCase):
                            [("Ёлка",)] * 11 + [("Different",)])
         args = dict(merchant="ёлка", start="2020-01-01", end="2020-01-31", currency="RUB")
         self.request("Lorry, what was my January 2020 RUB total at Ёлка?",
-                     decision("transactions", arguments=args), decision("transactions", arguments=dict(args, page=2)),
+                     lookup("transactions", arguments=args), decision("transactions", arguments=dict(args, page=2)),
                      decision("finish", "110 RUB."))
         first, second = self.model.call_args.args[1]["observations"].values()
         self.assertEqual(first["signed_total"], "-110.00")
@@ -319,7 +321,7 @@ class Runtime(unittest.TestCase):
                        end={"dateTime": "2030-03-04T11:00:00Z"}, summary="Review")]
         with patch.object(secretary, "pages", return_value=events), patch.dict("os.environ", PERSONAL_TZ="UTC"):
             self.request("Jane, check tomorrow's calendar without changing anything",
-                         decision("calendar", arguments=dict(start="2030-03-04")), decision("finish", "Review."))
+                         lookup("calendar", arguments=dict(start="2030-03-04")), decision("finish", "Review."))
         data = self.model.call_args.args[1]
         self.assertNotIn("mail_review", data["tools"])
         self.assertNotIn("private", str(data))
@@ -339,20 +341,22 @@ class Runtime(unittest.TestCase):
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
         review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))
         self.request("Jane and Lorry, check my tasks and my spending", '{"agent":"team"}',
-                     '{"goals":["Check tasks"]}', decision("tasks"), decision("finish"), review, "No tasks.",
-                     '{"goals":["Check spending"]}', decision("spending_overview"), decision("finish"),
-                     review, "One debit.", json.dumps(dict(decision="combine", follow_up="none",
-                         citations={"Jane": ["R1"], "Lorry": ["R1"]}, summary="Both checked.")))
+                     investigation_plan("Check tasks", "tasks"), decision("tasks"), decision("finish"),
+                     finding(), review, "No tasks.", ruling(),
+                     investigation_plan("Check spending", "spending_overview"), decision("spending_overview"),
+                     decision("finish"), finding(), review, "One debit.", ruling(), json.dumps(dict(decision="combine", follow_up="none",
+                         citations={"Jane": ["R1"], "Lorry": ["R1"]}, summary="Both checked.")), ruling("Jane", "Lorry"))
         roles = []
-        for call in self.model.call_args_list[1:-1]:
+        for call in self.model.call_args_list[1:-2]:
             data = call.args[1]
             self.assertNotIn("propose_target", data.get("tools", {}))
-            self.assertEqual(data["context"]["recent_exchanges"], [])
+            self.assertEqual(data["context"].get("recent_exchanges", []), [])
             if call.kwargs["stage"] == "verify":
                 roles.append(data["specialist"])
                 self.assertEqual(list(data["sources"].values()), ["tasks" if roles == ["Jane"] else "spending_overview"])
         self.assertEqual(roles, ["Jane", "Lorry"])
-        self.assertEqual(self.model.call_args.kwargs["stage"], "team")
+        self.assertEqual(self.model.call_args_list[-2].kwargs["stage"], "team")
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         self.assertEqual(self.send.call_args.args[1]["reply"], "Both checked.")
         reports = self.model.call_args.args[1]["observations"]
         self.assertEqual(set(reports), {"Jane", "Lorry"})

@@ -13,6 +13,7 @@ import re
 import sqlite3
 import time
 
+import delegation
 from evidence import read_coverage, claim_gap, current_context, page_conflicts, validate_report
 from monitor import diagnostics
 from supervisor import Supervisor
@@ -195,6 +196,17 @@ def serialized(value):
 
 def cost(value):
     return len(serialized(value).encode())
+
+
+def fits(system, data, capacity):
+    """Unstructured helpers must fit intact. They have no safe row boundaries."""
+    available = capacity - 256
+    path = os.getenv("AGENT_TOKENIZER_FILE")
+    if not path:
+        return cost(data) + len(system.encode()) <= 2 * available
+    tokenizer = load_tokenizer(path)
+    return sum(len(tokenizer.encode(text, add_special_tokens=False).ids)
+               for text in (system, serialized(data))) <= available
 
 
 def compact(system, data, capacity):
@@ -398,6 +410,7 @@ class Turn:
     selection_guidance: str = ""
     supervisor_role: str = ""
     supervisor: Supervisor | None = None
+    department: delegation.Department | None = None
     read_limits: dict = field(default_factory=dict)
     checked_answer: str = ""
     uncertainty: str = ""
@@ -507,10 +520,20 @@ class Turn:
     def decide(self, ask, think):
         available = {}
         fields = {}
+        # A planned investigation asks for one ready lookup at a time. The
+        # manager can reopen the full read menu on a gap or a failed source.
+        assignment = None
+        if (self.department and self.supervisor and self.dependencies and not self.retry_tool
+                and not self.supervisor.gap and not self.failures):
+            assignment = next((name for name in self.dependencies
+                               if self.ready(name) and name not in self.successful), None)
+            if not assignment and self.required_months - self.covered_months:
+                assignment = next((name for name in self.dependencies
+                                   if "month" in self.parameters.get(name, {})), None)
         if not self.receipt:
             if len(self.observations) < self.limit:
                 for name, (desc, _) in self.tools.items():
-                    if not self.ready(name):
+                    if (assignment and name != assignment) or not self.ready(name):
                         continue
                     if (self.supervisor or self.planning_failed or self.dependencies) and name in self.stops:
                         continue
@@ -562,6 +585,8 @@ class Turn:
         data = {"question": self.question, "tools": available,
                 "observations": dict(self.observations),
                 "context": self.context, "outstanding": self.remaining()}
+        if assignment:
+            data["assignment"] = assignment
         if self.supervisor:
             data["goals"] = self.supervisor.goals
             if self.supervisor.hypotheses:
@@ -639,6 +664,9 @@ class Turn:
         final_read = reply.get("final_read", False)
         if type(final_read) is not bool or (final_read and key not in reads):
             raise InvalidDecision("Only mark a read as final.")
+        if self.department and "scope" in schema["required"] and "scope" not in reply:
+            self.validation_stage = "scope"
+            raise InvalidDecision("Include the requested scope before choosing a tool.")
         if "scope" in reply:
             self.validation_stage = "scope"
             try:
@@ -690,11 +718,17 @@ class Turn:
         evidence = {"question": self.question, "context": context,
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
+        if self.department and self.supervisor:
+            evidence.update(self.department.materials(), sources=self.supervisor.sources)
         if self.read_limits:
             evidence["read_coverage"] = self.read_limits
         return evidence
 
-    def compose(self, ask, think, *, brief=False):
+    def writer_prompt(self, brief=False):
+        prompt = self.instructions + " " + (BRIEF if brief else ANSWER)
+        return prompt + delegation.WRITE if self.department and self.supervisor else prompt
+
+    def compose(self, ask, think, *, brief=False, revision=None):
         evidence = dict(self.reviewed_input or self.answer_input(brief))
         if self.supervisor:
             evidence["goals"] = self.supervisor.goals
@@ -711,7 +745,9 @@ class Turn:
                 }
             if self.supervisor.gap:
                 evidence["unresolved"] = self.supervisor.gap
-        system = self.instructions + " " + (BRIEF if brief else ANSWER)
+        if revision:
+            evidence["revision"] = revision
+        system = self.writer_prompt(brief)
         if self.reviewed_input is not None:
             # A long unresolved gap must never silently evict verified evidence.
             packed = compact(system, evidence, self.review_capacity)
@@ -853,8 +889,25 @@ class Turn:
             return
         sources = {k: desc for k, (desc, _) in self.tools.items() if k not in self.stops}
         if sources:
+            # Reuse a read plan already supplied by an indirect selector.
+            options = {}
+            if self.department and "read_scope" not in self.context:
+                hints = dict(loaded=sorted(self.successful), outstanding=self.remaining(),
+                             paginated=[k for k in sources if "page" in self.parameters.get(k, {})],
+                             monthly=[k for k in sources if "month" in self.parameters.get(k, {})])
+                guidance = (" Assign one assistant per necessary source. Include loaded sources. "
+                            "Only plan reads for this specialist. " + SCOPE_GUIDANCE)
+                options = dict(scope_schema=scope_schema(list(sources)), hints=hints, guidance=guidance)
             self.supervisor = Supervisor.plan(ask, think, self.supervisor_role, self.question,
-                                              self.context, sources)
+                                              self.context, sources, **options)
+            if self.supervisor and self.supervisor.scope is not None:
+                try:
+                    plan = self.supervisor.scope
+                    self.apply_scope(plan, list(sources), "finish")
+                    self.continue_pages()
+                except InvalidDecision:
+                    diagnostics.issue("invalid_plan_scope")
+                    self.supervisor = None
             self.planning_failed = self.supervisor is None
 
     def pack_review(self, system, data):
@@ -871,7 +924,7 @@ class Turn:
                 for key, claim in self.supervisor.hypotheses.items()}
         if self.conflicts:
             answer["conflicts"] = self.conflicts
-        answer = compact(self.instructions + " " + ANSWER, answer, self.review_capacity)
+        answer = compact(self.writer_prompt(), answer, self.review_capacity)
         if answer is None:
             return None
         answer.pop("support")
@@ -898,6 +951,9 @@ class Turn:
     def citation_groups(self):
         """Each explicit requirement must have a successful cited observation."""
         groups = [{label} for label in self.observations if label in self.exhaustive_labels]
+        if self.department:
+            for tool in self.successful:
+                groups.append({label for label in self.usable if label.partition(" ")[0] == tool})
         for keys in self.requirements.values():
             groups.append({label for label in self.usable if label.partition(" ")[0] in keys})
         for month in sorted(self.required_months):
@@ -918,6 +974,12 @@ class Turn:
         self.evidence_trimmed = False
 
         def verify_request(system, data, schema, **options):
+            if self.department:
+                if not self.department.inspect(ask, self.question, self.context, data["sources"], self.observations):
+                    diagnostics.issue("invalid_assistant_report")
+                    return None
+                system = delegation.JUDGE + system
+                data = dict(data, **self.department.materials())
             if self.review_capacity is not None:
                 data = self.pack_review(system, data)
                 if data is None:
@@ -935,15 +997,13 @@ class Turn:
         if verdict == "complete" and self.failures:
             reason = "Some checks failed. Explain which facts could not be confirmed."
         review.gap = "" if complete else reason
-        if (verdict in ("continue", "contradiction") and not self.conflicts
-                and review.retries < 2 and seconds_left() > 30
-                and len(self.observations) < self.limit
-                and any(k not in self.stops and (self.parameters.get(k) or k not in self.attempted)
-                        for k in self.tools)):
-            review.retries += 1
-            review.reviewed_count = len(self.observations)
-            self.feedback = ""
+        if verdict in ("continue", "contradiction") and self.reopen():
             return None
+        if self.department:
+            if not complete or self.evidence_trimmed or self.conflicts:
+                return self.unverified("Source details exceeded the context window." if self.evidence_trimmed
+                                       else "The checks did not establish a complete answer.")
+            return self.submit_draft(ask, think)
         if verdict == "unavailable":
             return self.incomplete("unavailable")
         text = self.compose(ask, think)
@@ -956,6 +1016,59 @@ class Turn:
         if complete:
             return text, "finish"
         return "Partial result. " + text, "partial"
+
+    def reopen(self):
+        review = self.supervisor
+        if (self.conflicts or review.retries >= 2 or seconds_left() <= 30
+                or len(self.observations) >= self.limit
+                or not any(k not in self.stops and self.ready(k)
+                           and (self.parameters.get(k) or k not in self.attempted) for k in self.tools)):
+            return False
+        review.retries += 1
+        review.reviewed_count = len(self.observations)
+        self.feedback = ""
+        return True
+
+    def unverified(self, reason):
+        # No rejected text, raw report, or model-supplied correction goes to Telegram.
+        self.supervisor.verdict = "partial"
+        self.supervisor.peer_check = ""
+        self.supervisor.gap = self.supervisor.gap or reason
+        missing = list(dict.fromkeys([*self.remaining(), *self.failures]))
+        if missing:
+            reason += " Still unchecked: " + ", ".join(missing) + "."
+        return "Partial result. " + reason + " Please narrow the question or retry.", "partial"
+
+    def submit_draft(self, ask, think):
+        review = self.supervisor
+        sources = {label: self.observations[label] for label in review.sources.values()}
+        required = list(dict.fromkeys(ref for ids in review.coverage.values() for ref in ids))
+        revision = None
+        while True:
+            text = self.compose(ask, think, revision=revision)
+            if not text or "\n[partial result]" in text:
+                return self.unverified("I couldn't produce a complete draft.")
+            problem = claim_gap(text, sources)
+            if problem:
+                diagnostics.issue("unsupported_answer")
+                ruling, reason = "revise", problem
+            else:
+                data = dict(specialist=review.role, question=self.question, context=delegation.intent(self.context),
+                            goals=review.goals, draft=text, required=required, sources=review.sources,
+                            observations={ref: sources[key] for ref, key in review.sources.items()},
+                            **self.department.materials())
+                ruling, reason = delegation.audit(ask, data, required, think)
+            if ruling == "approve":
+                self.department.approved = text
+                return text, "finish"
+            if ruling == "investigate":
+                review.gap = reason
+                if self.reopen():
+                    return None
+            if ruling != "revise" or self.department.revisions or seconds_left() <= 30:
+                return self.unverified("I couldn't verify the proposed answer.")
+            self.department.revisions += 1
+            revision = dict(draft=text, correction=reason)
 
     def run(self, ask, *, think):
         self.checked_answer = ""
@@ -973,6 +1086,8 @@ class Turn:
         if status == "finish" and "\n[partial result]" in text:
             self.uncertainty = "The answer exceeded the reply limit."
             return text, "partial"
+        if self.department and self.supervisor and status == "finish" and text != self.department.approved:
+            return self.unverified("The answer has no final approval.")
         if status == "finish" and sources and not self.failures and not self.remaining():
             self.checked_answer = text
         return text, status

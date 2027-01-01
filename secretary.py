@@ -429,13 +429,38 @@ def review(ask, question):
                       clipped=clipped, empty=not hits)
 
 
-def tasks(con, page=1, ids=None):
+TASK_PAGE_SIZE = 15
+
+
+def task_page(con, page=1, ids=None):
+    """Return active task facts only. Never expose Gmail source or Calendar event IDs."""
     selection = json.dumps(ids) if ids is not None else None
-    rows = con.execute("""SELECT * FROM tasks WHERE state IN ('open','suggested','scheduled')
-        AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))
-        ORDER BY due IS NULL,due,id LIMIT 15 OFFSET ?""", (selection, selection, (page-1)*15))
-    return "\n".join(f"#{r['id']} · {r['state']} · {local(r['due']) if r['due'] else 'choose a time'} · {r['title']}"
-                     for r in rows) or "No tasks on this page."
+    rows = con.execute("""SELECT id,state,due,title,count(*) OVER () AS matched FROM tasks
+        WHERE state IN ('open','suggested','scheduled') AND (? IS NULL OR id IN (SELECT value FROM json_each(?)))
+        ORDER BY due IS NULL,due,id LIMIT ? OFFSET ?""",
+        (selection, selection, TASK_PAGE_SIZE, (page-1)*TASK_PAGE_SIZE)).fetchall()
+    result = dict(source="tasks", page=page, next_page=None, rows=[
+        dict(id=r["id"], state=r["state"], due=local(r["due"]) if r["due"] is not None else None,
+             title=r["title"]) for r in rows])
+    if rows:
+        result["matched"] = rows[0]["matched"]
+        if page * TASK_PAGE_SIZE < result["matched"]:
+            result["next_page"] = page + 1
+    elif page == 1:
+        result["matched"] = 0
+    return result
+
+
+def task_summary(result):
+    if isinstance(result, str):
+        return result
+    lines = [f"#{r['id']} · {r['state']} · {r['due'] or 'choose a time'} · {r['title']}"
+             for r in result["rows"]]
+    return "\n".join(lines) or "No tasks on this page."
+
+
+def tasks(con, page=1, ids=None):
+    return task_summary(task_page(con, page, ids))
 
 
 def iso(ts):
@@ -485,7 +510,7 @@ def task_request(con, job, reference, question, ask):
     return reply
 
 
-def handle(con, args, job_id, ask=None, *, reference=None):
+def handle(con, args, job_id, ask=None, *, reference=None, structured_tasks=False):
     cmd, *parts = args
     if cmd == "/secretary":
         return HELP
@@ -499,7 +524,8 @@ def handle(con, args, job_id, ask=None, *, reference=None):
             row = con.execute("SELECT id FROM tasks WHERE source=?", (source,)).fetchone()
         return f"Task #{row[0]} · {local(due)} · {title}\nOn the list! One less thing to keep in your head. ✨"
     if cmd == "/tasks":
-        return tasks(con, int(parts[0]) if parts and re.fullmatch("[1-9]\\d{0,4}", parts[0]) else 1)
+        page = int(parts[0]) if parts and re.fullmatch("[1-9]\\d{0,4}", parts[0]) else 1
+        return task_page(con, page) if structured_tasks else tasks(con, page)
     if cmd in ("/mail", "/recheckmail"):
         recheck = cmd == "/recheckmail"
         if recheck and parts:

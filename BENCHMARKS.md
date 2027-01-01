@@ -51,7 +51,13 @@ The checks cover evidence, tool selection, clarification, expected ledger
 state, unsupported actions, joint synthesis, a changed historical failure
 and an error buried in a long log. Two prompts ask for the same
 Slurm queue in indirect English and Russian. Both must read two pages and
-report the first and last job IDs. The final three cases read the January
+report the first and last job IDs. With delegation enabled the queue,
+mail and calendar, historical failure and joint cases also check assistant
+and final approval counts. The joint case needs approval from each
+specialist and the coordinator. The report records delegation, the model
+call ceiling and inference serialization settings. Use the same model and
+context with `AGENT_DELEGATION=false` for a separate comparison.
+The final three cases read the January
 budget, ask for a currency for a housing allocation, and show a preview
 after the currency reply. Each must use zero model calls and preserve the
 saved plan. Keyword checks can miss paraphrases or

@@ -1,0 +1,204 @@
+"""Scripted local model responses for hierarchical investigation tests."""
+import json
+import unittest
+from unittest.mock import Mock, patch
+
+import delegation
+import evidence
+from monitor import diagnostics
+import reasoning
+import worker
+
+
+def plan(goal, *tools, intent="investigate", months=(), pages=False):
+    steps = [dict(source=k, after="none", all_pages=pages) for k in tools]
+    return json.dumps(dict(goals=[goal], scope=dict(intent=intent, months=list(months), steps=steps)))
+
+
+def lookup(tool, summary="", **fields):
+    steps = [] if tool in ("chat", "clarify", "propose_target") else [dict(source=tool, after="none", all_pages=False)]
+    scope = dict(intent="chat" if tool == "chat" else "lookup", months=[], steps=steps)
+    return json.dumps(dict(tool=tool, summary=summary, scope=scope, **fields))
+
+
+def finding(*refs, text="Source checked."):
+    return json.dumps(dict(finding=text, uncertainty="", citations=list(refs or ("R1",))))
+
+
+def ruling(*refs, result="approve", reason="Checked."):
+    return json.dumps(dict(ruling=result, reason=reason, citations=list(refs or ("R1",))))
+
+
+def judge(*refs):
+    return json.dumps(dict(verdict="complete", coverage={"G1": list(refs or ("R1",))}, reason="Checked."))
+
+
+def select(source):
+    return json.dumps(dict(tool=source, final_read=True))
+
+
+class Departments(unittest.TestCase):
+    def turn(self, role="Austin"):
+        turn = reasoning.Turn("Investigate the delay", "Lead", supervisor_role=role,
+                              department=delegation.Department(role), review_capacity=13312)
+        turn.context["recent_exchanges"] = [["Private history", "Old answer"]]
+        return turn
+
+    def test_single_source_contexts_and_exact_draft_approval(self):
+        for role, first, second in [("Austin", "jobs", "quota"), ("Jane", "calendar", "tasks"),
+                                    ("Lorry", "plan", "transactions")]:
+            with self.subTest(role=role):
+                turn = self.turn(role)
+                turn.register(first, "First check", lambda: "First evidence")
+                turn.register(second, "Second check", lambda: "Second evidence")
+                forbidden = Mock(side_effect=AssertionError("No proposals"))
+                turn.register("draft", "Propose change", forbidden)
+                turn.stops.add("draft")
+                ask = Mock(side_effect=[plan("Find the cause", first, second), select(first), select(second),
+                                        finding("R1", text="Note A"), finding("R2", text="Note B"),
+                                        judge("R1", "R2"), "A careful reply.", ruling("R1", "R2")])
+                with diagnostics.trace(role, 1):
+                    text, status = turn.run(ask, think=True)
+                self.assertEqual((text, status), ("A careful reply.", "finish"))
+                self.assertTrue(evidence.report(turn, status, text)["verified"])
+                self.assertFalse(evidence.report(turn, status, "Changed reply.")["verified"])
+                calls = ask.call_args_list
+                self.assertEqual([c.kwargs["stage"] for c in calls], [
+                    "goal", "select", "select", "assistant", "assistant", "verify", "answer", "final"])
+                self.assertNotIn("draft", calls[0].args[1]["sources"])
+                self.assertEqual(list(calls[1].args[1]["tools"]), [first])
+                self.assertEqual(list(calls[2].args[1]["tools"]), [second])
+                for pos, tool, ref, raw in [(3, first, "R1", "First evidence"), (4, second, "R2", "Second evidence")]:
+                    data = calls[pos].args[1]
+                    self.assertEqual(data["assignment"], tool)
+                    self.assertEqual(data["observations"], {ref: raw})
+                    self.assertNotIn("Private history", str(data))
+                    self.assertNotIn("Note A", str(data))
+                    self.assertNotIn("tools", data)
+                    self.assertFalse(calls[pos].kwargs["think"])
+                for call in calls[5:]:
+                    self.assertEqual(set(call.args[1]["assistant_reports"]), {first, second})
+                self.assertEqual(calls[-1].args[1]["draft"], text)
+                self.assertEqual(calls[-1].args[1]["observations"], calls[5].args[1]["observations"])
+                self.assertNotIn("Private history", str(calls[-1]))
+                self.assertNotIn("Note A", str(diagnostics.snapshot()))
+                self.assertNotIn("Note A", str(evidence.checkpoint(turn, status, text)))
+                forbidden.assert_not_called()
+
+    def test_assistants_have_no_action_authority_and_must_cite_only_their_records(self):
+        for bad in ["", "{}", finding("R9"), finding("R1", "R1"), finding(text=" "),
+                    json.dumps(dict(json.loads(finding()), tool="approve"))]:
+            turn = self.turn()
+            turn.register("jobs", "Queue", lambda: "pending")
+            ask = Mock(side_effect=[plan("Check", "jobs"), select("jobs"), bad])
+            text, status = turn.run(ask, think=False)
+            self.assertEqual(status, "partial")
+            self.assertFalse(evidence.report(turn, status, text)["verified"])
+            self.assertEqual(ask.call_count, 3)
+
+    def test_invalid_final_never_publishes_candidate_or_correction(self):
+        for bad in ["", "{", ruling("R2"), ruling("R1", "R1"), ruling(result="insufficient", reason="private"),
+                    ruling(result="investigate"), json.dumps(dict(json.loads(ruling()), command="write"))]:
+            turn = self.turn()
+            turn.register("jobs", "Queue", lambda: "pending")
+            ask = Mock(side_effect=[plan("Check", "jobs"), select("jobs"), finding(), judge(), "private draft", bad])
+            text, status = turn.run(ask, think=False)
+            self.assertEqual(status, "partial")
+            self.assertNotIn("private", text)
+            self.assertFalse(evidence.report(turn, status, text)["verified"])
+            self.assertFalse(turn.checked_answer)
+
+    def test_one_revision_has_its_own_review_and_never_replays_a_tool(self):
+        for final, expected in [("approve", "finish"), ("revise", "partial")]:
+            turn = self.turn()
+            read = Mock(return_value="pending")
+            turn.register("jobs", "Queue", read)
+            ask = Mock(side_effect=[plan("Check", "jobs"), select("jobs"), finding(), judge(),
+                                    "Rejected text", ruling(result="revise", reason="Explain scope"),
+                                    "Corrected answer", ruling(result=final)])
+            text, status = turn.run(ask, think=False)
+            self.assertEqual(status, expected)
+            self.assertNotIn("Rejected text", text)
+            self.assertEqual("Corrected answer" in text, final == "approve")
+            self.assertEqual(ask.call_args_list[-2].args[1]["revision"]["correction"], "Explain scope")
+            self.assertEqual(ask.call_args.args[1]["draft"], "Corrected answer")
+            read.assert_called_once()
+
+    def test_deterministic_validation_prevents_rubber_stamp(self):
+        turn = self.turn()
+        turn.register("jobs", "Queue", lambda: "42|RUNNING\n43|PENDING")
+        ask = Mock(side_effect=[plan("Check", "jobs"), select("jobs"), finding(), judge(),
+                                "Job 42 is pending.", "Job 42 is running.", ruling()])
+        self.assertEqual(turn.run(ask, think=False), ("Job 42 is running.", "finish"))
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list[-3:]], ["answer", "answer", "final"])
+
+    def test_targeted_recheck_keeps_unaffected_report(self):
+        turn = self.turn()
+        jobs = Mock(return_value="pending")
+        quota = Mock(return_value="exceeded")
+        turn.register("jobs", "Queue", jobs)
+        turn.register("quota", "Quota", quota)
+        ask = Mock(side_effect=[plan("Find cause", "jobs"), select("jobs"), finding(), judge(),
+                                "Initial guess", ruling(result="investigate", reason="Check quota"),
+                                select("quota"), finding("R2"), judge("R1", "R2"), "Quota exceeded.",
+                                ruling("R1", "R2")])
+        self.assertEqual(turn.run(ask, think=False), ("Quota exceeded.", "finish"))
+        self.assertEqual(ask.call_args_list[6].args[1]["review_gap"], "Check quota")
+        self.assertEqual(set(ask.call_args.args[1]["assistant_reports"]), {"jobs", "quota"})
+        self.assertNotIn("Initial guess", str(ask.call_args))
+        jobs.assert_called_once()
+        quota.assert_called_once()
+
+    def test_budget_includes_retry_and_resets(self):
+        turn = self.turn()
+        turn.register("jobs", "Jobs", lambda: "pending")
+        with patch.object(worker, "AGENT_MAX_CALLS", 2), patch.object(worker, "model_request",
+                side_effect=[worker.ThinkingLimit, plan("Check", "jobs")]) as model:
+            answer, status = worker.run_specialist(turn, think=True)
+        self.assertEqual(model.call_count, 2)
+        self.assertIsNone(worker.calls_left.get())
+        self.assertEqual(status, "partial")
+        self.assertIn("call limit", answer)
+        self.assertFalse(turn.observations)
+
+    def test_missing_scope_requires_repair_before_first_read(self):
+        turn = self.turn()
+        turn.question = "What's waiting?"
+        read = Mock(return_value="Pending")
+        turn.register("jobs", "Queue", read)
+        ask = Mock(side_effect=[select("jobs"), select("jobs")])
+        _, status = turn.run(ask, think=False)
+        self.assertEqual(status, "clarify")
+        read.assert_not_called()
+
+    def test_oversized_helper_and_analyst_input_fail_before_inference(self):
+        with patch.object(worker, "AGENT_CONTEXT_SIZE", 4096), patch.object(worker.urllib.request, "build_opener") as network:
+            for stage, data in [(None, ["x" * 14000]), ("assistant", dict(context={}, observations={"R1": "x" * 14000}))]:
+                self.assertFalse(worker.model_request("Check", data, False, think=False, stage=stage))
+            network.assert_not_called()
+
+    def test_invalid_plan_does_not_grant_access(self):
+        for tool in ("unregistered", "draft"):
+            turn = self.turn()
+            turn.register("jobs", "Queue", lambda: "pending")
+            turn.register("draft", "Propose", Mock(side_effect=AssertionError))
+            turn.stops.add("draft")
+            ask = Mock(side_effect=[plan("Check", tool), select("draft"), select("draft")])
+            self.assertNotEqual(turn.run(ask, think=False)[1], "finish")
+            self.assertFalse(turn.observations)
+
+    def test_short_and_action_paths_skip_all_delegation(self):
+        turn = self.turn()
+        turn.question = "Lookup"
+        turn.bind_read("jobs", "Queue", lambda: "Pending.")
+        ask = Mock(return_value="Pending.")
+        self.assertEqual(turn.run(ask, think=False), ("Pending.", "finish"))
+        self.assertEqual(ask.call_args.kwargs["stage"], "brief")
+        turn = self.turn()
+        turn.initial = ["check"]
+        turn.register("check", "Read", lambda: "Checked")
+        turn.actions["save"] = ("Bound action", lambda: "Receipt")
+        ask = Mock(return_value='{"tool":"save"}')
+        self.assertEqual(turn.run(ask, think=False), ("Receipt", "finish"))
+        ask.assert_called_once()
+        self.assertEqual(ask.call_args.kwargs["stage"], "select")

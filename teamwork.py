@@ -8,6 +8,7 @@ import re
 import sqlite3
 
 import evidence
+import delegation
 from monitor import diagnostics
 import reasoning
 import routing
@@ -153,7 +154,7 @@ def reconcile(text, reports, previous, ask):
     return "partial", ""
 
 
-def run(roles, text, uid, read, ask, signed, parallel):
+def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False):
     roles = tuple(dict.fromkeys(roles))
     scope = routing.consultation_scope(text)
     if len(roles) < 2 or set(roles) != set(scope):
@@ -192,6 +193,15 @@ def run(roles, text, uid, read, ask, signed, parallel):
                 decision, value = reconcile(text, reports, previous, ask)
                 reasoning.seconds_left()
                 if decision == "combine":
+                    if audit_final:
+                        # Team synthesis can introduce a new unsupported link between correct answers.
+                        data = dict(specialist="Ornith", question=text, context={}, draft=value,
+                                    observations=reports, required=list(reports))
+                        ruling, _ = delegation.audit(ask, data, list(reports), False)
+                        reasoning.seconds_left()
+                        if ruling != "approve":
+                            reason = "Joint answer unverified. Individual checks follow."
+                            break
                     if all(fresh(report) for report in reports.values()):
                         return value
                     reason = "Some reports expired."

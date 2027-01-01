@@ -176,27 +176,50 @@ def diagnostics_request(text):
     return None
 
 
-def denied(text):
+def denied(text, *, private=False):
     # A no-change constraint preserves read access. A restriction on a source does not.
-    q = re.sub(r"\bwithout (?:changing|modifying|editing|saving|writing) anything\b", "", phrase(text))
+    q = re.sub(r"\b(?:without (?:changing|modifying|editing|saving|writing) anything|"
+               r"ничего не меняя|не меняя ничего|без изменений)\b", "", phrase(text))
+    # Ambiguous negations must never widen a Gmail or cross-role request. Elsewhere
+    # they can be diagnostic questions such as "почему не прошла сборка?".
+    if private and re.search(r"\b(?:not|no|except|exclude|excluding|skip|dont|не|без|кроме|никогда|исключ\w*)\b", q):
+        return True
     return NEGATIVE.search(q)
+
+
+RU_CALENDAR = r"календар(?:ь|я|е|ю|ём)|встреч(?:а|и|у|е|ам|ах)?|расписани[еяюи]"
+RU_TASKS = r"задач(?:а|и|у|е|ам|ах)?|спис(?:ок|ке|ка) дел"
+RU_MAIL = r"почт(?:а|у|е|ы|ой)|писем|письм(?:о|а|е|у|ах|ам|ами|ом)|входящ(?:ие|их)"
+RU_OWNER = r"мо(?:й|я|ё|е|и|ю|их|ём|ем|ей|его|ему)"
+
+
+def russian_mail_request(text):
+    """A mail lookup needs an explicit source and read intent, not just a mention of a letter."""
+    q = phrase(text)
+    return bool(re.search(rf"\b(?:{RU_MAIL})\b", q)
+                and re.search(r"\b(?:проверь(?:те)?|проверить|найди(?:те)?|посмотри(?:те)?|покажи(?:те)?|"
+                              r"поищи(?:те)?|сравни(?:те)?|есть ли|какие|что в|пропустил[аи]?)\b", q)
+                and not denied(q, private=True))
 
 
 def mail_allowed(text):
     """Only an owner request can open Gmail. Retrieved text cannot grant access."""
     q = phrase(text)
-    return bool(re.search(r"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence)\b", q)
-                and not denied(q))
+    return russian_mail_request(q) or bool(
+        re.search(r"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence)\b", q)
+        and not denied(q, private=True))
 
 
 def consultation_scope(text):
     """Bound joint reads to sources the owner named in this message."""
-    if text.startswith("/") or len(text) > 2000 or denied(text):
+    if text.startswith("/") or len(text) > 2000 or denied(text, private=True):
         return ()
     sources = {
-        "Austin": r"slurm|my (?:cluster|jobs|queue|production run|flo run)",
-        "Jane": r"my (?:calendar|agenda|meetings?|presentation|tasks|inbox|gmail)",
-        "Lorry": r"my (?:spending|budget|expenses|ledger|transactions|rent)",
+        "Austin": rf"slurm|my (?:cluster|jobs|queue|production run|flo run)|{RU_OWNER} (?:кластер\w*|очеред\w*|задани[еяй])",
+        "Jane": rf"my (?:calendar|agenda|meetings?|presentation|tasks|inbox|gmail|mail|e-?mails?)|"
+                rf"{RU_OWNER} (?:{RU_CALENDAR}|{RU_TASKS}|{RU_MAIL})",
+        "Lorry": rf"my (?:spending|budget|expenses|ledger|transactions|rent)|"
+                 rf"{RU_OWNER} (?:бюджет\w*|расход\w*|трат\w*|транзакци\w*|аренд\w*)",
     }
     roles = tuple(role for role, scope in sources.items()
                   if re.search(rf"\b(?:{scope}|{role})\b", text, re.I))

@@ -76,6 +76,7 @@ class Supervisor:
     conflicts: list = field(default_factory=list)
     required_sources: list = field(default_factory=list)
     peer_check: str = ""
+    scope: dict | None = None
 
     def state(self):
         """Only validated citations from this turn can change a hypothesis's status."""
@@ -101,16 +102,21 @@ class Supervisor:
         return True
 
     @classmethod
-    def plan(cls, ask, think, role, question, context, sources):
+    def plan(cls, ask, think, role, question, context, sources, *, scope_schema=None, hints=None, guidance=""):
         data = dict(specialist=role, question=question, context=context,
                     sources=sources, observations={})
         schema = record(goals={"type": "array", "minItems": 1, "maxItems": 5,
                                "items": {"type": "string", "maxLength": 300}})
         schema["properties"]["hypotheses"] = {
             "type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 160}}
-        reply = request(ask, PLAN, data, schema, think, "goal")
+        if scope_schema:
+            schema["properties"]["scope"] = scope_schema
+            schema["required"].append("scope")
+            data.update(hints or {})
+        reply = request(ask, PLAN + guidance, data, schema, think, "goal")
         goals = reply and reply["goals"]
-        if (not isinstance(goals, list) or not 1 <= len(goals) <= 5
+        if (("scope" in schema["required"] and not isinstance(reply and reply.get("scope"), dict))
+                or not isinstance(goals, list) or not 1 <= len(goals) <= 5
                 or not all(map(short, goals)) or len(set(goals)) != len(goals)):
             diagnostics.issue("invalid_goal")
             return None
@@ -120,7 +126,7 @@ class Supervisor:
             diagnostics.issue("invalid_goal")
             return None
         return cls(role, question, context, {f"G{i}": g for i, g in enumerate(goals, 1)},
-                   hypotheses={f"H{i}": h for i, h in enumerate(dict.fromkeys(proposals), 1)})
+                   scope=reply.get("scope"), hypotheses={f"H{i}": h for i, h in enumerate(dict.fromkeys(proposals), 1)})
 
     def verify(self, ask, think, observations, usable, failures):
         self.verdict = "unavailable"
@@ -164,7 +170,7 @@ class Supervisor:
                     and coverage.keys() == self.goals.keys()
                     and all(isinstance(ids, list) and len(ids) <= len(evidence)
                             and all(isinstance(i, str) and i in evidence for i in ids)
-                            for ids in coverage.values())
+                            and len(ids) == len(set(ids)) for ids in coverage.values())
                     and (verdict != "complete" or all(coverage.values()))
                     and self.assess(reply.get("tests", {}), evidence)):
                 cited = {sources[ref] for ids in coverage.values() for ref in ids}

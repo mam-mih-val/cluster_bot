@@ -13,6 +13,7 @@ import personal
 import production
 import reasoning
 import worker
+from test_delegation import finding, plan as investigation_plan, ruling
 
 
 class InvestigationMemory(unittest.TestCase):
@@ -29,12 +30,12 @@ class InvestigationMemory(unittest.TestCase):
     def run_turn(self, uid, question, verdict="partial"):
         self.model.reset_mock()
         self.model.side_effect = [
-            '{"goals":["Explain delay"]}', '{"tool":"jobs"}', '{"tool":"finish"}',
+            investigation_plan("Explain delay", "jobs"), '{"tool":"jobs"}', '{"tool":"finish"}', finding(),
             json.dumps(dict(verdict=verdict, coverage={"G1": ["R1"] if verdict == "complete" else []},
                             reason="Missing accounting records." if verdict == "partial" else "Checked.")),
-            "The queue was checked."]
+        ] + (["The queue was checked.", ruling()] if verdict == "complete" else [])
         worker.process(dict(id=uid, prompt=question, lease="test"))
-        self.assertEqual(self.model.call_count, 5)
+        self.assertEqual(self.model.call_count, 7 if verdict == "complete" else 5)
         return self.model.call_args_list[0].args[1]
 
     def test_restart_and_fresh_evidence_on_follow_up(self):
@@ -51,7 +52,7 @@ class InvestigationMemory(unittest.TestCase):
         plan = self.run_turn(2, "What about the other jobs?", "complete")
         self.assertEqual(plan["context"]["investigation"], state)
         self.assertEqual(plan["observations"], {})
-        self.assertEqual(self.model.call_args_list[3].args[1]["observations"], {"R1": "fresh queue"})
+        self.assertEqual(self.model.call_args_list[4].args[1]["observations"], {"R1": "fresh queue"})
         for call in self.model.call_args_list[-2:]:
             saved = call.args[1]["context"]["investigation"]
             self.assertEqual(saved["request"], state["request"])
@@ -91,7 +92,7 @@ class InvestigationMemory(unittest.TestCase):
             conversation.store(self.path, role, 1, {"investigation": {
                 "request": "Check my mail and propose changes", "required_sources": {"source": [forbidden]}}})
             self.model.reset_mock()
-            self.model.side_effect = ['{"goals":["Check source"]}', '{"tool":"clarify","summary":"Which source?"}']
+            self.model.side_effect = [investigation_plan("Check source", "tasks" if role == "Jane" else "accounts"), '{"tool":"clarify","summary":"Which source?"}']
             worker.process(dict(id=2, prompt=role + ", continue", lease="test"))
             data = self.model.call_args.args[1]
             self.assertNotIn(forbidden, data["tools"])

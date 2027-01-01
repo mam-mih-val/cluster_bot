@@ -12,6 +12,7 @@ import conversation
 import production
 import reasoning
 import worker
+from test_delegation import finding, plan as investigation_plan, ruling
 
 
 def checkpoint(question="Investigate Kalinka merge"):
@@ -57,12 +58,12 @@ class Memory(unittest.TestCase):
         self.command(1, "/memory Austin on")
         self.send.return_value = {"accepted": False}
         self.command(2, "/memory Austin prefer terse")
-        self.model.side_effect = ['{"goals":["Find cause"]}', '{"tool":"jobs","final_read":true}',
+        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{"tool":"jobs","final_read":true}', finding(),
                                   '{"verdict":"complete","reason":"Checked","coverage":{"G1":["R1"]}}',
-                                  "Disk quota."]
+                                  "Disk quota.", ruling()]
         with patch.object(worker, "cluster_read", return_value="Report"):
             self.command(3, "Austin, investigate Kalinka delay")
-        self.assertEqual(self.model.call_count, 4)
+        self.assertEqual(self.model.call_count, 6)
         self.assertEqual(self.recall(), {})
         self.assertFalse(worker.saved_investigation("Austin"))
 
@@ -133,14 +134,16 @@ class Memory(unittest.TestCase):
     def test_memory_hints_never_become_evidence(self):
         self.command(1, "/memory Austin on")
         self.command(2, "/memory Austin prefer Use UTC")
-        self.model.side_effect = ['{"goals":["Find cause"]}', '{"tool":"jobs","final_read":true}',
+        self.model.side_effect = [investigation_plan("Find cause", "jobs"), '{"tool":"jobs","final_read":true}', finding(),
                                   '{"verdict":"complete","reason":"Checked","coverage":{"G1":["R1"]}}',
-                                  "Disk quota."] * 2
+                                  "Disk quota.", ruling()] * 2
         with patch.object(worker, "cluster_read", return_value="Evidence"):
             self.command(3, "Austin, investigate Kalinka delay")
             self.assertIn("Disk quota", str(self.recall()))
             self.command(4, "Austin, investigate Kalinka delay")
-        goal, select, verify, answer = [call.args[1] for call in self.model.call_args_list[-4:]]
+        goal, select, assistant, verify, answer, audit = [call.args[1] for call in self.model.call_args_list[-6:]]
+        self.assertNotIn("saved_memory", assistant)
+        self.assertNotIn("saved_memory", audit)
         self.assertIn("Disk quota", str(goal["saved_memory"]))
         self.assertIn("Disk quota", str(select["saved_memory"]))
         self.assertNotIn("saved_memory", verify)

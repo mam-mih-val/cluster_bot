@@ -15,3 +15,4 @@ investigation.py
 capabilities.py
 conversation.py
 teamwork.py
+delegation.py

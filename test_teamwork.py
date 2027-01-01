@@ -10,6 +10,7 @@ import reasoning
 import routing
 import teamwork
 import worker
+from test_delegation import ruling
 
 
 QUESTION = "Jane and Lorry, check my calendar and my spending for the same month."
@@ -35,7 +36,8 @@ def decision(kind="combine", follow="none", summary="Both checked.", **kwargs):
 
 class JointChecks(unittest.TestCase):
     def setUp(self):
-        self.ask = self.enterContext(patch.object(worker, "personal_model", return_value=decision()))
+        self.ask = self.enterContext(patch.object(worker, "personal_model",
+                                     side_effect=[decision(), ruling(*ROLES)]))
         self.enterContext(patch.object(worker, "TEAM_PARALLEL", True))
         self.enterContext(patch.object(worker, "AGENT_TURN_SECONDS", 360))
 
@@ -55,6 +57,14 @@ class JointChecks(unittest.TestCase):
         self.assertIsNone(reasoning.deadline.get())
         self.assertEqual(tuple(self.ask.call_args.args[1]["observations"]), ROLES)
 
+    def test_rejected_combination_keeps_only_individual_answers(self):
+        self.ask.side_effect = [decision(summary="Invented connection."), ruling(*ROLES, result="insufficient")]
+        text = self.combine(result)
+        self.assertNotIn("Invented connection", text)
+        self.assertIn("Joint answer unverified", text)
+        self.assertIn("Jane checked", text)
+        self.assertIn("Lorry checked", text)
+
     def test_peer_check_sends_only_original_question_and_fixed_focus(self):
         def read(role, text, uid, *, focus=""):
             return result(role, text, uid, focus=focus, peer="Lorry:totals" if role == "Jane" else "")
@@ -62,8 +72,8 @@ class JointChecks(unittest.TestCase):
         self.assertEqual(self.combine(calls), "Both checked.")
         self.assertEqual(calls.call_count, 3)
         calls.assert_called_with("Lorry", QUESTION, 17, focus="totals")
-        self.assertEqual(self.ask.call_count, 1)
-        self.assertEqual(self.ask.call_args.args[1]["context"]["rechecked"], "Lorry:totals")
+        self.assertEqual(self.ask.call_count, 2)
+        self.assertEqual(self.ask.call_args_list[-2].args[1]["context"]["rechecked"], "Lorry:totals")
 
     def test_supervisor_peer_option_is_bounded(self):
         turn = reasoning.Turn(QUESTION, "", supervisor_role="Jane",
@@ -81,14 +91,14 @@ class JointChecks(unittest.TestCase):
         def read(role, text, uid, *, focus=""):
             month = "2026-02" if role == "Jane" and not focus else "2026-01"
             return result(role, text, uid, focus=focus, month=month)
-        self.ask.side_effect = [decision("recheck", "Jane:timing", "Untrusted extra text."), decision()]
+        self.ask.side_effect = [decision("recheck", "Jane:timing", "Untrusted extra text."), decision(), ruling(*ROLES)]
         calls = Mock(side_effect=read)
         self.assertEqual(self.combine(calls), "Both checked.")
         calls.assert_called_with("Jane", QUESTION, 17, focus="timing")
         self.assertTrue(self.ask.call_args_list[0].args[1]["context"]["requested_periods_disjoint"])
         self.assertNotIn("2026-02", str(self.ask.call_args.args[1]))
         self.assertNotIn("Untrusted extra text", str(calls.call_args_list))
-        self.assertEqual(self.ask.call_args.args[2]["properties"]["follow_up"]["enum"], ["none"])
+        self.assertEqual(self.ask.call_args_list[-2].args[2]["properties"]["follow_up"]["enum"], ["none"])
 
     def test_period_conflict_overrides_unsupported_combination(self):
         def read(role, text, uid):
@@ -135,6 +145,7 @@ class JointChecks(unittest.TestCase):
                 self.ask.assert_not_called()
 
     def test_invalid_citations_commands_and_recursive_rechecks(self):
+        self.ask.side_effect = None
         for response in (decision(citations={"Jane": ["R2"], "Lorry": ["R1"]}),
                          decision(citations={"Jane": ["R1"]}), decision("recheck", "Austin:status"),
                          decision(summary="I deleted your tasks."), decision(tool="write"), "{"):
@@ -149,6 +160,7 @@ class JointChecks(unittest.TestCase):
         self.assertEqual(read.call_count, 3)
 
     def test_deadline_and_authority_limits(self):
+        self.ask.side_effect = None
         self.ask.return_value = decision("recheck", "Jane:coverage")
         with patch.object(worker, "AGENT_TURN_SECONDS", 20):
             read = Mock(side_effect=result)

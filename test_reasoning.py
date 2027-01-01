@@ -13,6 +13,7 @@ import planning
 import production
 import reasoning
 import worker
+from test_delegation import lookup as scoped
 
 
 def choose(tool, summary=""):
@@ -59,7 +60,7 @@ class Conversations(unittest.TestCase):
         with self.db as db:
             db.execute("UPDATE entries SET category='transfer' WHERE day=?", (self.last.isoformat(),))
         answer = self.process("Did I pay it last month?", '{"agent":"Lorry"}',
-                              choose("rent_history"), choose("finish", "I found a transfer. Check #1."))
+                              scoped("rent_history"), choose("finish", "I found a transfer. Check #1."))
         self.assertIn("transfer", answer)
         router, lookup, result = [call.args[1] for call in self.model.call_args_list]
         self.assertEqual(router["recent_specialist"], "Lorry")
@@ -98,19 +99,19 @@ class Conversations(unittest.TestCase):
             self.assertNotIn("record_rent", self.model.call_args.args[1]["tools"])
             self.assertNotIn("Saved", reply)
             self.assertNotIn("record_rent", self.model.call_args.args[2]["properties"]["tool"]["enum"])
-        self.process("Lorry, are these statements current?", choose("accounts"), choose("record_rent"), choose("record_rent"))
+        self.process("Lorry, are these statements current?", scoped("accounts"), choose("record_rent"), choose("record_rent"))
         self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
 
     def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
-        self.process("Jane, help me prioritize", choose("clarify", "Is the physics seminar urgent?"))
+        self.process("Jane, help me prioritize", scoped("clarify", "Is the physics seminar urgent?"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
         self.assertIn("goal", worker.previous_read("Jane"))
-        self.process("Jane, yes, it is", choose("chat", "Put the seminar first."))
+        self.process("Jane, yes, it is", scoped("chat", "Put the seminar first."))
         self.assertIn("physics", str(self.model.call_args.args[1]["context"]))
-        self.process("Austin, tell me about Slurm", choose("chat", "It schedules jobs."))
+        self.process("Austin, tell me about Slurm", scoped("chat", "It schedules jobs."))
         self.assertNotIn("physics", str(self.model.call_args.args[1]))
         self.send.return_value = {"accepted": False}
-        self.process("Jane, I changed my mind", choose("chat", "Okay."))
+        self.process("Jane, I changed my mind", scoped("chat", "Okay."))
         self.assertEqual(len(worker.load()["chats"]["Jane"]), 2)
         self.send.return_value = {"accepted": True}
         self.process("/clear")
@@ -118,7 +119,7 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, anything still waiting?", choose("jobs"), choose("finish", "Partial queue."))
+            self.process("Austin, anything still waiting?", scoped("jobs"), choose("finish", "Partial queue."))
             read.assert_called_once()
             view = self.model.call_args.args[1]["observations"]["jobs"]
             self.assertEqual(view.strip(), ("PENDING " * 500).strip())
@@ -126,7 +127,7 @@ class Conversations(unittest.TestCase):
     def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
-            reply = self.process("Austin, anything still waiting?", choose("jobs"),
+            reply = self.process("Austin, anything still waiting?", scoped("jobs"),
                                  json.dumps(dict(tool="job", summary="", arguments={"job_id":"123_4"})), choose("finish", "123_4 has now started."))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")

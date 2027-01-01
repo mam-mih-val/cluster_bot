@@ -142,7 +142,15 @@ class Split(unittest.TestCase):
                     properties = payload.get("format", {}).get("properties", {})
                     if "goals" in properties:
                         role = json.loads(payload["messages"][1]["content"])["specialist"]
-                        answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"])
+                        source = "tasks" if role == "Jane" else "accounts"
+                        answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"],
+                                      scope=dict(intent="lookup", steps=[dict(source=source, after="none",
+                                                                              all_pages=False)], months=[]))
+                    if "finding" in properties:
+                        answer = dict(finding="Checked.", uncertainty="", citations=["R1"])
+                    if "ruling" in properties:
+                        data = json.loads(payload["messages"][1]["content"])
+                        answer = dict(ruling="approve", citations=data["required"], reason="Checked.")
                     if "verdict" in properties:
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "agent" in payload.get("format", {}).get("properties", {}):
@@ -168,7 +176,8 @@ class Split(unittest.TestCase):
                         elif data["observations"]:
                             answer = dict(tool="finish", summary="No matching debit in the imported months.")
                         else:
-                            answer = dict(tool="rent_history", summary="")
+                            answer = dict(tool="rent_history", summary="", scope=dict(intent="lookup", months=[],
+                                          steps=[dict(source="rent_history", after="none", all_pages=False)]))
                     content = json.dumps(answer)
                     if payload.get("stream") and not payload.get("format"):
                         data = json.loads(payload["messages"][1]["content"])

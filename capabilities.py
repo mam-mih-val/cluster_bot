@@ -28,9 +28,9 @@ def to_cents(amount):
     return int(cents)
 
 
-def page_of(rows, page, source, **coverage):
-    return {"source": source, **coverage, "page": page, "rows": rows[:SIZE],
-            "next_page": page + 1 if len(rows) > SIZE else None}
+def page_of(rows, page, source, *, size=SIZE, **coverage):
+    return {"source": source, **coverage, "page": page, "rows": rows[:size],
+            "next_page": page + 1 if len(rows) > size else None}
 
 
 def interval(start, end, default_start, default_end):
@@ -303,14 +303,30 @@ def calendar(turn, reference, *, start=None, end=None, page=1):
     return result
 
 
-def queue_page(report, page):
+def queue_window(page):
+    """Keep quick snapshots small. Spend subsequent read slots on larger pages."""
+    if page == 1:
+        return 1, SIZE
+    size = 2 * SIZE
+    return SIZE + 1 + (page - 2) * size, size
+
+
+def queue_page(report, page, boundaries=None):
     rows = []
     for line in report.splitlines():
         if re.match(r"^[0-9]", line) and "|" in line:
             rows.append(line.split("|"))
+    _, size = queue_window(page)
+    if boundaries is not None:
+        # Keep the extra row's ID local. A queue that shifted at this boundary
+        # cannot establish complete coverage, even if every command succeeded.
+        if page in boundaries and (not rows or rows[0][0] != boundaries[page]):
+            return {"status": "partial", "reason": "Slurm queue changed between reads."}
+        if len(rows) > size:
+            boundaries[page + 1] = rows[size][0]
     if not rows:
         return report
-    result = page_of(rows, page, "Slurm", columns=report.splitlines()[0], snapshot="live at each query")
+    result = page_of(rows, page, "Slurm", size=size, columns=report.splitlines()[0], snapshot="live at each query")
     if report.endswith("[truncated]"):
         result["truncated"] = True
     return result

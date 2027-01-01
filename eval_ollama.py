@@ -96,6 +96,11 @@ def evaluate(collect=None):
                           clarification=bool(hint) == clarify,
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
+            if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
+                    "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
+                counts = trace.get("context_counts", {})
+                checks["delegated"] = counts.get("assistant_reports", 0) >= (2 if case in ("compound", "joint") else 1)
+                checks["approved"] = counts.get("final_approve", 0) >= (3 if case == "joint" else 1)
             if calls is not None:
                 checks["calls"] = trace["calls"] == calls
             if case in ("queue_indirect", "queue_ru"):

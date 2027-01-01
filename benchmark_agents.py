@@ -171,6 +171,8 @@ def main(argv=None):
                       personal_thinking=worker.PERSONAL_THINKING if mode == "configured" else mode == "on",
                       austin_thinking=worker.AUSTIN_THINKING if mode == "configured" else mode == "on",
                       parallel=worker.TEAM_PARALLEL, supervision=worker.AGENT_SUPERVISION,
+                      delegation=worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION,
+                      max_calls=worker.AGENT_MAX_CALLS, serial_inference=worker.SERIAL_INFERENCE,
                       turn_seconds=worker.AGENT_TURN_SECONDS)
         result = run(config, args.repeat)
         if baseline is not None:

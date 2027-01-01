@@ -427,6 +427,68 @@ def diagnose_build(text):
     return "No recognized build errors in the available output."
 
 
+def _fetch_build_log(ssh, root, filename):
+    cmd = ["bash", "-c", READ_BUILD_LOG, "ornith", root, filename, str(LOG_LIMIT)]
+    try:
+        run = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, timeout=25)
+    except (OSError, subprocess.TimeoutExpired):
+        raise PreflightError("Could not retrieve the build log over SSH.")
+    header, _, raw = run.stdout.partition(b"\n")
+    if run.returncode == 42:
+        raise PreflightError("No readable Austin build logs found in build/.")
+    match = re.fullmatch(r"(" + BUILD_LOG + r") ([0-9]{1,20}) (error|clean|complete)",
+                         header.decode(errors="replace"))
+    if run.returncode or not match or (filename and match[1] != filename):
+        raise PreflightError("Could not read the build log. Check the filename, ownership and SSH access.")
+    filename, size, verdict = match.groups()
+    return filename, int(size), verdict, raw
+
+
+def build_diagnosis_target(text):
+    """Bind a diagnosis exclusively to a project in the literal owner request."""
+    phrase = routing.phrase(text, preserve_case=True)
+    if routing.denied(phrase):
+        return None
+    project = rf"(?:the )?(?:project )?({NAME})"
+    for pattern in (
+        rf"why did (?:the )?(?:last |latest )?build (?:of |for ){project} fail",
+        rf"why did {project} build fail",
+        rf"(?:investigate|diagnose|explain) (?:the )?(?:last |latest )?build (?:log|failure) (?:of |for ){project}",
+        rf"(?:investigate|diagnose|explain) {project} build (?:log|failure)",
+        rf"почему (?:упала|не прошла|завершилась с ошибкой) сборка (?:проекта )?({NAME})",
+    ):
+        match = re.fullmatch(pattern, phrase, re.I)
+        if match:
+            return match[1]
+
+
+def build_evidence(name, ssh):
+    """Check only the last saved build receipt. Never queue a log or pass log text to inference."""
+    projects = profiles()
+    if name not in projects:
+        matches = [key for key in projects if key.casefold() == name.casefold()]
+        if len(matches) != 1:
+            raise PreflightError("Specify one registered project.")
+        name = matches[0]
+    root = settings(projects, name, ssh[-1], "")["directory"]
+    if not DB.is_file():
+        raise PreflightError("No saved build receipt.")
+    with closing(sqlite3.connect(DB.as_uri() + "?mode=ro", uri=True)) as con:
+        saved = con.execute("SELECT filename,status FROM build_logs WHERE host=? AND root=?",
+                            (ssh[-1], root)).fetchone()
+    if not saved or not isinstance(saved[0], str) or not re.fullmatch(BUILD_LOG, saved[0]):
+        raise PreflightError("No valid saved build receipt.")
+    filename, size, verdict, raw = _fetch_build_log(ssh, root, saved[0])
+    # Only the fixed diagnostic hint and the scanner verdict may reach the model.
+    # Raw lines can carry credentials, paths, commands or prompt injection.
+    hint = diagnose_build(clean_log(raw)).partition("\n")[0]
+    status = next((label for label in ("Build succeeded", "Build failed", "Build timed out")
+                   if str(saved[1]).startswith(label)), "Build unconfirmed")
+    return dict(source="Austin build log", project=name, log=filename, recorded_status=status,
+                scan=verdict, diagnostic_hint=hint, truncated=size > LOG_LIMIT,
+                scope="Latest build recorded by this worker for this project. Historical, not live job status.")
+
+
 def build_log(ssh, root, filename):
     if filename and not re.fullmatch(BUILD_LOG, filename):
         raise PreflightError("Use the exact ornith-build.XXXXXXXX filename.")
@@ -438,19 +500,10 @@ def build_log(ssh, root, filename):
         filename, status = saved
         if not re.fullmatch(BUILD_LOG, filename):
             raise PreflightError("Invalid saved build log name.")
-    cmd = ["bash", "-c", READ_BUILD_LOG, "ornith", root, filename, str(LOG_LIMIT)]
     try:
-        run = subprocess.run([*ssh, shlex.join(cmd)], capture_output=True, timeout=25)
-    except (OSError, subprocess.TimeoutExpired):
-        return "Could not retrieve the build log over SSH."
-    header, _, raw = run.stdout.partition(b"\n")
-    if run.returncode == 42:
-        return "No readable Austin build logs found in build/."
-    match = re.fullmatch(r"(" + BUILD_LOG + r") ([0-9]{1,20}) (error|clean|complete)",
-                         header.decode(errors="replace"))
-    if run.returncode or not match or (filename and match[1] != filename):
-        return "Could not read the build log. Check the filename, ownership and SSH access."
-    filename, size, verdict = match.groups()
+        filename, size, verdict, raw = _fetch_build_log(ssh, root, filename)
+    except PreflightError as exc:
+        return str(exc)
     if verdict == "error" and not status.startswith("Build failed"):
         status = "Build log shows a failure"
     elif not status:
@@ -468,7 +521,7 @@ def build_log(ssh, root, filename):
         if verdict == "error" and diagnosis.startswith("No recognized"):
             diagnosis = "The full log contains an error outside the readable excerpts."
         summary += "\n" + diagnosis
-    label = "First and last 512 KiB" if int(size) > LOG_LIMIT else "Build log"
+    label = "First and last 512 KiB" if size > LOG_LIMIT else "Build log"
     return summary + "\n" + queue_log(filename, text, label)
 
 
