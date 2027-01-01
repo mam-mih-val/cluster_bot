@@ -231,6 +231,20 @@ class AgentRouting(IsolatedWorker):
             with patch.object(worker, "personal_model", return_value=raw):
                 self.assertIsNone(worker.choose_agent("anything due?"))
 
+    def test_remerge_flo_preview(self):
+        text = "merger one more time and resume from the correlation step"
+        for request in (text, "merge again and continue at correlations", "re-merge then restart from correlations"):
+            self.assertEqual(worker.route_voice("Hey, Austin, " + request), ("Austin", "/flo remerge"))
+        for request in ("do not " + text, text + " and delete the old files", "merge again"):
+            self.assertNotEqual(worker.route_voice("Austin, " + request)[1], "/flo remerge")
+        with (patch.object(worker, "AUTH", "key"),
+              patch.object(worker, "personal_model", side_effect=AssertionError),
+              patch.object(production, "remerge_preview", return_value=("Approve?", "token")) as preview,
+              patch.object(worker, "relay", return_value={"accepted": True}) as send):
+            worker.process({"id": 1, "lease": "x", "prompt": "Hey, Austin, " + text})
+            preview.assert_called_once()
+            self.assertEqual(send.call_args.args[1]["approval"], "token")
+
     def test_resume_flo_direct_preview(self):
         self.assertEqual(worker.route_voice("Austin, resume flo ncx-flo jam2.md2.2026.12.31"),
                          ("Austin", "/flo ncx-flo jam2.md2.2026.12.31 resume"))

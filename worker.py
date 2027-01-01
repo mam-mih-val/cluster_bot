@@ -526,6 +526,12 @@ def route_voice(prompt):
         return direct
 
     if voice in (None, "Austin"):
+        if re.fullmatch(
+                r"(?:(?:can|could|would) you )?(?:please )?"
+                r"(?:re-?merge|merger?(?: (?:the )?(?:fill|calibration)(?: files)?)? (?:again|one more time))"
+                r",? (?:and |then |and then )?(?:resume|continue|restart) (?:from|at|with) "
+                r"(?:the )?correlations?(?: step| stage)?", prompt.rstrip(".!?"), re.I):
+            return "Austin", "/flo remerge"
         resume = re.fullmatch(rf"(?:please )?resume flo ({production.NAME}) ({production.NAME})", prompt, re.I)
         if resume:
             return "Austin", f"/flo {resume[1]} {resume[2]} resume"

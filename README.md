@@ -1669,6 +1669,16 @@ array wait, it resumes checking the saved job ID. If it restarts during a
 write, it marks the run as interrupted. Check the files and job status before
 starting another run. The PDF delivery queue retries failed uploads separately.
 
+### Repeat the calibration merge before correlations
+
+Send `/flo remerge` or “Austin, merge again and resume from the correlation step”.
+Austin uses the failed FLO run in focus, even with an empty Slurm queue.
+Check the source and proposed `SOURCE_RUN-remerge` destination before approving.
+This uses `/flo PROJECT NEW_RUN auto from-fill SOURCE_RUN`, including its Git
+update and build. It copies all completed fill files into a fresh directory,
+reruns calibration, correlations, final merge and reporting, and preserves the
+original run. Use the full command to select a different source or unused name.
+
 ### Resume a failed FLO automation
 
 Send `/flo PROJECT RUN resume` or “Austin, resume flo PROJECT RUN”.

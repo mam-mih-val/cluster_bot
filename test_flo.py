@@ -433,6 +433,34 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         path.write_text(f'#!/bin/bash\ntest -s "$1" || exit 1\nexit {code}\n')
         path.chmod(0o700)
 
+    def test_remerge_from_failed_focus(self):
+        self.ready_at("calibrate")
+        work = self.root / "output/first"
+        original = work / "CnSn.h16.root"
+        original.write_text("previous calibration")
+        self.tick_until("first", "failed")
+        preview, token = self.request("/flo remerge")
+        self.assertIn("flo/first", preview)
+        self.assertIn("first-remerge", preview)
+        self.assertIn("sbatch correlations", preview)
+        self.assertNotIn("sbatch fill", preview)
+        new = work.with_name("first-remerge")
+        self.assertFalse(new.exists())
+        self.assertIn("Queued", self.request("/approve " + token)[0])
+        self.tick_until("first-remerge", "complete")
+        self.assertEqual(original.read_text(), "previous calibration")
+        self.assertEqual((new / "CnSn.h16.root").read_text(), "task\ntask\n")
+        self.assertTrue((new / "report.first-remerge.pdf").exists())
+        with self.assertRaisesRegex(prod.PreflightError, "No failed"):
+            self.request("/flo remerge")
+
+    def test_remerge_requires_completed_fill(self):
+        self.ready_at("fill")
+        with prod.closing(prod.chain_db()) as con:
+            con.execute("UPDATE chains SET state='failed'")
+        with self.assertRaisesRegex(prod.PreflightError, "complete fill"):
+            self.request("/flo remerge")
+
     def test_resume_legacy_published_calibration(self):
         self.ready_at("calibrate")
         self.lose_reply("calibrate")

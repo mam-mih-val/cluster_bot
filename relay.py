@@ -204,6 +204,7 @@ HELP_TOPICS = {
 /flo PROJECT RUN auto only SOURCE_RUN · correlations and merge, skip PDF
 /flo PROJECT RUN status · check progress
 /flo PROJECT RUN stop · stop automation
+/flo remerge · preview a new run from the failed run’s fill files
 /flo PROJECT RUN resume · preview remaining stages after failure
 
 Single stages

@@ -870,6 +870,8 @@ def handle(prompt, host, ssh):
             return project_command(plan["registration"], host, ssh, plan)
         action, name, script, out = plan["request"]
     elif action == "flo":
+        if words[1:] == ["remerge"]:
+            return remerge_preview(ssh)
         if len(words) == 4 and words[3] == "resume":
             return resume_chain(ssh, *words[1:3])
         if len(words) > 3 and words[3] in ("auto", "status", "stop"):
@@ -1815,6 +1817,29 @@ def chain_status(ssh, name, run):
     state, detail, delivery, body = row
     return (f"{name}/{run} · {state} · {delivery_detail(detail, delivery)}"
             + calibration_status(ssh, name, run, body, state, detail))
+
+
+def remerge_preview(ssh):
+    """Use saved FLO focus only to propose a new, explicitly named run."""
+    usage = "Send /flo PROJECT NEW_RUN auto from-fill SOURCE_RUN to choose the source and destination."
+    row = focused_run()
+    if not row or row[2] != "failed":
+        raise PreflightError("No failed FLO run in focus. " + usage)
+    name, source, _, _, body, _ = row
+    data = json.loads(body)
+    if (data.get("chain", [])[:2] != [name, source] or not data.get("steps")
+            or data["steps"][0] not in ("calibrate", "correlations", "merge", "report")
+            or data.get("mode") not in ("full", "from-fill") or data.get("skipped", {}).get("fill")):
+        raise PreflightError(f"Cannot confirm a complete fill stage for {name}/{source}. " + usage)
+    run = source + "-remerge"
+    if not re.fullmatch(NAME, run):
+        raise PreflightError("Choose a shorter destination. " + usage)
+    try:
+        preview, token = chain_request(ssh, [name, run, "auto", "from-fill", source])
+    except PreflightError as exc:
+        raise PreflightError(f"{name}/{source} → {run} · {exc} {usage}") from exc
+    return (f"Rebuild calibration from {name}/{source} in a new run, {run}. "
+            "Keep the original outputs and skip fill submission.\n" + preview), token
 
 
 def resume_chain(ssh, name, run, approved=None):
