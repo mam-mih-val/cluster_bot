@@ -23,6 +23,18 @@ class Planning(unittest.TestCase):
     def plan(self, text):
         return planning.handle(self.db, planning.parse(text), self.today)
 
+    def test_month_slots_are_not_write_instructions(self):
+        for text in ("Show me the budget for January", "January budget?", "What's my plan in Jan 2027?"):
+            self.assertEqual(planning.month_request(text, self.today), planning.Request("show", period="2027-01"))
+        for text in ("Please allocate 45k RUB to housing in Jan", "January, reserve 45,000 RUB for housing"):
+            self.assertEqual(planning.month_request(text, self.today),
+                             planning.Request("draft", "RUB", "housing", 4500000, "2027-01"))
+        for text in ("Plan 45k RUB for housing 2027-01", "Don't plan 45000 for housing in January",
+                     "Plan -45000 housing January", "Plan 45k or 50k for housing in January",
+                     "Compare my January budget with March", "Plan 40k for housing and health for January",
+                     "January budget and show my spending", "Reserve 45k for housing January 2027 and repeat"):
+            self.assertIsNone(planning.month_request(text, self.today), text)
+
     def test_carry_forward_and_override(self):
         self.plan("Plan 40k RUB for housing")
         self.plan("Set my monthly budget to 200,000 RUB")

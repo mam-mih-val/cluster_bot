@@ -11,6 +11,7 @@ import planning
 import secretary
 
 PAGE = {"type": "integer", "minimum": 1, "maximum": 1000}
+MONTH = {"type": "string", "pattern": r"[0-9]{4}-(?:0[1-9]|1[0-2])"}
 DAY = {"type": "string", "pattern": r"[0-9]{4}-[0-9]{2}-[0-9]{2}"}
 CURRENCY = {"type": "string", "pattern": "[A-Z]{3}"}
 CATEGORY = {"type": "string", "enum": sorted(lorry.CHARGE_CATEGORIES)}
@@ -210,7 +211,7 @@ def finance(turn, con, *, proposals=True):
     turn.register("spending_overview",
                   "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
                   lambda **args: spending_overview(con, **args), currency=CURRENCY,
-                  month={"type": "string", "pattern": r"[0-9]{4}-(?:0[1-9]|1[0-2])"})
+                  month=MONTH)
     turn.register("payment_matches",
                   "Check a past payment across categories and transfers. Give amount in currency units. "
                   "For a specific date supply day (YYYY-MM-DD) to compare exact debits within 3 days. "

@@ -98,6 +98,67 @@ def draft_period(period, today):
         return f"{today.year + (month < today.month):04d}-{month:02d}"
 
 
+def month_request(text, today=None):
+    """Bind unambiguous month, money and category slots for reads and drafts only."""
+    # Keep the literal write grammar separate. In particular, normalizing a
+    # conversational prefix must never turn the resulting text into a write.
+    q = " ".join(text.casefold().replace("’", "'").split()).strip(" .!?")
+    tokens = q.replace(",", " ").split()
+    if not {"budget", "plan", "allocate", "reserve"}.intersection(tokens):
+        return None
+    literal = parse(text)
+    if literal and literal.action in ("set", "remove"):
+        return None
+    today = today or date.today()
+    names = {label.lower(): n for n in range(1, 13) for label in (month_name[n], month_abbr[n])}
+    periods = []
+    words = q.replace("public transport", "public_transport").split()
+    rest = []
+    while words:
+        word = words.pop(0).strip(",")
+        if word in names:
+            if words and re.fullmatch(r"[12][0-9]{3}", words[0].strip(",")):
+                periods.append(f"{words.pop(0).strip(',')}-{names[word]:02d}")
+            else:
+                periods.append(draft_period(word, today))
+        elif word in ("this", "next") and words and words[0] == "month":
+            periods.append(draft_period(word + " " + words.pop(0), today))
+        elif re.fullmatch(r"[12][0-9]{3}-(?:0[1-9]|1[0-2])", word):
+            periods.append(word)
+        else:
+            rest.append(word)
+    if len(periods) != 1:
+        return None
+    # Consume only known slots. Unknown modifiers, negations, comparisons,
+    # multiple amounts and additional instructions stay with the selector.
+    remaining = " ".join(rest)
+    amounts = list(numeric_literals(remaining))
+    if len(amounts) > 1:
+        return None
+    if amounts:
+        amount = amounts[0]
+        remaining = remaining[:amount.start()] + " " + remaining[amount.end():]
+    terms = set(remaining.split())
+    currencies_found = terms & {"rub", "₽", "usd", "eur", "gbp", "cny", "inr", "cad", "jpy", "chf"}
+    if len(currencies_found) > 1:
+        return None
+    currency = next(iter(currencies_found), "").upper().replace("₽", "RUB")
+    terms -= currencies_found
+    terms -= set("okay ok please could can would you me i my a an the as for in on to of".split())
+    if not amounts:
+        if terms & {"plan", "budget"} and terms <= set("plan budget show tell review check what what's is saved".split()):
+            return Request("show", currency, period=periods[0])
+        return None
+    categories = terms & (lorry.CATEGORIES | {"public_transport", "total"})
+    if len(categories) != 1 or not terms & {"plan", "allocate", "reserve", "budget"}:
+        return None
+    if terms - categories - {"plan", "allocate", "reserve", "budget", "towards", "expense", "expenses"}:
+        return None
+    cents = amount_cents(amounts[0]["amount"])
+    if 0 < cents <= 10**14:
+        return Request("draft", currency, categories.pop().replace("_", " "), cents, periods[0])
+
+
 def draft(con, category, cents, currency="", period="", today=None):
     """Return a copyable owner instruction. Model interpretations never edit a plan."""
     available = currencies(con)
@@ -164,9 +225,13 @@ def overview(con, currency, month):
 
 
 def handle(con, req, today=None):
-    if req.action == "help":
+    if req.action == "draft":
+        return draft(con, req.category, req.cents, req.currency, req.period, today)
+    if req.action not in ("show", "set", "remove"):
         return HELP
     available = currencies(con)
+    if req.action == "show" and not available and not req.currency:
+        return "No saved budgets or imported currencies yet."
     if req.action == "show" and not req.currency and len(available) > 1:
         # A read can present separate plans. Never choose a write currency this way.
         return "\n\n".join(handle(con, Request("show", cur, period=req.period), today) for cur in available)

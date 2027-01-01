@@ -46,12 +46,15 @@ python3 benchmark_agents.py --contexts 16384 32768 --repeat 3 --baseline baselin
 ```
 
 Each repetition warms the model, creates temporary databases, then runs
-21 scenarios in order. Some are follow-ups and depend on earlier turns.
+24 scenarios in order. Some are follow-ups and depend on earlier turns.
 The checks cover evidence, tool selection, clarification, expected ledger
 state, unsupported actions, joint synthesis, a changed historical failure
-and an error buried in a long log. The last two prompts ask for the same
+and an error buried in a long log. Two prompts ask for the same
 Slurm queue in indirect English and Russian. Both must read two pages and
-report the first and last job IDs. Keyword checks can miss paraphrases or
+report the first and last job IDs. The final three cases read the January
+budget, ask for a currency for a housing allocation, and show a preview
+after the currency reply. Each must use zero model calls and preserve the
+saved plan. Keyword checks can miss paraphrases or
 accept misleading answers. Inspect the answers before drawing conclusions.
 A recovered inference issue can still fail the model check.
 

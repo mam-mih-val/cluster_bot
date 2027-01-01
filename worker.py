@@ -607,6 +607,8 @@ def route_voice(prompt):
             return "Jane", "/mail " + prompt
 
     if voice in (None, "Lorry"):
+        if planning.month_request(prompt):
+            return "Lorry", prompt
         if not routing.NEGATIVE.search(phrase) and investigation.requested(prompt):
             return "Lorry", prompt
         if (plan := planning.parse(prompt)) and (voice or plan.action != "help"):
@@ -1287,6 +1289,19 @@ def lorry_tools(turn, con, job_id, reference):
         turn.tools[key] = (description, lambda c=cmd: personal.read_finance(con, c, job_id, personal_model))
     tools.finance(turn, con)
     investigation.add_tools(turn, con)
+
+    def read_plan(month="", currency=""):
+        month = month or datetime.now().strftime("%Y-%m")
+        available = turn.context["available_currencies"]
+        if currency and available and currency not in available:
+            return reasoning.Unavailable("No records for that currency. Available: " + ", ".join(available))
+        result = planning.handle(con, planning.Request("show", currency, period=month))
+        return dict(source="saved plan", month=month, currency=currency, report=result)
+
+    turn.short_reports["plan"] = lambda value: value["report"] if isinstance(value, dict) else value
+
+    turn.register("plan", "Saved budget limits and category targets versus spending. Optional YYYY-MM and currency.",
+                  read_plan, month=tools.MONTH, currency=tools.CURRENCY)
     turn.selection_guidance = (
         "Use spending_overview for broad living costs. One category cannot establish a total. "
         "For a past payment use payment_matches with the stated amount and day if known, even "
@@ -1307,6 +1322,7 @@ def lorry_tools(turn, con, job_id, reference):
             read = lambda: lorry.spending_total(con, spending)
         turn.bind_read("spending", "Requested period, currency and merchant", read)
     elif plan and plan.action == "show":
+        turn.parameters.pop("plan", None)
         turn.bind_read("plan", "Requested spending plan", lambda: planning.handle(con, plan))
     elif (intent := lorry.ledger_request(turn.question)) and intent[0] == "payments":
         # A match by amount or label is only a lead. Keep the investigation open.
@@ -1476,6 +1492,29 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if phrase in ("hi", "hey", "hello") or (routing.denied(phrase) and not stop_question):
         return None
     if voice == "Lorry":
+        # These requests have all the slots needed for a read or a preview.
+        # Rebind only the original owner text. Never pass it to the write path.
+        bound = planning.month_request(text)
+        if continuation and not bound:
+            pending = previous_read(voice).get("pending_draft", {})
+            if text.upper() in pending.get("choices", []):
+                prior = planning.month_request(pending["source"])
+                if prior and prior.action == "draft" and prior.period == pending["month"]:
+                    bound = planning.Request("draft", text.upper(), prior.category, prior.cents, prior.period)
+        if bound:
+            with personal.closing(personal.database()) as con:
+                con.execute("PRAGMA query_only=ON")
+                key = "plan" if bound.action == "show" else "propose_target"
+                start = time.monotonic()
+                answer = planning.handle(con, bound)
+                diagnostics.tool(key, start, "read" if key == "plan" else "draft")
+                if bound.action == "draft" and not bound.currency and reference is not None and LIMIT:
+                    choices = planning.currencies(con)
+                    if len(choices) > 1:
+                        reference["pending_draft"] = dict(source=text, choices=choices, month=bound.period)
+                if memory is not None:
+                    memory.update(question=text, tools=[key])
+                return answer
         intent = lorry.ledger_request(routed)
         plan = planning.parse(routed)
         if (intent and intent[0] != "payments") or (plan and plan.action in ("set", "remove")):
@@ -1661,7 +1700,8 @@ def resolve_followup(job, original):
             job.update(voice=role, prompt=request)
             return
     if (job.get("chat_hint") == "Lorry" and voice in (None, "Lorry")
-            and request.upper() in previous_read("Lorry").get("pending_rent", {}).get("choices", [])):
+            and any(request.upper() in previous_read("Lorry").get(name, {}).get("choices", [])
+                    for name in ("pending_rent", "pending_draft"))):
         job.update(voice="Lorry", prompt=request)
         return
     if text in ("is it done", "is it finished", "what's the status", "what happened to it",

@@ -389,6 +389,7 @@ class Turn:
     failures: list = field(default_factory=list)
     feedback: str = ""
     retry_tool: str = ""
+    validation_stage: str = ""
     events: dict = field(default_factory=dict)
     event_order: list = field(default_factory=list)
     short_reports: dict[str, Callable] = field(default_factory=dict)
@@ -554,7 +555,8 @@ class Turn:
         schema = {"type": "object", "additionalProperties": False, "required": ["tool"],
                   "properties": properties}
         sources = [name for name in self.tools if name not in self.stops]
-        if sources and not self.actions and not self.receipt and "read_scope" not in self.context:
+        if (sources and not self.actions and not self.receipt and "read_scope" not in self.context
+                and self.retry_tool not in self.stops):
             properties["scope"] = scope_schema(sources)
             schema["required"].append("scope")
         data = {"question": self.question, "tools": available,
@@ -571,11 +573,17 @@ class Turn:
                 data["review_gap"] = self.supervisor.gap
         if self.feedback:
             data["correction"] = self.feedback
+            if self.retry_tool:
+                data["required_arguments"] = [k for k, v in self.parameters[self.retry_tool].items()
+                                              if v.get("required")]
         if self.failures:
             data["failed_checks"] = self.failures
         guidance = [self.instructions, self.selection_guidance, POLICY]
         if "scope" in properties:
             guidance.append(SCOPE_GUIDANCE)
+        if self.retry_tool:
+            guidance.append("Use only the listed tool and its exact argument names. Include required_arguments. "
+                            "Omit unknown optional fields. If a required input is unknown, choose clarify.")
         if self.dependencies:
             guidance.append("Respect context.read_scope. Use fresh prerequisite results to bind dependent "
                             "arguments. If a prerequisite is unavailable, explain the gap or clarify.")
@@ -598,14 +606,17 @@ class Turn:
         raw = ask(" ".join(filter(None, guidance)), data, schema, think=think and self.review and not self.planning_failed, stage="select")
         if not raw:
             return "unavailable", "", {}, False
+        self.validation_stage = "json"
         try:
             reply = json.loads(raw)
         except (TypeError, ValueError, RecursionError):
             raise InvalidDecision("Return only a JSON object matching the schema.")
+        self.validation_stage = "choice"
         if (not isinstance(reply, dict) or reply.keys() - properties.keys()
                 or reply.get("tool") not in choices or not isinstance(reply.get("summary", ""), str)):
             raise InvalidDecision("Choose a listed tool. Check outstanding goals before finishing.")
         key, text = reply["tool"], reply.get("summary", "").strip()
+        self.validation_stage = "arguments"
         args = reply.get("arguments", {})
         try:
             validate(args, self.parameters.get(key, {}))
@@ -616,6 +627,7 @@ class Turn:
                 self.retry_tool = key
             raise
         self.retry_tool = ""
+        self.validation_stage = "checks"
         checks = reply.get("checks", [])
         if (not isinstance(checks, list) or len(checks) > self.limit or any(k not in reads for k in checks)
                 or checks and key not in reads):
@@ -628,7 +640,13 @@ class Turn:
         if type(final_read) is not bool or (final_read and key not in reads):
             raise InvalidDecision("Only mark a read as final.")
         if "scope" in reply:
-            self.apply_scope(reply["scope"], sources, key)
+            self.validation_stage = "scope"
+            try:
+                self.apply_scope(reply["scope"], sources, key)
+            except InvalidDecision:
+                if key in self.stops:
+                    self.retry_tool = key
+                raise
             if not self.ready(key):
                 raise InvalidDecision("Read the prerequisite first.")
             if key == "finish" and self.exhaustive_tools:
@@ -638,6 +656,7 @@ class Turn:
             if key == "finish" and self.remaining():
                 raise InvalidDecision("Complete the planned reads before finishing.")
             self.start_review(ask, think)
+        self.validation_stage = "response"
         if key in ("finish", "clarify", "chat"):
             if key == "clarify" and not text.endswith(("?", "？")):
                 raise InvalidDecision("Supply a response or a complete clarification question.")
@@ -983,6 +1002,7 @@ class Turn:
                 return "Partial result. " + " ".join(self.conflicts), "partial"
             try:
                 key, text, args, final_read = self.decide(ask, think)
+                self.validation_stage = "read"
                 if key == "unavailable":
                     return self.incomplete(key)
                 if key == "finish" and self.supervisor:
@@ -1041,11 +1061,29 @@ class Turn:
                     if text:
                         return text, "partial"
                     return self.incomplete("unavailable")
+                diagnostics.context_count("rejected_" + self.validation_stage)
                 if repaired or self.actions:
+                    if not self.actions and not self.observations:
+                        question = REPAIR_QUESTIONS.get(self.retry_tool)
+                        if not question and self.validation_stage == "scope":
+                            question = "Which single lookup should I start with?"
+                        if question:
+                            diagnostics.issue("invalid_" + self.validation_stage)
+                            return "No change made. " + question, "clarify"
                     return self.incomplete("invalid")
                 repaired = True
                 self.feedback = str(exc)
 
+
+# A failed repair cannot supply a value, run another tool or authorize a write.
+REPAIR_QUESTIONS = {
+    "propose_target": "Which category, amount, currency and month should I use?",
+    "plan": "Which month and currency should I check for your saved budget?",
+    "spending_overview": "Which month and currency should I check for spending?",
+    "transactions": "Which date range and currency should I search?",
+    "job": "Which Slurm job ID or array task should I check?",
+    "calendar": "Which date or date range should I check?",
+}
 
 POLICY = (
     "Select the next step only. Return JSON with tool and optional arguments. "

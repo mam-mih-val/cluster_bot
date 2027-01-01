@@ -159,6 +159,12 @@ def detail(role, errors_only):
         if last:
             lines.append(f"Last #{last['id']} · queue {last['queue_s']}s · elapsed {last['ms']}ms"
                          f" · model {last['model_ms']}ms")
+            counts = last.get("context_counts", {})
+            rejected = [f"{stage} ×{counts['rejected_' + stage]}" for stage in
+                        ("json", "choice", "arguments", "checks", "scope", "response", "read")
+                        if counts.get("rejected_" + stage)]
+            if rejected:
+                lines.append("Rejected decisions · " + " · ".join(rejected))
             if last.get("verdicts"):
                 lines.append("Reviews · " + " → ".join(last["verdicts"]))
             if last.get("stages"):

@@ -173,6 +173,13 @@ def evaluate(collect=None):
             ("queue_ru", "Austin, перечисли задания в очереди Slurm от первого до последнего с номерами."),
         ):
             check(case, prompt, booked, ["jobs"], [r"\b8101\b", r"\b8111\b"])
+        january = planning.draft_period("January", date.today())
+        check("named_budget", "Oi, Lorry, what’s the budget for January?", booked,
+              ["plan"], [january, "RUB"], calls=0)
+        check("housing_currency", "Okay, please plan 45000 as a housing for January", booked,
+              ["propose_target"], ["Which currency", "45,000"], clarify=True, calls=0)
+        check("housing_preview", "RUB", booked, ["propose_target"],
+              ["No change made", "45,000.00 RUB", "housing", january], calls=0)
         if collect is None:
             print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
         return all(results)

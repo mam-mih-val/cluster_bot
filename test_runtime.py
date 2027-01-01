@@ -48,6 +48,72 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.model.call_count, len(choices))
         return self.send.call_args.args[1]["reply"]
 
+    def test_january_budget_and_housing_transcript_without_inference(self):
+        with patch.object(planning, "date", wraps=date) as clock:
+            clock.today.return_value = date(2027, 1, 1)
+            self.request("/memory Lorry on")
+            with self.db as db:
+                db.executemany("INSERT INTO budgets VALUES(?, 'RUB', ?)",
+                               [("2026-12", 7000000), ("2027-01", 9200000)])
+            answer = self.request("Oi, Lorry, what’s the budget for January?")
+            self.assertIn("2027-01", answer)
+            self.assertIn("92,000.00", answer)
+            self.assertNotIn("70,000", answer)
+            preview = self.request("Okay, please plan 45000 as a housing for January")
+            self.assertIn("No change made", preview)
+            self.assertIn("Lorry, plan 45,000.00 RUB for housing 2027-01", preview)
+            self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
+            self.request(preview.splitlines()[-1])
+            self.assertEqual(planning.saved(self.db, "RUB", "2027-01"), {"housing": 4500000})
+            self.assertEqual(planning.saved(self.db, "RUB", "2027-02"), {})
+
+    def test_draft_currency_reply_only_completes_a_preview(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
+        prompt = "Okay, please plan 45000 as a housing for January"
+        self.assertIn("Which currency", self.request(prompt))
+        self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
+        answer = self.request("RUB", chat_hint="Lorry")
+        self.assertIn("No change made", answer)
+        self.assertIn("45,000.00 RUB", answer)
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
+    def test_indirect_model_plan_read_gets_actual_requested_month(self):
+        with self.db as db:
+            db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
+        self.request("Lorry, how much did I earmark for the third month of 2028?",
+                     decision("plan", arguments=dict(month="2028-03", currency="RUB"), final_read=True),
+                     "55,500 RUB.")
+        report = next(iter(self.model.call_args.args[1]["observations"].values()))
+        self.assertEqual(report["month"], "2028-03")
+        self.assertIn("55,500.00", report["report"])
+
+    def test_bad_plan_after_repair_requests_clarification_without_reading(self):
+        bad = decision("jobs", scope={"intent": "lookup", "steps": [], "months": []})
+        with patch.object(worker, "cluster_read") as read:
+            answer = self.request("Austin, what is waiting to run?", bad, bad)
+        self.assertIn("Which single lookup", answer)
+        self.assertEqual(self.send.call_args.args[1]["follow"], "Austin chat")
+        read.assert_not_called()
+
+    def test_invalid_draft_gets_scoped_repair_and_private_diagnostics(self):
+        import agents
+        from monitor import diagnostics
+        bad = decision("propose_target", arguments=dict(category="housing", amount=8900, day="2027-01-01"))
+        with diagnostics.trace("Lorry", 12):
+            answer = self.request("Lorry, put aside 8900 for my place", bad, bad)
+        self.assertIn("No change made", answer)
+        self.assertTrue(answer.endswith("?"))
+        data, schema = self.model.call_args.args[1:3]
+        self.assertNotIn("scope", schema["properties"])
+        self.assertEqual(set(data["required_arguments"]), {"category", "amount"})
+        with patch.object(agents, "request", return_value=dict(diagnostics.snapshot(), storage="readable")):
+            health = agents.detail("Lorry", False)
+        self.assertIn("arguments ×2", health)
+        self.assertNotIn("8900", health)
+        self.assertNotIn("housing", health)
+        self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
+
     def test_declarations_and_hypotheticals(self):
         for statement in ("Rent costs me 34000 every month", "I pay 34000 in rent every month",
                           "Every month I pay 34000 for rent", "My rent is 34k a month"):

@@ -238,7 +238,10 @@ selection, verification, brief, answer or team call, including calls that timed 
 calls also show Ollama's prompt tokens, requested context size and generated tokens.
 Zero can mean the server omitted a count. `/errors lorry` distinguishes
 timeouts, empty replies, incomplete streams and context or output limits.
-Diagnostics contain counts and stage names without prompts or ledger rows.
+The Rejected decisions line counts selector failures by stage, including
+invalid JSON, tool choices, arguments, scope and response checks. A
+recovered rejection can appear on a successful request. Diagnostics
+contain counts and stage names without prompts or ledger rows.
 
 In split mode, `/health Austin` shows the current request ID, elapsed time
 and active model stage separately from the last completed request. The
@@ -1197,6 +1200,14 @@ override restores the recurring amount. Omit the month to remove the
 recurring target. Use “Lorry, show my plan” to compare saved amounts with
 recorded spending. Forecasts reserve the unspent part of each target
 in place of that category’s historical estimate. Plans never create charges.
+
+“Oi, Lorry, what’s the budget for January?” reads the saved plan and
+limits for that month. If the ledger has several currencies, each has a
+separate report. “Okay, please plan 45000 as a housing for January”
+produces a one-month draft. Both examples work without a model call.
+If several currencies are available, Lorry asks which to use. With history
+enabled, reply with a listed currency code within 30 minutes to complete
+the preview. Sending a currency alone does not save this draft.
 
 For less structured phrasing, Lorry can draft a target for confirmation.
 For example, “Lorry, put aside 8500 RUB for utilities in January” can
