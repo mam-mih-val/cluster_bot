@@ -1370,15 +1370,17 @@ files=()
 case $stage in
     seed)
         if [[ -e $work ]]; then
+            # Keep previews metadata-only. Check file contents under the
+            # execution timeout, including copies left by older workers.
             if [[ $mode == from-fill ]]; then
-                [[ ! -L $work/fill ]] || exit 15
+                [[ ! -L $work/fill && ( ! -e $work/fill || -d $work/fill ) ]] || exit 15
                 for ((i=1;i<=n;i++)); do
                     d=$work/fill/$i
-                    [[ ! -L $d && -f $d/.done && ! -L $d/calib.root ]] || exit 15
-                    cmp -s "$prior/fill/$i/calib.root" "$d/calib.root" || exit 15
+                    [[ ! -L $d && ( ! -e $d || -d $d ) && ! -L $d/.done && ! -L $d/calib.root ]] || exit 15
+                    [[ ! -e $d/.done || ( -f $d/.done && -f $d/calib.root ) ]] || exit 15
                 done
             else
-                [[ ! -L $work/CnSn.h16.root ]] && cmp -s "$calibration" "$work/CnSn.h16.root" || exit 15
+                [[ ! -L $work/CnSn.h16.root ]] || exit 15
             fi
             reuse=seed
         fi ;;
@@ -1450,7 +1452,6 @@ fi
 if [[ -z $expected ]]; then echo "$n $snapshot $revision${reuse:+ $reuse $inputs_hash}"; exit; fi
 [[ $snapshot == "$expected" ]] || exit 14
 if [[ $reuse == job ]]; then echo "$job"; exit; fi
-if [[ $reuse == seed ]]; then exit 0; fi
 if [[ $reuse == pdf ]]; then head -c 20971521 "$published"; exit; fi
 if [[ $stage == resend ]]; then
     head -c 20971521 "$work/report.$run.pdf"
@@ -1485,18 +1486,37 @@ if [[ -n $exclude ]]; then opts+=("--exclude=$exclude"); fi
 case $stage in
     seed)
         mkdir -p output
-        mkdir "$work"
-        echo "$base" > "$work/.flo"
+        if [[ $reuse != seed ]]; then
+            mkdir "$work"
+            echo "$base" > "$work/.flo"
+        fi
+        # Publish only complete copies. A legacy cp could leave an unmarked
+        # prefix at the final path. Preserve that prefix as a numbered backup.
+        seed_copy() {
+            local src=$1 dst=$2 marker=${3:-} size
+            if [[ -e $dst ]]; then
+                [[ -f $dst && ! -L $dst ]] || exit 15
+                if cmp -s "$src" "$dst"; then return; fi
+                [[ -n $marker && ! -e $marker ]] || exit 79
+                size=$(stat -c %s "$dst")
+                (( size < $(stat -c %s "$src") )) && cmp -s -n "$size" "$src" "$dst" || exit 79
+            fi
+            tmp=$(mktemp "$dst.tmp.XXXXXXXX")
+            trap 'rm -f -- "$tmp"' EXIT
+            cp --reflink=auto -- "$src" "$tmp" || exit 80
+            mv -T --backup=numbered -- "$tmp" "$dst" || exit 80
+            trap - EXIT
+        }
         if [[ $mode == from-fill ]]; then
-            mkdir "$work/fill"
+            mkdir -p "$work/fill"
             for ((i=1;i<=n;i++)); do
-                mkdir "$work/fill/$i"
-                cp -- "$prior/fill/$i/calib.root" "$work/fill/$i/calib.root"
-                touch "$work/fill/$i/.done"
+                d=$work/fill/$i
+                mkdir -p "$d"
+                seed_copy "$prior/fill/$i/calib.root" "$d/calib.root" "$d/.done"
+                if [[ ! -e $d/.done ]]; then touch "$d/.done"; fi
             done
         else
-            cp -- "$calibration" "$work/.calibration.tmp"
-            mv -T "$work/.calibration.tmp" "$work/CnSn.h16.root"
+            seed_copy "$calibration" "$work/CnSn.h16.root"
         fi ;;
     fill|correlations)
         command -v sbatch >/dev/null || exit 19
@@ -1622,14 +1642,22 @@ def flo_handle(ssh, args, plan=None, chain=None, *, inspect_only=False):
         skipped = chain.get("skipped", {}).get(source_stage, [])
         command.extend([chain["target"], chain["inputs"], chain["mode"], chain["source"],
                         ",".join(map(str, skipped)), "recover" if chain.get("recover") else ""])
+    timeout = 60
+    if stage == "seed":
+        # Hundreds of remote files may need copying or byte-for-byte validation.
+        timeout = 1800 if plan else 300
+    elif plan and merging:
+        timeout = 1800
+    elif plan and stage == "report":
+        timeout = 360
     try:
-        result = subprocess.run([*ssh, shlex.join(command)], capture_output=True,
-                                timeout=1800 if plan and merging else 360 if plan and stage == "report" else 60)
+        result = subprocess.run([*ssh, shlex.join(command)], capture_output=True, timeout=timeout)
     except (OSError, subprocess.TimeoutExpired) as exc:
         if chain and isinstance(exc, (subprocess.TimeoutExpired, TimeoutError)):
             if plan:
                 chain["recover"] = True
-            raise SSHInterrupted("SSH timeout") from exc
+            phase = "execution" if plan else "input check"
+            raise SSHInterrupted(f"SSH timeout during {phase} ({timeout}s limit)") from exc
         raise PreflightError("SSH error. Check /jobs and the run directory before retrying.")
     work = f"{root}/output/{run}"
     if result.returncode:
@@ -1652,6 +1680,8 @@ def flo_handle(ssh, args, plan=None, chain=None, *, inspect_only=False):
             76: "Install flock on the cluster for safe automation retries.",
             77: "Submission uncertain. Missing or invalid saved job ID. Check Slurm before retrying.",
             78: "Cannot validate the existing ROOT file with rootls. Check ROOT setup and the file.",
+            79: "Existing seed file differs from its source. Check copied files before resuming.",
+            80: "Seed copy failed. Check storage quota and permissions before resuming.",
             12: "Check generated scripts, build, lists, model, geometry and efficiency.",
             13: "Output already exists. Refusing to overwrite.",
             14: "Run inputs or build changed. Check the run and preview again.",
@@ -1877,7 +1907,7 @@ def resume_chain(ssh, name, run, approved=None):
                 "root": "Validate the published ROOT file with rootls and reuse it. Do not repeat hadd.",
                 "job": "Reconnect to the saved Slurm job. Do not submit another array.",
                 "pdf": "Validate and queue the published PDF. Do not repeat processing.",
-                "seed": "Reuse the verified copied inputs.",
+                "seed": "Verify existing copies and finish interrupted copies from the approved source.",
             }[reuse]
     if approved is None:
         token = secrets.token_hex(16)

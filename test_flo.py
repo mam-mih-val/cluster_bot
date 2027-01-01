@@ -509,6 +509,64 @@ echo '%PDF-1.4 %%EOF' > "$3/report.pdf" """,
         self.assertIn("rootls", prod.focused_run()[3])
         self.assertFalse((self.root / "output/first/correlations").exists())
 
+    def interrupted_seed(self):
+        self.automation_setup()
+        self.automate("first")
+        self.tick_until("first", "complete")
+        self.automate("second", "from-fill first")
+        prod.chain_tick(self.ssh)
+        prod.chain_tick(self.ssh)
+        self.assertEqual(json.loads(prod.focused_run()[4])["steps"][0], "seed")
+        self.lose_reply("seed")
+        self.assertIn("execution (1800s limit)", prod.focused_run()[3])
+        return self.root / "output/second/fill"
+
+    def test_resume_legacy_partial_seed(self):
+        fill = self.interrupted_seed()
+        original = (fill / "1/calib.root").stat().st_ino
+        (fill / "2/.done").unlink()
+        partial = fill / "2/calib.root"
+        partial.write_bytes(b"ta")
+        with patch.object(prod.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 60)):
+            prod.chain_tick(self.ssh)
+            prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        preview, token = self.request("/flo flo second resume")
+        self.assertIn("finish interrupted copies", preview)
+        self.assertEqual(partial.read_bytes(), b"ta")
+        self.request("/approve " + token)
+        with patch.object(prod.subprocess, "run", wraps=subprocess.run) as calls:
+            prod.chain_tick(self.ssh)
+            self.assertEqual([c.kwargs["timeout"] for c in calls.call_args_list], [300, 1800])
+        self.assertEqual((fill / "1/calib.root").stat().st_ino, original)
+        self.assertEqual(partial.read_bytes(), b"task\n")
+        self.assertEqual((fill / "2/calib.root.~1~").read_bytes(), b"ta")
+        self.assertTrue((fill / "2/.done").exists())
+        self.tick_until("second", "complete")
+
+    def test_retry_seed_missing_task(self):
+        fill = self.interrupted_seed()
+        (fill / "2").rename(fill.parent / "saved")
+        self.tick_until("second", "complete")
+        self.assertEqual((fill / "2/calib.root").read_bytes(), b"task\n")
+
+    def test_retry_seed_rejects_bad_completed_copy(self):
+        fill = self.interrupted_seed()
+        target = fill / "1/calib.root"
+        target.write_bytes(b"ta")
+        prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertIn("differs", prod.focused_run()[3])
+        self.assertEqual(target.read_bytes(), b"ta")
+
+    def test_retry_seed_rejects_symlink(self):
+        fill = self.interrupted_seed()
+        (fill / "2").rename(fill.parent / "saved")
+        (fill / "2").symlink_to(fill.parent / "saved")
+        prod.chain_tick(self.ssh)
+        self.assertEqual(prod.focused_run()[2], "failed")
+        self.assertIn("Incomplete stage", prod.focused_run()[3])
+
     def test_retry_budget_and_explicit_resume(self):
         self.ready_at("calibrate")
         with patch.object(prod.subprocess, "run", side_effect=subprocess.TimeoutExpired("ssh", 60)):

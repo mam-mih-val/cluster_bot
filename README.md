@@ -1696,6 +1696,13 @@ Without a published file, the preview offers to retry the interrupted
 stage. For runs started before this update, confirm that no old SSH
 process is still working before approving a retry.
 
+The seed stage allows five minutes for each input check and 30 minutes
+per copy attempt, including verification. When resuming a fill copy, Austin
+compares existing files with the approved source and copies missing tasks.
+If an older worker left an unfinished file without a completion marker,
+Austin preserves a matching partial prefix as a numbered backup before
+publishing the complete file. A mismatched completed file stops recovery.
+
 Automated SSH timeouts and lost connections get two additional attempts
 after 15 and 60 seconds. Repeated failures leave a failed checkpoint.
 The cluster needs `flock` and a checkout that supports filesystem locking.
