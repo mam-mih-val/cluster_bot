@@ -29,7 +29,8 @@ class Comparisons(unittest.TestCase):
 
     def test_queue_counts_are_not_job_ids(self):
         records = {"jobs": "1|RUNNING\n10|PENDING"}
-        self.assertFalse(evidence.job_gap("10 running, 1 pending.", records))
+        self.assertFalse(evidence.job_gap("1 running, 1 pending.", records))
+        self.assertTrue(evidence.job_gap("10 running, 1 pending.", records))
         self.assertTrue(evidence.job_gap("Job 1 is pending.", records))
 
     def test_slurm_specific_failure_and_array(self):

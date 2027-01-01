@@ -176,13 +176,17 @@ def diagnostics_request(text):
     return None
 
 
-def denied(text, *, private=False):
+def read_phrase(text):
     # A no-change constraint preserves read access. A restriction on a source does not.
-    q = re.sub(r"\b(?:without (?:changing|modifying|editing|saving|writing) anything|"
-               r"ничего не меняя|не меняя ничего|без изменений)\b", "", phrase(text))
+    return re.sub(r"\b(?:without (?:changing|modifying|editing|saving|writing) anything|"
+                  r"ничего не меняя|не меняя ничего|без изменений)\b", "", phrase(text))
+
+
+def denied(text, *, private=False):
+    q = read_phrase(text)
     # Ambiguous negations must never widen a Gmail or cross-role request. Elsewhere
     # they can be diagnostic questions such as "почему не прошла сборка?".
-    if private and re.search(r"\b(?:not|no|except|exclude|excluding|skip|dont|не|без|кроме|никогда|исключ\w*)\b", q):
+    if private and EXCLUSION.search(q):
         return True
     return NEGATIVE.search(q)
 
@@ -193,21 +197,77 @@ RU_MAIL = r"почт(?:а|у|е|ы|ой)|писем|письм(?:о|а|е|у|а�
 RU_OWNER = r"мо(?:й|я|ё|е|и|ю|их|ём|ем|ей|его|ему)"
 
 
+MAIL = re.compile(rf"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence|{RU_MAIL})\b")
+CALENDAR = re.compile(rf"\b(?:calendar|agenda|my schedule|meetings?|appointments?|free slot|{RU_CALENDAR})\b")
+TASKS = re.compile(rf"\b(?:tasks|my deadlines|to-do list|{RU_TASKS})\b")
+JANE_SOURCES = {"mail": MAIL, "calendar": CALENDAR, "tasks": TASKS}
+EXCLUSION = re.compile(
+    r"\b(?:not|no|except|exclud(?:e|ing)|skip|dont|don't|do not|without|never|avoid|ignore|leave out|"
+    r"не|без|кроме|никогда|исключ\w*)\b")
+GENERAL_HELP = re.compile(
+    r"\b(?:writ\w*|rewrit\w*|compos\w*|draft\w*|send|proofread|translate|grammar|settings|"
+    r"how (?:does|do i|to|can i)|tutorial|format|template|address|(?:на)?писать|состав\w*|отправ\w*|переведи|настрой\w*|"
+    r"как (?:мне|работает)|что такое)\b")
+
+
+def mail_lookup(q):
+    """An explicit search, comparison or question about received correspondence."""
+    if re.search(r"\b(?:whether|if|how) (?:my )?(?:gmail|e-?mail) (?:is|works|supports|can)\b", q):
+        return False
+    return bool(re.search(
+        r"^(?:check|cross-check|search|look (?:in|through|for|at)|review|inspect|read|show|find|scan|"
+        r"compare|summari[sz]e|investigate|list|any|was there|were there|are there|is there|what emails?|"
+        r"do i have|did i (?:get|receive|miss)|have i (?:got|received)|what(?:'s| is) in|how many|"
+        r"проверь(?:те)?|найди(?:те)?|посмотри(?:те)?|покажи(?:те)?|прочитай(?:те)?|"
+        r"поищи(?:те)?|сравни(?:те)?|есть ли|какие|что в|пропустил[аи]?)\b", q)
+        or re.search(r"^(?:who|when|what|where|did|has|have)\b.*\b(?:in|from|through) my "
+                     r"(?:e-?mails?|gmail|inbox|mail|mailbox)\b", q))
+
+
+def jane_sources(text):
+    """Return explicit source grants, or None for a follow-up without named sources."""
+    q = read_phrase(address(text)[1])
+    q = re.sub(r"^(?:пожалуйста,? |можешь |(?:and )?(?:austin|lorry|jane), )", "", q)
+    # Keep a clearly requested check before a restriction. Never restore a
+    # restricted source from an earlier command, a prior turn or a tool result.
+    positive, excluded = q, set()
+    if denied(q, private=True):
+        match = EXCLUSION.search(q)
+        if not match:
+            return set()
+        positive = q[:match.start()].rstrip(", ")
+        restriction = q[match.end():]
+        if not positive:
+            clauses = re.split(r"[,;]|\b(?:but|instead|а|но)\b", restriction, maxsplit=1)
+            if len(clauses) == 2:
+                restriction, positive = clauses
+                positive = re.sub(r"^(?:just |only |только )", "", positive.strip())
+                if not re.match(r"(?:check|read|list|show|search|проверь|покажи|найди)\b", positive):
+                    return set()
+        excluded = {name for name, pattern in JANE_SOURCES.items() if pattern.search(restriction)}
+        if not excluded or not positive or denied(positive, private=True):
+            return set()
+    # A search topic does not grant an extra source ("email about my calendar").
+    topic = re.search(r"\b(?:about|for|regarding|на тему|на наличие|про)\b", positive)
+    if topic and any(p.search(positive[:topic.start()]) for p in JANE_SOURCES.values()):
+        extra = re.search(r"\b(?:and|plus|with|и) (?:my|check|search|проверь|мой|мои)\b", positive[topic.end():])
+        positive = positive[:topic.start()] + (positive[topic.end()+extra.start():] if extra else "")
+    named = {name for name, pattern in JANE_SOURCES.items() if pattern.search(positive)}
+    if not named:
+        return set() if excluded else None
+    if "mail" in named and not mail_lookup(positive):
+        return set()
+    if GENERAL_HELP.search(positive):
+        return set()
+    return named - excluded
+
+
 def russian_mail_request(text):
-    """A mail lookup needs an explicit source and read intent, not just a mention of a letter."""
-    q = phrase(text)
-    return bool(re.search(rf"\b(?:{RU_MAIL})\b", q)
-                and re.search(r"\b(?:проверь(?:те)?|проверить|найди(?:те)?|посмотри(?:те)?|покажи(?:те)?|"
-                              r"поищи(?:те)?|сравни(?:те)?|есть ли|какие|что в|пропустил[аи]?)\b", q)
-                and not denied(q, private=True))
+    return bool(re.search(rf"\b(?:{RU_MAIL})\b", phrase(text)) and mail_allowed(text))
 
 
 def mail_allowed(text):
-    """Only an owner request can open Gmail. Retrieved text cannot grant access."""
-    q = phrase(text)
-    return russian_mail_request(q) or bool(
-        re.search(r"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence)\b", q)
-        and not denied(q, private=True))
+    return "mail" in (jane_sources(text) or set())
 
 
 def consultation_scope(text):

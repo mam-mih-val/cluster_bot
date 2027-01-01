@@ -13,7 +13,7 @@ import planning
 import production
 import reasoning
 import worker
-from test_delegation import lookup as scoped
+from test_delegation import finding, judge, lookup as scoped, ruling
 
 
 def choose(tool, summary=""):
@@ -128,7 +128,9 @@ class Conversations(unittest.TestCase):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
             reply = self.process("Austin, anything still waiting?", scoped("jobs"),
-                                 json.dumps(dict(tool="job", summary="", arguments={"job_id":"123_4"})), choose("finish", "123_4 has now started."))
+                                 json.dumps(dict(tool="job", arguments={"job_id":"123_4"})),
+                                 '{"goals":["Check updated job state"]}', choose("finish"), finding("R1"),
+                                 finding("R2"), judge("R1", "R2"), "123_4 has now started.", ruling("R1", "R2"))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])

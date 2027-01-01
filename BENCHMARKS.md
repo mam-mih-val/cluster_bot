@@ -32,6 +32,23 @@ end-to-end latency results are claimed.
 python3 benchmark_agents.py --offline --contexts 16384 32768 --repeat 20 --output packing.json
 ```
 
+## Investigation regressions
+
+Run the deterministic checks with scripted model decisions and synthetic
+records. They include deliberately incorrect approvals, missing currency
+pairs, conflicting mail evidence, failed refreshes and a request for the
+counts of 45 tasks and 30 calendar events with long Cyrillic titles. At
+16K with a 3,072-token output reserve the count request reaches final
+approval with all six pages accounted for. A separate test keeps titles
+for requests that require them.
+
+```bash
+python3 -m unittest test_review_contract test_records test_checked_facts test_jane_mail
+```
+
+These tests check worker behavior when the model makes specific choices.
+Use the live comparison below to evaluate the model's own choices.
+
 ## Run the model comparison
 
 On the Ollama machine, load the same environment and dependencies used by

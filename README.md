@@ -474,10 +474,20 @@ reads and extra pages count against these budgets. During read-only review,
 a new required month with more months outstanding or a validated next page
 in an exhaustive listing can extend the budget one read at a time up to 12.
 An error or a request for missing inputs does not satisfy a required check. For monthly comparisons,
-Lorry tracks periods from the plan and explicit English month names or
-YYYY-MM dates. It compares them against periods reported
-by structured tools and keeps missing months outstanding. It can return
-one invalid read decision for correction. If a tool was selected with
+Lorry tracks planned periods, English and Russian month names, YYYY-MM
+dates and explicit currencies. For example, comparing January and February
+in RUB and USD requires four supported month and currency pairs. Each pair
+needs a citation. If no currency is specified, January in RUB and February
+in USD still leave two gaps. Lorry computes changes within each currency.
+
+For spending comparisons, a monthly breakdown covers the requested ledger
+categories. Ask about accounts explicitly and quote their names, for example
+`Compare groceries in accounts "Main" and "Savings" for January and February 2025`.
+Lorry checks that account amounts add up to the category totals and that the
+quoted accounts are present. A zero means no matching imported spending.
+The statements themselves may be incomplete.
+
+The worker can return one invalid read decision for correction. If a tool was selected with
 invalid arguments, the retry shows only that tool's fields and allows
 a clarification. When the model marks a lookup as the last one needed,
 the worker checks for outstanding requirements and failures. With supervision,
@@ -487,8 +497,10 @@ lookups can go directly to the answer step.
 For explicit requests such as “list all my jobs”, the worker follows
 consecutive pages of a structured result with the same filters. Each page
 uses one read from the existing budget. A missing required page keeps the
-request incomplete. Ordinary snapshots and total-only lookups do not trigger
-automatic paging. Jane reads 15 open tasks per page. Austin reads 10
+request incomplete. Ordinary snapshots and native count tools can use one
+read. For simple counts from a paged list, the worker follows every page,
+checks the filters, page sequence and unique IDs, and reconciles reported
+totals. Jane reads 15 open tasks per page. Austin reads 10
 Slurm rows on the first page and up to 20 on later pages. A queue-only
 investigation can read up to 230 rows within the 12-read ceiling. Live
 queues can change during pagination. A different job ID at a checked
@@ -498,8 +510,9 @@ every change. Context and reply size can further limit long listings.
 #### Assistants and final approval
 
 Complex read-only requests use the same local model in separate calls.
-Each assistant checks one source. The worker executes all reads using the
-lead's validated plan. Assistants have no tool or action authority.
+Each assistant checks one source. The worker validates the lead's plan
+and executes all reads. A simple plan that grows to a second read also
+requires review, even when the selector marks that read as final.
 
 | Lead | Examples of separate assignments |
 | --- | --- |
@@ -514,9 +527,14 @@ lead's validated plan. Assistants have no tool or action authority.
    and the observations from one tool. Pages and months for that tool stay
    together. It returns a short finding, uncertainty and citations for
    every read. It cannot see other reports or conversation history.
+   An assistant can request a next page with unchanged filters or details
+   for a Slurm job ID present in both the question and the records. The
+   worker offers fixed choices and allows up to two such follow-up reads
+   per specialist turn within the existing read budget. Assistants cannot
+   supply arguments, run commands or change data.
 3. The lead judges the reports against the original observations in
    `verify`. Each goal needs support. Citations must cover every checked
-   source, requested month and required page. For proposed causes the
+   source, requested month and currency pair, and required page. For proposed causes the
    lead checks evidence for and against each explanation. An unsupported
    cause or conflicting reports can trigger another lookup.
 4. The lead writes an answer. Python checks recognized Slurm job and state
@@ -524,11 +542,26 @@ lead's validated plan. Assistants have no tool or action authority.
    supported differences in integer cents. These checks cover common
    phrasings and cannot establish causality or validate arbitrary prose.
 5. A separate `final` call checks the exact draft against the question,
-   goals, reports and fresh observations. Approval requires all supporting
-   citations. It can instead request a revision, ask for another read or
+   goals, checked facts and fresh observations. The verifier receives
+   neither the assistant conclusions nor the lead's verdict. Approval
+   requires all supporting citations. It can instead request a revision, ask for another read or
    declare insufficient evidence. The worker allows one rewrite and up to
    two rounds of additional reads across both reviews. A revised answer
    must pass review again. Only assistants with new observations rerun.
+
+If the final verifier requests more evidence, Austin can refresh one
+isolated live query once. The replacement gets a new read ID and timestamp.
+The worker retires the old result and its citations and repeats review.
+If the refresh fails, the worker reports the failure and withholds the
+old state. A paginated queue or a read with dependent results cannot be
+replaced in isolation.
+
+For count-only questions at 16K, the worker can give reviewers validated
+page counts, IDs and totals while keeping full records for the current
+turn. A lookup for specific IDs can retain just the requested rows in the
+prompt. Requests for full lists or other details still need the records.
+A local consistency check and final approval are recorded separately.
+Joint answers require approval of each specialist's contribution.
 
 A rejected draft stays private. When a check fails, the worker can ask for
 clarification, return a limited source report or mark the investigation
@@ -1404,8 +1437,11 @@ chmod 600 ~/.config/ornith/google-client.json
 6. Review suggestions with `/tasks`. Compare the title and time with the
    original message. Only `/schedule` creates an event. No guests are invited.
 
-Ask `Jane, did I miss anything?` or `Jane, any emails about the meeting?`
-to review the current 100 messages again. Reviews are read-only and show
+Ask `Jane, did I miss anything in Gmail?` or `Jane, any emails about the meeting?`
+to review the current 100 messages again. Jane checks permission for each
+source before loading records. A question about how Gmail works or help
+writing a message leaves the mailbox closed. Asking to check tasks and
+exclude the calendar keeps the calendar closed. Reviews are read-only and show
 up to 15 matches. Jane cannot tell whether you already replied from this
 view. Narrow the topic with `/mail TOPIC`.
 
@@ -1421,7 +1457,12 @@ local Ollama in batches. Use a trusted local model. Jane skips attachments.
 Long messages, HTML-only mail and ambiguous requests can be missed.
 Telegram and the VPS can see subjects and task titles in replies.
 Jane stores message IDs, thread IDs and suggested tasks on the worker. She does not
-save message bodies or change Gmail read status.
+save message bodies or change Gmail read status. For a natural-language
+mail review, short filtered excerpts and temporary references let reviewers
+check what the messages actually said. The worker checks for explicit
+cancellation and confirmation conflicts. It skips saving that exchange
+in specialist history and investigation checkpoints. Language checks and
+redaction can miss indirect wording or unusual formats.
 
 Jane asks local Ollama to distinguish requests, deadlines and confirmed
 meetings from information such as receipts. She removes common quoted

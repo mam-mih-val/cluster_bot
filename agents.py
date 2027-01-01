@@ -167,6 +167,10 @@ def detail(role, errors_only):
                 lines.append("Rejected decisions · " + " · ".join(rejected))
             if counts.get("assistant_reports"):
                 lines.append(f"Assistant reports · {counts['assistant_reports']}")
+            if counts.get("assistant_reads"):
+                lines.append(f"Assistant follow-up reads · {counts['assistant_reads']}")
+            if counts.get("live_refreshes"):
+                lines.append(f"Live refreshes · {counts['live_refreshes']}")
             rulings = [f"{name} ×{counts['final_' + name]}" for name in
                        ("approve", "revise", "investigate", "insufficient") if counts.get("final_" + name)]
             if rulings:

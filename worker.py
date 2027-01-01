@@ -1281,11 +1281,9 @@ def austin_tools(turn, targets, reference):
 
 
 def jane_tools(turn, con, job_id, reference):
-    mail = routing.mail_allowed(turn.question)
-    calendar = re.search(rf"\b(?:calendar|agenda|my schedule|meetings?|appointments?|free slot|{routing.RU_CALENDAR})\b",
-                         turn.question, re.I)
-    tasks = re.search(rf"\b(?:(?:my|and|with|open|list|check) tasks|my deadlines|to-do list|{routing.RU_TASKS})\b",
-                      turn.question, re.I)
+    # Bind tools to the literal request before the planner or preloaded reads.
+    # Unnamed follow-ups can use normal calendar/task resolution, never mail.
+    sources = routing.jane_sources(turn.question)
 
     def read(args):
         result = secretary.handle(con, args, job_id, personal_model, reference=reference,
@@ -1294,38 +1292,35 @@ def jane_tools(turn, con, job_id, reference):
             tools.collect_events(turn, reference)
         return result
 
-    turn.register("calendar", "Events with end times and opaque handles. Use inclusive local ISO dates. "
-                  "Default today. All-day end dates are exclusive.",
-                  lambda **args: tools.calendar(turn, reference, **args),
-                  start=tools.DAY, end=tools.DAY, page=tools.PAGE)
+    if sources is None or "calendar" in sources:
+        turn.register("calendar", "Events with end times and opaque handles. Use inclusive local ISO dates. "
+                      "Default today. All-day end dates are exclusive.",
+                      lambda **args: tools.calendar(turn, reference, **args),
+                      start=tools.DAY, end=tools.DAY, page=tools.PAGE)
+        if sources is not None:
+            turn.requirements["calendar"] = {"calendar", "today", "tomorrow", "week", "agenda"}
     for key, (cmd, description) in AGENT_READS["Jane"].items():
         if key == "mail_review":
-            if not mail:
+            if not sources or "mail" not in sources:
                 continue
+            turn.requirements["mail"] = {key}
+            turn.instructions += (" Ground mail claims in the quoted excerpts. Never repeat private source "
+                                  "text or internal message references in a reply.")
             args = ["/mail", turn.question]
+        elif key == "tasks":
+            if sources is None or "tasks" in sources:
+                turn.register(key, description, lambda page=1: read(["/tasks"] if page == 1 else ["/tasks", str(page)]),
+                              page=tools.PAGE)
+                turn.short_reports[key] = secretary.task_summary
+                if sources is not None:
+                    turn.requirements["tasks"] = {key}
+            continue
         else:
+            if "calendar" not in turn.tools:
+                continue
             args = cmd.split()
-        if key == "tasks":
-            turn.register(key, description, lambda page=1: read(["/tasks"] if page == 1 else ["/tasks", str(page)]),
-                          page=tools.PAGE)
-            turn.short_reports[key] = secretary.task_summary
-        else:
-            turn.tools[key] = (description, lambda a=args: read(a))
-    # These are coverage requirements, never executable commands. A combined
-    # question must not silently terminate after just one source was checked.
-    if "mail_review" in turn.tools:
-        turn.requirements["mail"] = {"mail_review"}
-    if calendar:
-        turn.requirements["calendar"] = {"calendar", "today", "tomorrow", "week", "agenda"}
-    if tasks:
-        turn.requirements["tasks"] = {"tasks"}
-    # A consultation about named sources cannot authorize additional reads. Leave
-    # ordinary follow-ups to the selector when the source isn't named explicitly.
-    if (mail or turn.context.get("consultation")) and turn.requirements:
-        allowed = set.union(*turn.requirements.values()) | set(turn.initial)
-        for name in set(turn.tools) - allowed:
-            turn.tools.pop(name)
-            turn.parameters.pop(name, None)
+        turn.tools[key] = (description, lambda a=args: read(a))
+    turn.initial = [key for key in turn.initial if key in turn.tools]
 
 
 def lorry_tools(turn, con, job_id, reference):
@@ -1459,7 +1454,7 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
 
     available = AGENT_READS[voice]
     by_command = {cmd: key for key, (cmd, _) in available.items()}
-    mail_hint = routed.startswith("/mail ")
+    mail_hint = routed.startswith("/mail ") or (voice == "Jane" and routed == "/mail")
     job_hint = routed.startswith("/job ") and re.fullmatch(JOB_ID, routed[5:])
     if routed.startswith("/") and routed not in by_command:
         if voice == "Jane" and mail_hint:
@@ -1550,7 +1545,13 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
         return capabilities(voice)
     stop_question = (voice == "Austin" and phrase.endswith(" stop")
                      and (phrase == "why did it stop" or routing.flo_diagnosis(phrase)))
-    if phrase in ("hi", "hey", "hello") or (routing.denied(phrase) and not stop_question):
+    if voice == "Jane" and routing.jane_sources(text) == set():
+        if not routed.startswith("/") and (routing.GENERAL_HELP.search(phrase) or re.match(
+                r"(?:what is|how |что такое|как )", phrase)):
+            # Ordinary chat uses no Jane tools and cannot preload a mail read.
+            return None
+        return "Which source should I check? I haven't opened any records."
+    if phrase in ("hi", "hey", "hello") or (voice != "Jane" and routing.denied(phrase) and not stop_question):
         return None
     if voice == "Lorry":
         # These requests have all the slots needed for a read or a preview.
@@ -1617,12 +1618,14 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
             turn.enable_review()
         answer, status = run_specialist(turn, think=AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING,
                                         recalled=recalled)
+        # Derived text can echo an excerpt. Keep it out of both history and checkpoints.
+        retain = "mail_review" not in turn.attempted
         if reference is not None:
             tools.agenda_order(turn, answer, reference)
-            if (LIMIT and turn.review and not turn.actions and not turn.receipt and status != "chat"
+            if (retain and LIMIT and turn.review and not turn.actions and not turn.receipt and status != "chat"
                     and phrase not in ("what's new", "what is new", "what's up")):
                 reference["investigation"] = evidence.checkpoint(turn, status, answer)
-            if status == "clarify":
+            if retain and status == "clarify":
                 previous = turn.context.get("open_task", {})
                 reference["goal"] = {"request": previous.get("request", text[:1200]), "question": answer[:400],
                                      "outstanding": turn.remaining(), "checks": sorted(turn.attempted)}
@@ -1634,7 +1637,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
             return answer or f"Local model {status}. Nothing was checked. Try /help {voice.lower()}."
     if status == "chat" and (lookup_request(phrase) or turn.actions):
         return f"I couldn't match that to a lookup. Nothing was checked. Try /help {voice.lower()}."
-    if memory is not None:
+    if retain and memory is not None:
         memory.update(question=turn.question, tools=sorted(turn.successful))
     return answer
 

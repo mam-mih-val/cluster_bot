@@ -125,7 +125,7 @@ def transaction_summary(data):
                 "The statement may be incomplete or the posting date may differ.")
 
 
-def spending_overview(con, currency=None, month=None):
+def spending_overview(con, currency=None, month=None, *, categories=(), by_account=False):
     """Actual debits grouped across categories, with no budget estimates mixed in."""
     available = planning.currencies(con)
     currency = currency or (available[0] if len(available) == 1 else None)
@@ -146,13 +146,29 @@ def spending_overview(con, currency=None, month=None):
         if need:
             essential += cents
         breakdown[category] = dict(amount=lorry.fmt(cents), charges=count, essential=need)
+    for key in sorted(categories):
+        if key not in breakdown:
+            need = bool(lorry.essential_preference(prefs, key, key in lorry.DEFAULT_NEEDS))
+            breakdown[key] = dict(amount="0.00", charges=0, essential=need)
+    extra = {}
+    if by_account:
+        # Include accounts with zero imported spending for this month. Reconcile
+        # the partition with the independent totals above before using it.
+        accounts = {name: {key: "0.00" for key in sorted(categories)}
+                    for (name,) in con.execute("SELECT DISTINCT account FROM entries WHERE currency=? ORDER BY account",
+                                               (currency,))}
+        for name, key, cents in con.execute("""SELECT account,category,-sum(cents) FROM entries
+                WHERE currency=? AND day BETWEEN ? AND ? AND cents<0 AND category!='transfer'
+                GROUP BY account,category""", (currency, first.isoformat(), end.isoformat())):
+            accounts.setdefault(name, {})[key] = lorry.fmt(cents)
+        extra["accounts"] = accounts
     largest = con.execute("""SELECT id,category,-cents FROM entries WHERE currency=? AND day BETWEEN ? AND ?
         AND cents<0 AND category!='transfer' ORDER BY cents,id LIMIT 1""",
         (currency, first.isoformat(), end.isoformat())).fetchone()
     return dict(source="monthly spending", month=month, currency=currency,
                 scope="Imported debits excluding transfers. Essentials use category preferences. Coverage may be partial.",
                 total=lorry.fmt(total), essentials=lorry.fmt(essential), categories=breakdown,
-                largest=dict(id=largest[0], category=largest[1], amount=lorry.fmt(largest[2])) if largest else None)
+                largest=dict(id=largest[0], category=largest[1], amount=lorry.fmt(largest[2])) if largest else None, **extra)
 
 
 def payment_matches(con, amount, currency=None, tolerance_percent=10, day=None):
@@ -210,7 +226,8 @@ def matches_summary(data):
 def finance(turn, con, *, proposals=True):
     turn.register("spending_overview",
                   "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
-                  lambda **args: spending_overview(con, **args), currency=CURRENCY,
+                  lambda **args: spending_overview(con, categories=turn.comparison_categories,
+                                                   by_account=turn.compare_accounts, **args), currency=CURRENCY,
                   month=MONTH)
     turn.register("payment_matches",
                   "Check a past payment across categories and transfers. Give amount in currency units. "

@@ -193,6 +193,45 @@ def read_message(mid, *, headers_only=False):
                 thread=message.get("threadId") or mid)
 
 
+# Short excerpts are turn-local. Keep mail identifiers, links, codes and credentials
+# out of the assistant reports even if the extractor quotes them verbatim.
+PRIVATE = re.compile(
+    r"(?:https?://|www\.)\S+|\S+@\S+|"
+    r"\b(?:password|passwd|otp|pin|token|secret|code|пароль|код)\b\s*(?:is\s+|[=:]\s*)?\S+|"
+    r"\b\d{5,}\b", re.I)
+CANCELLED = re.compile(r"\b(?:cancel(?:l?ed|lation|s)?|called off|scrapped|отмен\w*)\b", re.I)
+CONFIRMED = re.compile(
+    r"\b(?:confirmed|accepted|still on|will (?:go ahead|take place)|подтвержд\w*|состоится)\b", re.I)
+
+
+def mail_text(value):
+    return PRIVATE.sub("[redacted]", " ".join(value.split()))
+
+
+def mail_status(text):
+    for state, pattern in (("cancelled", CANCELLED), ("confirmed", CONFIRMED)):
+        for match in pattern.finditer(text):
+            if not re.search(r"\b(?:not|never|no|не|нет|isn't|wasn't|hasn't)\b[^.!?,;]{0,25}$",
+                             text[:match.start()], re.I):
+                return state
+    return ""
+
+
+class MailReview(ReadResult):
+    """Serialize only the filtered source evidence. Display a separate short report."""
+    def __new__(cls, evidence, summary, statuses, **coverage):
+        result = super().__new__(cls, evidence, **coverage)
+        result.summary = summary
+        result.statuses = statuses
+        return result
+
+    def check_claim(self, text):
+        state = mail_status(text)
+        if len(self.statuses) == 1 and state and state not in self.statuses:
+            return "The proposed meeting status contradicts the quoted mail."
+        return ""
+
+
 def extract(messages, ask, question):
     """Return only grounded excerpts. A missing result is different from 'no tasks'."""
     if not ask:
@@ -268,12 +307,21 @@ def extract(messages, ask, question):
                     continue
                 if kind == "meeting" and due is None:
                     continue
-                if re.search(r"\b(?:no action (?:is )?required|payment (?:received|confirmed)|"
-                             r"подтверждение оплаты|оплата поступила|встреча отменена|meeting canceled|meeting cancelled)\b",
-                             quote, re.I):
+                if mail_status(quote) == "cancelled" or re.search(
+                        r"\b(?:no action (?:is )?required|payment (?:received|confirmed)|"
+                        r"подтверждение оплаты|оплата поступила)\b", quote, re.I):
                     continue
                 title = f"{kind.title()} · {title}"
-            valid.append((title, due))
+                valid.append((title, due))
+            else:
+                # Include nearby negation if the model selects only part of a sentence.
+                start = end - len(quote)
+                left = max(source.rfind(mark, 0, start) for mark in ".!?") + 1
+                excerpt = mail_text(source[max(left, start-60):end])[:240]
+                state = mail_status(excerpt)
+                if state and mail_status(title) not in ("", state):
+                    title = "Review the original message for its status."
+                valid.append((mail_text(title), due, excerpt))
         else:
             parsed[i] = valid
     return parsed
@@ -379,6 +427,8 @@ def scan(con, ask=None, *, recheck=False):
 
 
 def review(ask, question):
+    if question == SCAN:
+        question = REVIEW
     sender = re.fullmatch(
         r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
         r"(?:(?:my|unread) )*(?:e-?mails?|mail|messages? in gmail) from ([\w@.+-]+(?: [\w.-]+){0,2})",
@@ -393,23 +443,30 @@ def review(ask, question):
             return ReadResult(f"No incoming Gmail matches for sender “{sender[1]}”.",
                               requested=0, inspected=0, empty=True)
         lines = [f"Gmail sender search · {sender[1]} · showing {min(len(ids), 15)} of up to 100 matches"]
+        evidence = [mail_text(lines[0])]
+        statuses = set()
         with ThreadPoolExecutor(max_workers=4) as pool:
-            for msg in pool.map(lambda mid: read_message(mid, headers_only=True), ids[:15]):
+            headers = pool.map(lambda mid: read_message(mid, headers_only=True), ids[:15])
+            for index, msg in enumerate(headers, 1):
                 lines.append(f"{msg['received']} · {msg['sender']} · {msg['subject']}")
+                evidence.append(f"M{index} · {mail_text(lines[-1])}")
+                if state := mail_status(msg["subject"]):
+                    statuses.add(state)
         text = "\n".join(lines)
-        return ReadResult(text[:3800], requested=len(ids), inspected=min(len(ids), 15),
-                          clipped=len(text) > 3800 or len(ids) > 15)
+        return MailReview("\n".join(evidence), text[:3800], statuses,
+                          requested=len(ids), inspected=min(len(ids), 15), clipped=len(text) > 3800 or len(ids) > 15)
     ids = list(recent())
     hits = []
     fallback = 0
-    for mid, msg, items in mail_batches(ids, ask, question):
+    for index, (_, msg, items) in enumerate(mail_batches(ids, ask, question), 1):
         if items is None:
             fallback += 1
-            items = [("Review manually", None)] if msg["unread"] else []
-        for title, due in items:
+            items = [("Review manually", None, "")] if msg["unread"] else []
+        for title, due, excerpt in items:
             when = local(due) + " · " if due else ""
             status = "unread" if msg["unread"] else "read"
-            hits.append((due, f"{when}{title} · {msg['subject']} ({status}, {msg['received']})"))
+            metadata = f"{mail_text(msg['subject'])} ({status}, {msg['received']})"
+            hits.append((due, f"{when}{title} · {metadata}", f"M{index} · {metadata}", excerpt))
     lines = [f"Checked {len(ids)} recent messages using subject and text previews."]
     if fallback:
         lines.append(f"AI could not review {fallback}. Showing unread subjects for those messages.")
@@ -419,14 +476,20 @@ def review(ask, question):
     hits.sort(key=lambda item: (0, item[0]) if item[0] and item[0] >= now
               else (1, -item[0]) if item[0] else (2, 0))
     clipped = False
-    for n, (_, line) in enumerate(hits):
+    evidence = list(lines)
+    statuses = set()
+    for n, (_, line, metadata, excerpt) in enumerate(hits):
         if sum(map(len, lines)) + len(line) > 3650 or n == 15:
             clipped = True
             lines.append(f"{len(hits)-n} more. Narrow your question with /mail followed by a topic.")
+            evidence.append(lines[-1])
             break
         lines.append(line)
-    return ReadResult("\n".join(lines), requested=len(ids), inspected=len(ids) - fallback,
-                      clipped=clipped, empty=not hits)
+        evidence.append(f"{metadata} · Excerpt: {excerpt}" if excerpt else metadata)
+        if state := mail_status(excerpt):
+            statuses.add(state)
+    return MailReview("\n".join(evidence), "\n".join(lines), statuses,
+                      requested=len(ids), inspected=len(ids) - fallback, clipped=clipped, empty=not hits)
 
 
 TASK_PAGE_SIZE = 15
@@ -531,7 +594,8 @@ def handle(con, args, job_id, ask=None, *, reference=None, structured_tasks=Fals
         if recheck and parts:
             return HELP
         if parts:
-            return review(ask, REVIEW if parts == ["review"] else " ".join(parts)[:500])
+            result = review(ask, REVIEW if parts == ["review"] else " ".join(parts)[:500])
+            return result if structured_tasks else getattr(result, "summary", result)
         result = scan(con, ask, recheck=recheck)
         if result is None:
             return "A Gmail scan is running. Check /tasks shortly."

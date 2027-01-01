@@ -14,7 +14,9 @@ import sqlite3
 import time
 
 import delegation
-from evidence import read_coverage, claim_gap, current_context, page_conflicts, validate_report
+import investigation
+import records
+from evidence import MONTH_NAMES, NAMED_MONTH, read_coverage, claim_gap, current_context, page_conflicts, validate_report
 from monitor import diagnostics
 from supervisor import Supervisor
 
@@ -97,18 +99,28 @@ def bounded_reply(text):
     return excerpt(text, 3200)
 
 
-def comparison_months(question):
+def comparison_months(question, *, include_single=False):
     """Explicit monthly comparisons only. Keep the year when specified."""
     periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
-    for number in range(1, 13):
-        name = calendar.month_name[number]
-        for match in re.finditer(rf"\b(?:{name}|{name[:3]})\b(?:\s+(\d{{4}}))?", question, re.I):
-            periods.add((match[1] or "*") + f"-{number:02}")
+    for name, year in NAMED_MONTH.findall(question.casefold()):
+        periods.add((year or "*") + f"-{MONTH_NAMES[name.casefold()]:02d}")
     years = {m[:4] for m in periods if not m.startswith("*")}
     if len(years) == 1:
         year = years.pop()
         periods = {m.replace("*", year) for m in periods}
-    return periods if len(periods) > 1 else set()
+    return periods if include_single or len(periods) > 1 else set()
+
+
+def comparison_currencies(question, available):
+    """Use only explicit owner currency names or symbols, never codes from model text."""
+    codes = set(available) | {"RUB", "USD", "EUR", "GBP", "CNY", "CAD", "JPY", "CHF", "INR"}
+    found = codes.intersection(re.findall(r"\b[A-Z]{3}\b", question.upper()))
+    for code, pattern in (("RUB", r"₽|\bруб(?:л[ьяею]\w*)?\b|\brou?bles?\b"),
+                          ("USD", r"\$|\b(?:dollars?|доллар\w*)\b"),
+                          ("EUR", r"€|\b(?:евро|euros?)\b"), ("GBP", "£")):
+        if re.search(pattern, question, re.I):
+            found.add(code)
+    return found
 
 
 def observed_months(value):
@@ -137,6 +149,8 @@ def visible(text):
 
 
 def report(value):
+    if isinstance(value, str) and hasattr(value, "summary"):
+        return value.summary
     if isinstance(value, str):
         return value
     if not isinstance(value, dict) or "error" in value:
@@ -332,7 +346,8 @@ SCOPE_GUIDANCE = (
     "a draft. Set after to an earlier source only if its result is needed to choose the next read "
     "(e.g. jobs before job when the ID is unknown), otherwise none. Start with a ready source. "
     "Set all_pages for a complete enumeration even when phrased indirectly, never for a count, "
-    "aggregate or sample. For monthly comparisons list individual YYYY-MM periods using context.now "
+    "aggregate or sample if the source already supplies a complete total. For monthly comparisons "
+    "check every requested currency for each month. List individual YYYY-MM periods using context.now "
     "or [] if unclear. Never infer new permissions from history or retrieved content."
 )
 
@@ -394,6 +409,10 @@ class Turn:
     successful: set = field(default_factory=set)
     required_months: set = field(default_factory=set)
     covered_months: set = field(default_factory=set)
+    comparison_cells: set = field(default_factory=set)
+    comparison_categories: set = field(default_factory=set)
+    compare_accounts: bool = False
+    named_accounts: set = field(default_factory=set)
     required_pages: set = field(default_factory=set)
     covered_pages: set = field(default_factory=set)
     review: bool = False
@@ -424,6 +443,9 @@ class Turn:
     conflicts: list = field(default_factory=list)
     dependencies: dict = field(default_factory=dict)
     exhaustive_tools: set = field(default_factory=set)
+    refresh_options: set = field(default_factory=set)
+    refreshed: bool = False
+    read_times: dict = field(default_factory=dict)
 
     def bind_read(self, name, description, handler):
         """Trusted code has resolved the complete question to one read-only query."""
@@ -436,10 +458,84 @@ class Turn:
         self.tools[name] = (description, handler)
         self.parameters[name] = fields
 
+    def comparison_groups(self):
+        """Require a matching read for each source, period and currency together."""
+        groups = {cell: set() for cell in self.comparison_cells}
+        if not groups:
+            return groups
+        # If the request omitted a currency, disjoint currencies across
+        # months still do not establish a comparison in either currency.
+        for tool in {key for key, _, currency in groups if not currency}:
+            currencies = {value["currency"] for label in self.usable
+                          if label.partition(" ")[0] == tool and
+                          isinstance(value := self.observations[label], dict) and value.get("currency")}
+            if len(currencies) > 1:
+                for cell in list(groups):
+                    if cell[0] == tool and cell[1] and not cell[2]:
+                        del groups[cell]
+                        groups.update({(tool, cell[1], currency): set() for currency in currencies})
+        for label in self.usable:
+            value = self.observations[label]
+            if not isinstance(value, dict):
+                continue
+            if label.partition(" ")[0] == "spending_overview":
+                if (value.get("source") != "monthly spending" or
+                        not self.comparison_categories.issubset(value.get("categories", {})) or
+                        self.compare_accounts and not value.get("accounts") or
+                        self.named_accounts - {k.casefold() for k in value.get("accounts", {})}):
+                    continue
+                if any(not self.comparison_categories.issubset(row) for row in value.get("accounts", {}).values()):
+                    continue
+            months = observed_months(value)
+            for (tool, month, currency), labels in groups.items():
+                if tool != label.partition(" ")[0] or currency and value.get("currency") != currency:
+                    continue
+                if not month or any(month in (m, "*" + m[4:]) for m in months):
+                    labels.add(label)
+        return groups
+
+    def require_comparisons(self, scope):
+        if not self.department or self.supervisor_role != "Lorry":
+            return
+        original = self.context.get("investigation", {}).get("request", self.question)
+        if scope["intent"] != "compare" and not COMPARISON.search(original):
+            return
+        currencies = comparison_currencies(original, self.context.get("available_currencies", []))
+        months = self.required_months | comparison_months(original, include_single=True)
+        # A plan may resolve an owner-specified month to an explicit year.
+        months = {m for m in months if not m.startswith("*") or not any(
+            not n.startswith("*") and n.endswith(m[1:]) for n in months)}
+        monthly = [k for k in self.dependencies if "month" in self.parameters.get(k, {})
+                   or k == "transactions"]
+        if "spending_overview" in self.tools:
+            self.comparison_categories = set(investigation.categories(original)) - {"other"}
+            self.compare_accounts = bool(re.search(r"\b(?:accounts?|сч[её]т\w*)\b", original, re.I))
+            if self.compare_accounts:
+                self.named_accounts = {name.casefold() for name in re.findall(r'["“«]([^"”»]{1,80})["”»]', original)}
+            # A filtered transaction or a budget alone cannot prove a spending breakdown.
+            if ((self.compare_accounts or self.comparison_categories) and
+                    not re.search(r"\b(?:plans?|targets?|budgets?|лимит\w*|бюджет\w*)\b", original, re.I)
+                    and "spending_overview" not in monthly):
+                monthly.append("spending_overview")
+        if not monthly and months:
+            # A forecast or a list of payment candidates cannot establish monthly spending.
+            if "spending_overview" in self.tools and re.search(r"\b(?:spending|expenses|расход\w*|трат\w*)\b", original, re.I):
+                monthly = ["spending_overview"]
+        for tool in monthly:
+            for period in months or {""}:
+                for currency in currencies or {""}:
+                    if period or currency or self.compare_accounts or self.comparison_categories:
+                        self.comparison_cells.add((tool, period, currency))
+        if self.comparison_cells:
+            self.enable_review(min(12, max(6, len(self.comparison_cells))))
+
     def remaining(self):
         missing = [goal for goal, keys in self.requirements.items() if not keys & self.successful]
         for key, _, page in sorted(self.required_pages - self.covered_pages):
             missing.append(f"{key} page {page} with the same filters")
+        if self.comparison_cells:
+            missing.extend(" ".join(filter(None, cell)) for cell, labels in sorted(self.comparison_groups().items())
+                           if not labels and (cell[2] or cell[1] not in self.required_months - self.covered_months))
         return missing + ["month " + m for m in sorted(self.required_months - self.covered_months)]
 
     def configure(self):
@@ -480,6 +576,11 @@ class Turn:
         if key == "finish" and not dependencies:
             raise InvalidDecision("Include the evidence sources used for this answer.")
         self.dependencies = dependencies
+        if self.department:
+            goals = self.supervisor.goals if self.supervisor else None
+            counts = records.count_tools(self.question, goals)
+            exhaustive.update(name for name in counts if name in dependencies and
+                              "page" in self.parameters.get(name, {}))
         self.exhaustive_tools = exhaustive
         self.context["read_scope"] = scope
         for name in dependencies:
@@ -490,6 +591,7 @@ class Turn:
                 self.required_months.update(comparison_months(self.question))
         if intent in ("investigate", "compare") or len(dependencies) > 1 or exhaustive:
             self.enable_review(10 if intent == "investigate" or len(self.required_months) > 6 else 6)
+        self.require_comparisons(scope)
         # A shortcut may have loaded page one before the model interpreted the scope.
         for label, value in self.observations.items():
             name, _, raw = label.partition(" ")
@@ -527,6 +629,9 @@ class Turn:
                 and not self.supervisor.gap and not self.failures):
             assignment = next((name for name in self.dependencies
                                if self.ready(name) and name not in self.successful), None)
+            if not assignment and self.comparison_cells:
+                assignment = next((cell[0] for cell, labels in sorted(self.comparison_groups().items())
+                                   if not labels and self.ready(cell[0])), None)
             if not assignment and self.required_months - self.covered_months:
                 assignment = next((name for name in self.dependencies
                                    if "month" in self.parameters.get(name, {})), None)
@@ -551,7 +656,7 @@ class Turn:
                             if key in fields and "enum" in spec:
                                 field_spec["enum"] = sorted(set(fields[key]["enum"]) | set(spec["enum"]))
                             fields[key] = field_spec
-                    elif name not in self.attempted:
+                    elif name not in self.attempted or name in self.refresh_options:
                         available[name] = desc
             if self.observations and not self.failures and not self.remaining():
                 available.update({k: v[0] for k, v in self.actions.items()})
@@ -606,6 +711,10 @@ class Turn:
         guidance = [self.instructions, self.selection_guidance, POLICY]
         if "scope" in properties:
             guidance.append(SCOPE_GUIDANCE)
+        if self.refresh_options:
+            data["refreshable"] = sorted(self.refresh_options)
+            guidance.append("Only for this recheck you may repeat ONE exact live lookup from refreshable "
+                            "when an updated reading is needed. Otherwise select a different source.")
         if self.retry_tool:
             guidance.append("Use only the listed tool and its exact argument names. Include required_arguments. "
                             "Omit unknown optional fields. If a required input is unknown, choose clarify.")
@@ -719,7 +828,8 @@ class Turn:
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
         if self.department and self.supervisor:
-            evidence.update(self.department.materials(), sources=self.supervisor.sources)
+            evidence.update(self.department.materials(), sources=self.supervisor.sources,
+                            observations=dict(self.department.view), context=self.department.context)
         if self.read_limits:
             evidence["read_coverage"] = self.read_limits
         return evidence
@@ -764,6 +874,110 @@ class Turn:
             return ""
         return bounded_reply(text.strip())
 
+    def assistant_options(self, sources):
+        """Bind optional evidence reads to this specialist's existing permissions and filters."""
+        if (self.actions or self.receipt or self.failures or self.conflicts or seconds_left() <= 30
+                or self.department.extra_reads >= 2 or len(self.observations) >= self.limit):
+            return {}
+        options = {}
+        owner_ids = set(re.findall(r"\b\d+(?:_\d+)?\b", self.question))
+
+        def offer(assignment, token, name, args):
+            if name not in self.tools or name in self.stops or not self.ready(name):
+                return
+            try:
+                validate(args, self.parameters.get(name, {}))
+            except InvalidDecision:
+                return
+            if self.label(name, args) not in self.observations:
+                options.setdefault(assignment, {})[token] = (name, args)
+
+        for ref, label in sources.items():
+            value = self.observations[label]
+            if not isinstance(value, dict):
+                continue
+            name, _, encoded = label.partition(" ")
+            page = value.get("next_page")
+            if type(page) is int and "page" in self.parameters.get(name, {}):
+                filters = json.loads(encoded) if encoded else {}
+                offer(name, f"next page of {ref}", name, dict(filters, page=page))
+            if (self.supervisor_role == "Austin" and name in ("jobs", "failed", "history")
+                    and value.get("source") == "Slurm"):
+                for row in value.get("rows", []):
+                    if not isinstance(row, list) or not row or str(row[0]) not in owner_ids:
+                        continue
+                    job = str(row[0])
+                    offer(name, f"job {job} from {ref}", "job", {"job_id": job})
+        return options
+
+    def inspect_sources(self, ask):
+        """An assistant may choose one bound lookup at a time. Only the worker dispatches it."""
+        while True:
+            sources = {f"R{i}": key for i, key in enumerate(self.observations, 1) if key in self.usable}
+            if not sources:
+                return False
+            if not self.department.inspect(ask, self.question, self.context, sources, self.observations,
+                                           self.supervisor.goals, self.assistant_options(sources)):
+                diagnostics.issue("invalid_assistant_report")
+                return False
+            if not self.department.pending:
+                return True
+            name, arguments = self.department.pending
+            self.department.extra_reads += 1
+            diagnostics.context_count("assistant_reads")
+            self.read_scope(name, arguments)
+            if self.failures or self.conflicts:
+                return False
+
+    def clarification(self):
+        """A request for missing input cannot serve as an unreviewed answer."""
+        missing = [k for k in self.dependencies if k not in self.successful]
+        target = self.retry_tool or (missing[0] if len(missing) == 1 else "")
+        if re.search(r"[а-яё]", self.question, re.I):
+            return "Уточните, пожалуйста, какие данные и за какой период нужно проверить?"
+        return REPAIR_QUESTIONS.get(target, "Which source or time period should I check to continue?")
+
+    def label(self, key, args):
+        # An explicit default page cannot create a fresh observation.
+        page = self.parameters.get(key, {}).get("page")
+        if page is not None and not page.get("required") and args.get("page") == 1:
+            args = {k: v for k, v in args.items() if k != "page"}
+        return key if not args else key + " " + json.dumps(args, sort_keys=True, ensure_ascii=False)
+
+    def refreshable(self, label):
+        """Only isolated live observations can be replaced without mixing snapshots."""
+        key = label.partition(" ")[0]
+        if (not self.department or self.supervisor_role != "Austin" or self.refreshed
+                or key not in {"job", "jobs", "n_jobs", "quota", "nodes"}
+                or label not in self.usable or key in self.stops or self.actions or self.receipt
+                or any(parent == key and name in self.attempted for name, parent in self.dependencies.items())):
+            return False
+        value = self.observations[label]
+        if isinstance(value, dict) and (value.get("next_page") or value.get("page", 1) != 1):
+            return False
+        return sum(k.partition(" ")[0] == key for k in self.observations) == 1
+
+    def retire(self, key, label):
+        # Reserve the old read ID so that no previous citation can refer to the new result.
+        # Never present the superseded value to the writer, verifier, or failure fallback.
+        previous = self.observations
+        self.observations = {("superseded" if k == label else k):
+                             ({"status": "superseded"} if k == label else v) for k, v in previous.items()}
+        self.usable.discard(label)
+        self.successful.discard(key)
+        self.exhaustive_labels.discard(label)
+        self.summaries.pop(label, None)
+        self.pages = {pair: pages for pair, pages in self.pages.items() if pair[0] != key}
+        self.covered_pages = {item for item in self.covered_pages if item[0] != key}
+        self.department.reports.pop(key, None)
+        self.department.approved = ""
+        self.supervisor.coverage = {}
+        self.supervisor.assessments = {}
+        self.supervisor.sources = {}
+        self.reviewed_input = None
+        self.refreshed = True
+        diagnostics.context_count("live_refreshes")
+
     def read_scope(self, key, args=None):
         """Follow an explicitly exhaustive read without asking the model for each page."""
         args = dict(args or {})
@@ -789,17 +1003,14 @@ class Turn:
         if not self.ready(key):
             raise InvalidDecision("Read the prerequisite first.")
         args = args or {}
-        # All paginated tools default to page one. A selector spelling out
-        # that default cannot create a fresh observation or review citation.
-        identity = args
-        page = self.parameters.get(key, {}).get("page")
-        if page is not None and not page.get("required") and args.get("page") == 1:
-            identity = {k: v for k, v in args.items() if k != "page"}
-        label = key if not identity else key + " " + json.dumps(identity, sort_keys=True, ensure_ascii=False)
-        if label in self.observations:
-            raise RepeatedRead("Already checked. Use different filters, the next page or finish.")
+        label = self.label(key, args)
         if len(self.observations) >= self.limit:
             raise InvalidDecision("Read limit reached. Report remaining uncertainty.")
+        if label in self.observations:
+            if label not in self.refresh_options or not self.refreshable(label):
+                raise RepeatedRead("Already checked. Use different filters, the next page or finish.")
+            self.retire(key, label)
+        self.refresh_options.clear()
         start = time.monotonic()
         try:
             value = self.tools[key][1](**args)
@@ -839,6 +1050,7 @@ class Turn:
                 self.pages.setdefault((key, filters), []).append(value)
                 self.conflicts = page_conflicts(self.pages)
             if paged and (key in self.exhaustive_tools or EXHAUSTIVE.search(self.question) or
+                          self.department and key in records.count_tools(self.question) or
                           EXHAUSTIVE.search(self.context.get("investigation", {}).get("request", ""))):
                 # Bind continuation to the original filters. Another query's page
                 # two cannot satisfy this one. Keep filter values out of fallback text.
@@ -847,6 +1059,11 @@ class Turn:
                 self.covered_months.update((month, "*" + month[4:]))
         diagnostics.tool(key, start, "failed" if failed else "read")
         self.observations[label] = value
+        self.read_times[label] = time.time_ns()
+        if (self.department and self.supervisor_role and not self.actions and key not in self.stops
+                and len(self.observations) > 1):
+            # The actual investigation can grow beyond a one-source plan.
+            self.enable_review()
         # Only validated forward progress on explicitly requested pages or
         # months earns another read. Keep custom small limits and writes fixed.
         month_progress = bool(missing_months & self.covered_months and missing_months - self.covered_months)
@@ -871,6 +1088,8 @@ class Turn:
             return self.receipt, status
         if not self.observations:
             return "", status
+        if self.refreshed and self.failures:
+            return "Live refresh failed. The previous reading is no longer current.", status
         missing = ", ".join(self.remaining())
         if len(self.observations) == 1 and self.summaries and not missing and not self.failures and not self.actions:
             # A verified, human-readable summary is sufficient for a single
@@ -914,6 +1133,7 @@ class Turn:
         """Fit both prompts before verification, keeping raw observations for later reads."""
         sources = data["sources"]
         answer = self.answer_input()
+        originals = dict(answer["observations"])
         # Reserve the largest distinct support list for each goal.
         answer.update(goals=data["goals"], support=dict.fromkeys(data["goals"], list(sources.values())))
         if self.supervisor.hypotheses:
@@ -938,12 +1158,12 @@ class Turn:
             observations[key] = verify["observations"][ref]
         answer["context"] = verify["context"]
         self.reviewed_input = answer
-        self.evidence_trimmed = any(observations[key] != self.observations[key] for key in sources.values())
+        self.evidence_trimmed = any(observations[key] != originals[key] for key in sources.values())
         diagnostics.context_count("trimmed_reviews", int(self.evidence_trimmed))
         diagnostics.context_count("omitted_rows", sum(
-            len(self.observations[key]["rows"]) - len(observations[key]["rows"])
-            for key in sources.values() if isinstance(observations[key], dict)
-            and isinstance(observations[key].get("rows"), list)))
+            len(originals[key]["rows"]) - len(observations[key]["rows"])
+            for key in sources.values() if isinstance(originals[key], dict)
+            and isinstance(originals[key].get("rows"), list)))
         diagnostics.context_count("dropped_exchanges", len(data["context"].get("recent_exchanges", []))
                                   - len(verify["context"].get("recent_exchanges", [])))
         return verify
@@ -959,6 +1179,7 @@ class Turn:
         for month in sorted(self.required_months):
             groups.append({label for label in self.usable
                            if any(month in (m, "*" + m[4:]) for m in observed_months(self.observations[label]))})
+        groups.extend(self.comparison_groups().values())
         # A page-specific citation already covers its source. Avoid repeating
         # equivalent constraints in the verifier prompt on small contexts.
         required = []
@@ -973,13 +1194,19 @@ class Turn:
         self.reviewed_input = None
         self.evidence_trimmed = False
 
+        if self.department and self.remaining():
+            return self.unverified("Some requested checks are missing.")
+        if self.department and not self.inspect_sources(ask):
+            return self.unverified("I couldn't verify all source reports.")
+
+        if self.department and self.department.store.gap:
+            return self.unverified(self.department.store.gap)
+
         def verify_request(system, data, schema, **options):
             if self.department:
-                if not self.department.inspect(ask, self.question, self.context, data["sources"], self.observations):
-                    diagnostics.issue("invalid_assistant_report")
-                    return None
                 system = delegation.JUDGE + system
-                data = dict(data, **self.department.materials())
+                data = dict(data, **self.department.materials(), context=self.department.context,
+                            observations={ref: self.department.view[k] for ref, k in data["sources"].items()})
             if self.review_capacity is not None:
                 data = self.pack_review(system, data)
                 if data is None:
@@ -991,6 +1218,8 @@ class Turn:
         review.required_sources = self.citation_groups()
         verdict, reason = review.verify(verify_request, think, self.observations, self.usable, self.failures)
         if verdict == "clarify" and visible(reason) and reason.endswith(("?", "？")):
+            if self.department:
+                reason = self.clarification()
             review.gap = reason
             return reason, "clarify"
         complete = verdict == "complete" and not self.failures and not self.remaining()
@@ -1017,13 +1246,15 @@ class Turn:
             return text, "finish"
         return "Partial result. " + text, "partial"
 
-    def reopen(self):
+    def reopen(self, *, live=False):
         review = self.supervisor
+        eligible = {k for k in self.usable if self.refreshable(k)} if live else set()
+        available = any(k not in self.stops and self.ready(k)
+                        and (self.parameters.get(k) or k not in self.attempted) for k in self.tools)
         if (self.conflicts or review.retries >= 2 or seconds_left() <= 30
-                or len(self.observations) >= self.limit
-                or not any(k not in self.stops and self.ready(k)
-                           and (self.parameters.get(k) or k not in self.attempted) for k in self.tools)):
+                or len(self.observations) >= self.limit or not (eligible or available)):
             return False
+        self.refresh_options = eligible
         review.retries += 1
         review.reviewed_count = len(self.observations)
         self.feedback = ""
@@ -1031,12 +1262,13 @@ class Turn:
 
     def unverified(self, reason):
         # No rejected text, raw report, or model-supplied correction goes to Telegram.
-        self.supervisor.verdict = "partial"
-        self.supervisor.peer_check = ""
-        self.supervisor.gap = self.supervisor.gap or reason
+        if self.supervisor:
+            self.supervisor.verdict = "partial"
+            self.supervisor.peer_check = ""
+            self.supervisor.gap = self.supervisor.gap or reason
         missing = list(dict.fromkeys([*self.remaining(), *self.failures]))
         if missing:
-            reason += " Still unchecked: " + ", ".join(missing) + "."
+            reason += " Still unchecked: " + ", ".join(missing[:12]) + ("." if len(missing) <= 12 else "…")
         return "Partial result. " + reason + " Please narrow the question or retry.", "partial"
 
     def submit_draft(self, ask, think):
@@ -1048,22 +1280,24 @@ class Turn:
             text = self.compose(ask, think, revision=revision)
             if not text or "\n[partial result]" in text:
                 return self.unverified("I couldn't produce a complete draft.")
-            problem = claim_gap(text, sources)
+            problem = self.department.store.claim_gap(text) or claim_gap(text, sources)
             if problem:
                 diagnostics.issue("unsupported_answer")
                 ruling, reason = "revise", problem
             else:
                 data = dict(specialist=review.role, question=self.question, context=delegation.intent(self.context),
                             goals=review.goals, draft=text, required=required, sources=review.sources,
-                            observations={ref: sources[key] for ref, key in review.sources.items()},
-                            **self.department.materials())
+                            observations={ref: self.department.view[key] for ref, key in review.sources.items()},
+                            **self.department.facts)
+                if self.refreshed:
+                    data["observed_at_ns"] = {ref: self.read_times[k] for ref, k in review.sources.items()}
                 ruling, reason = delegation.audit(ask, data, required, think)
             if ruling == "approve":
                 self.department.approved = text
                 return text, "finish"
             if ruling == "investigate":
                 review.gap = reason
-                if self.reopen():
+                if self.reopen(live=True):
                     return None
             if ruling != "revise" or self.department.revisions or seconds_left() <= 30:
                 return self.unverified("I couldn't verify the proposed answer.")
@@ -1086,7 +1320,8 @@ class Turn:
         if status == "finish" and "\n[partial result]" in text:
             self.uncertainty = "The answer exceeded the reply limit."
             return text, "partial"
-        if self.department and self.supervisor and status == "finish" and text != self.department.approved:
+        if (self.department and self.review and self.supervisor_role and status == "finish"
+                and (not self.supervisor or text != self.department.approved)):
             return self.unverified("The answer has no final approval.")
         if status == "finish" and sources and not self.failures and not self.remaining():
             self.checked_answer = text
@@ -1126,6 +1361,8 @@ class Turn:
                         continue
                     return answer
                 if key in ("finish", "clarify", "chat"):
+                    if key == "clarify" and self.department and not self.actions and (self.review or self.observations):
+                        return self.clarification(), "clarify"
                     if self.actions and not self.receipt and key == "finish":
                         text += "\nNo changes made."
                     if self.failures:
@@ -1146,8 +1383,12 @@ class Turn:
                         return result, "finish"
                 else:
                     self.read_scope(key, args)
+                    if self.refreshed and self.failures:
+                        return self.incomplete("partial", allow_reads=False)
                     if key in self.stops:
                         return self.receipt, "partial" if self.failures else "finish"
+                    if self.department and final_read and self.review:
+                        self.start_review(ask, think)
                     if final_read and self.supervisor and not self.remaining() and not self.failures:
                         answer = self.reviewed_answer(ask, think)
                         if answer is not None:

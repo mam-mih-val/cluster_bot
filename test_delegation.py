@@ -76,8 +76,10 @@ class Departments(unittest.TestCase):
                     self.assertNotIn("Note A", str(data))
                     self.assertNotIn("tools", data)
                     self.assertFalse(calls[pos].kwargs["think"])
-                for call in calls[5:]:
+                for call in calls[5:7]:
                     self.assertEqual(set(call.args[1]["assistant_reports"]), {first, second})
+                self.assertNotIn("assistant_reports", calls[-1].args[1])
+                self.assertNotIn("Note A", str(calls[-1]))
                 self.assertEqual(calls[-1].args[1]["draft"], text)
                 self.assertEqual(calls[-1].args[1]["observations"], calls[5].args[1]["observations"])
                 self.assertNotIn("Private history", str(calls[-1]))
@@ -98,7 +100,7 @@ class Departments(unittest.TestCase):
 
     def test_invalid_final_never_publishes_candidate_or_correction(self):
         for bad in ["", "{", ruling("R2"), ruling("R1", "R1"), ruling(result="insufficient", reason="private"),
-                    ruling(result="investigate"), json.dumps(dict(json.loads(ruling()), command="write"))]:
+                    ruling(result="invalid"), json.dumps(dict(json.loads(ruling()), command="write"))]:
             turn = self.turn()
             turn.register("jobs", "Queue", lambda: "pending")
             ask = Mock(side_effect=[plan("Check", "jobs"), select("jobs"), finding(), judge(), "private draft", bad])
@@ -144,7 +146,8 @@ class Departments(unittest.TestCase):
                                 ruling("R1", "R2")])
         self.assertEqual(turn.run(ask, think=False), ("Quota exceeded.", "finish"))
         self.assertEqual(ask.call_args_list[6].args[1]["review_gap"], "Check quota")
-        self.assertEqual(set(ask.call_args.args[1]["assistant_reports"]), {"jobs", "quota"})
+        self.assertEqual(set(ask.call_args_list[-2].args[1]["assistant_reports"]), {"jobs", "quota"})
+        self.assertNotIn("assistant_reports", ask.call_args.args[1])
         self.assertNotIn("Initial guess", str(ask.call_args))
         jobs.assert_called_once()
         quota.assert_called_once()

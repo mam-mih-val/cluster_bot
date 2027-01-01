@@ -56,6 +56,8 @@ def snapshot(turn, status):
                if k in turn.usable}
     result = dict(status=status, checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   sources=sources, failed=list(turn.failures), outstanding=turn.remaining())
+    if turn.department:
+        result["final_approved"] = bool(turn.department.approved and turn.department.approved == turn.checked_answer)
     if turn.read_limits:
         result["read_coverage"] = turn.read_limits
     if turn.uncertainty:
@@ -95,6 +97,8 @@ def verified(facts):
             or facts.get("gap") or facts.get("answer_checked") is not True
             or not isinstance(facts.get("sources"), dict) or not facts["sources"]
             or facts.get("failed") != [] or facts.get("outstanding") != []):
+        return False
+    if "final_approved" in facts and (facts["final_approved"] is not True or "verdict" not in facts):
         return False
     limits = facts.get("read_coverage", {})
     if not isinstance(limits, dict) or any(not isinstance(item, dict) or item.get("status") not in ("ok", "empty")
@@ -141,6 +145,15 @@ def validate_report(value, arguments):
             categories = value["categories"].values()
             total = sum(_cents(row["amount"]) for row in categories)
             needs = sum(_cents(row["amount"]) for row in categories if row["essential"])
+            if "accounts" in value:
+                grouped = defaultdict(int)
+                for account, spending in value["accounts"].items():
+                    if not isinstance(account, str) or not account:
+                        return False
+                    for key, amount in spending.items():
+                        grouped[key] += _cents(amount)
+                if dict(grouped) != {k: _cents(v["amount"]) for k, v in value["categories"].items()}:
+                    return False
             if total != _cents(value["total"]) or needs != _cents(value["essentials"]):
                 return False
         elif value.get("source") == "imported ledger":
@@ -216,29 +229,35 @@ def read_coverage(value):
     return dict(status="ok")
 
 
-JOB = re.compile(r"\b(?:job|задани[ея]|задача)\s*(?:id\s*[=:]?\s*)?[#№]?(\d+(?:_\d+)?)\b", re.I)
+JOB_WORD = r"(?:job|задани[еяю]|задач[аеу])(?:\s*id\s*[=:]?)?\s*[#№]?\s*"
+ID = r"\d{1,18}(?:_\d{1,10})?"
+JOB = re.compile(rf"\b{JOB_WORD}({ID})\b", re.I)
 STATES = {
     "OUT_OF_MEMORY": r"out[ _-]of[ _-]memory|oom|memory limit (?:was )?exceeded|exceeded (?:its |the )?memory limit",
     "TIMEOUT": r"timeout|timed out|time limit (?:was )?(?:expired|exceeded)|exceeded (?:its |the )?time limit",
-    "PENDING": r"pending|queued|ожидает|в очереди",
-    "RUNNING": r"running|выполняется|запущено?",
-    "COMPLETED": r"completed(?: successfully)?|succeeded|завершено",
-    "CANCELLED": r"cancelled|canceled|отменено",
+    "PENDING": r"pending|queued|ожида(?:ет|ют)|в очереди|в ожидании",
+    "RUNNING": r"running|выполня(?:ется|ются)|запущен[аоы]?|работа(?:ет|ют)",
+    "COMPLETED": r"completed(?: successfully)?|succeeded|завершен[аоы]?",
+    "CANCELLED": r"cancelled|canceled|отменен[аоы]?",
     "FAILED": r"failed",
     "NODE_FAIL": r"node_fail",
     "PREEMPTED": r"preempted",
     "COMPLETING": r"completing",
     "SUSPENDED": r"suspended",
 }
-MONEY = re.compile(r"(?<!\d-)(?<![\w.,])(-?(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d{1,2})?)\s*"
-                   r"(RUB|USD|EUR|GBP|CAD|CNY|JPY|INR|CHF)\b", re.I)
+AMOUNT = r"-?(?:\d{1,3}(?:[, \u00a0\u202f]\d{3})+|\d+)(?:[.,]\d{1,2})?"
+CURRENCY = r"(?:RUB|USD|EUR|GBP|CAD|CNY|JPY|INR|CHF|руб(?:ль|ля|лей)?)\b|[₽$€£]"
+MONEY = re.compile(rf"(?<!\d-)(?<![\w.,])({AMOUNT})\s*({CURRENCY})|"
+                   rf"(?<!\w)({CURRENCY})\s*({AMOUNT})(?![\w-])", re.I)
 
 
 def _money(match):
-    number = "".join(match[1].split())
+    number = "".join((match[1] or match[4]).split())
+    code = (match[2] or match[3]).upper()
     if re.search(r",\d{1,2}$", number):
         number = ".".join(number.rsplit(",", 1))
-    return Decimal(number.replace(",", "")), match[2].upper()
+    currency = {"₽": "RUB", "$": "USD", "€": "EUR", "£": "GBP"}.get(code, code)
+    return Decimal(number.replace(",", "")), "RUB" if currency.startswith("РУБ") else currency
 
 
 def money_mentions(text):
@@ -246,59 +265,147 @@ def money_mentions(text):
         yield _money(match)
 
 
-# Match explicit job-state pairs even in compact tabular replies. A lone
-# "failed" is less specific than a Slurm failure code such as TIMEOUT.
 STATE = re.compile(r"\b(?:" + "|".join(f"(?P<{key}>{pattern})" for key, pattern in STATES.items()) + r")\b", re.I)
-JOB_PAIR = re.compile(r"\b(\d+(?:_\d+)?)\b[ \t]*(?:(?:is|was|has|ran|state|status|remains)\b\s*)?"
-                      r"(?:[|:·=—–-]\s*)?" + STATE.pattern, re.I)
 FAILURE = {"TIMEOUT", "OUT_OF_MEMORY", "CANCELLED", "PREEMPTED", "NODE_FAIL", "FAILED"}
+# Resolve the subject on either side of each status. "1 pending" is a count
+# even when there is a job with ID 1. "1: PENDING" is a job row.
+LINK = r"(?:\s*(?:is|was|has|ran|state|status|remains|currently|still|now|сейчас|пока|статус)\b){0,4}"
+SEPARATOR = r"\s*[|:·=—–(-]?\s*"
+BEFORE_STATE = re.compile(rf"(?:(\b{JOB_WORD}|[#№])|(?<![\w.]))({ID})\b({LINK}{SEPARATOR})$", re.I)
+AFTER_STATE = re.compile(rf"{SEPARATOR}(?:{JOB_WORD}|[#№])({ID})\b", re.I)
+QUANTITIES = {word: i for group in ("zero one two three four five six seven eight nine ten",
+                                    "ноль один два три четыре пять шесть семь восемь девять десять")
+              for i, word in enumerate(group.split())}
+QUANTITIES.update({"no": 0, "нет": 0, "одна": 1, "одно": 1, "две": 2, "both": 2, "оба": 2, "обе": 2})
+QUANTITY = r"\b(\d{1,10}|" + "|".join(QUANTITIES) + r")\b"
+COUNT_BEFORE = re.compile(QUANTITY + r"\s+(?:(?:jobs?|задани[еяй]|задач[аи]?)\s+(?:(?:is|are|were)\s+)?)?"
+                          r"(?:(?:currently|now|сейчас)\s+)?$", re.I)
+COUNT_AFTER = re.compile(r"\s*(?:jobs?|задани[еяй]|задач[аи]?)?\s*[:=—–-]\s*" + QUANTITY, re.I)
 
 
-def job_gap(text, sources):
-    records = defaultdict(set)
+def _job_claims(text):
+    for state in STATE.finditer(text):
+        before = text[max(0, state.start()-80):state.start()]
+        after = text[state.end():state.end()+80]
+        if re.search(r"\b(?:not|never|without|might|could|if|possibly|не|возможно)\b[^.!?,;\n]{0,35}$", before, re.I):
+            continue
+        left = BEFORE_STATE.search(before)
+        right = AFTER_STATE.match(after)
+        if left and (left[1] or left[3].strip() or "_" in left[2]):
+            yield "id", left[2], state.lastgroup
+        elif right:
+            yield "id", right[1], state.lastgroup
+        elif count := COUNT_BEFORE.search(before) or COUNT_AFTER.match(after):
+            n = count[1].casefold()
+            yield "count", int(n) if n.isdigit() else QUANTITIES[n], state.lastgroup
+        else:
+            yield "implicit", None, state.lastgroup
+
+
+def _jobs(sources):
+    """Index job bindings. Only complete listings support counts, never mixed scopes."""
+    records, counts = defaultdict(set), Counter()
+    tools, pages, seen = set(), {}, set()
+    complete = True
+    running = None
     for label, value in sources.items():
+        tool = label.partition(" ")[0]
+        if tool == "n_jobs" and isinstance(value, str):
+            match = re.fullmatch(r"Running jobs on [\w.-]+: (\d{1,10}) \(array tasks counted separately\)", value)
+            if match:
+                running = int(match[1])
+            continue
         if isinstance(value, dict) and value.get("source") == "Slurm":
             rows = value.get("rows", [])
-        elif isinstance(value, str) and label.partition(" ")[0] in ("detail", "job", "jobs", "failed", "history", "Austin"):
-            rows = [line.split("|") for line in value.splitlines()]
-            explicit = set(JOB.findall(value))
-            for job in explicit:
-                records.setdefault(job, set())
-            for pair in JOB_PAIR.finditer(value):
-                if pair[1] in explicit:
-                    records[pair[1]].add(pair.lastgroup)
-            if len(explicit) == 1:
-                job = next(iter(explicit))
-                if not records[job]:
-                    records[job].update(m.lastgroup for m in STATE.finditer(value) if m[0].isupper())
+            summary = value.get("page_states")
+            page = value.get("page", 1)
+            if page in pages or value.get("omitted_rows") or read_coverage(value)["status"] not in ("ok", "empty"):
+                complete = False
+            pages[page] = value.get("next_page")
+            tools.add("jobs" if re.fullmatch("R[0-9]+", tool) else tool)
+            if summary is not None:
+                # Compact views already carry counts across all rows on this page.
+                if (not isinstance(summary, dict)
+                        or not all(k in STATES and type(n) is int and n >= 0 for k, n in summary.items())
+                        or sum(summary.values()) != value.get("page_count")):
+                    complete = False
+                else:
+                    counts.update(summary)
+        elif isinstance(value, str) and tool in ("detail", "job", "jobs", "failed", "history", "Austin"):
+            tools.add(tool)
+            rows = [line.split("|") for line in value.splitlines() if "|" in line]
+            summary = None
+            if tool == "jobs" and value == "No records returned for /jobs.":
+                continue
+            if not rows or read_coverage(value)["status"] != "ok":
+                complete = False
+            if not rows:
+                # In team synthesis the specialist's checked answer can be prose.
+                for job in JOB.findall(value):
+                    records.setdefault(job, set())
+                for kind, job, state in _job_claims(value):
+                    if kind == "id":
+                        records[job].add(state)
         else:
             continue
         for row in rows:
-            if isinstance(row, list) and len(row) >= 2 and re.fullmatch(r"\d+(?:_\d+)?", str(row[0])):
-                state = str(row[1]).strip().partition(" ")[0].rstrip("+")
-                job = str(row[0])
-                if state in STATES:
-                    records[job].add(state)
-                else:
-                    records.setdefault(job, set())
-    if records and set(JOB.findall(text)) - records.keys():
-        return "I couldn't verify the job ID against the retrieved records."
-    if not records:
+            if not isinstance(row, list) or len(row) < 2 or not re.fullmatch(ID, str(row[0]).strip()):
+                if not (isinstance(row, list) and row and str(row[0]).strip() == "Job"):
+                    complete = False
+                continue
+            state = str(row[1]).strip().partition(" ")[0].rstrip("+")
+            job = str(row[0]).strip()
+            if job in seen:
+                complete = False
+            seen.add(job)
+            if state not in STATES:
+                complete = False
+                records.setdefault(job, set())
+                continue
+            records[job].add(state)
+            if summary is None:
+                counts[state] += 1
+    if not tools and running is not None:
+        # The standalone count covers running array tasks only. No queue IDs
+        # or counts for other states were retrieved.
+        return records, {"RUNNING": running}
+    chain = {n: n + 1 if n < len(pages) else None for n in range(1, len(pages) + 1)}
+    if len(tools) != 1 or not tools <= {"jobs", "failed", "history"} or pages != chain:
+        complete = False
+    return records, counts if complete else None
+
+
+def job_gap(text, sources):
+    records, counts = _jobs(sources)
+    if not records and counts is None:
         return ""
-    # For a single job the owner can omit its ID. With multiple jobs only
-    # enforce explicit associations. Counts and unrelated text are ambiguous.
-    explicit_ids = {match.end() for match in JOB.finditer(text)}
-    for match in (STATE if len(records) == 1 else JOB_PAIR).finditer(text):
-        # "1 pending" can be a count even if there happens to be a job 1.
-        if (len(records) > 1 and match.end(1) not in explicit_ids
-                and not text[match.end(1):match.start(match.lastgroup)].strip()):
+    unknown = "I couldn't verify the job ID against the retrieved records."
+    if set(JOB.findall(text)) - records.keys():
+        return unknown
+    for kind, job, state in _job_claims(text):
+        if kind == "count":
+            if counts is not None:
+                # A complete queue Counter returns zero for an absent state.
+                # A standalone running count cannot establish any other state.
+                try:
+                    expected = counts[state]
+                except KeyError:
+                    return f"No count was retrieved for {state}."
+                if expected != job:
+                    return f"The retrieved count for {state} is {expected}."
             continue
-        job = next(iter(records)) if len(records) == 1 else match[1]
-        states = records.get(job)
-        if not states or match.lastgroup in states or match.lastgroup == "FAILED" and states <= FAILURE:
-            continue
-        if re.search(r"\b(?:not|never|no|without|might|could|if|possibly|не|возможно)\b[^.!?\n]{0,35}$",
-                     text[:match.start()], re.I):
+        if kind == "implicit":
+            if len(records) != 1:
+                continue
+            job = next(iter(records))
+        if job not in records:
+            return unknown
+        states = records[job]
+        if len(states) > 1:
+            return f"The retrieved states disagree for job {job}."
+        if not states:
+            return f"The retrieved state for job {job} is unknown."
+        if state in states or state == "FAILED" and states <= FAILURE:
             continue
         return f"The retrieved state for job {job} is {' / '.join(sorted(states))}. I couldn't verify the explanation."
     return ""
@@ -313,6 +420,11 @@ def _monthly(sources):
         if not validate_report(value, {}):
             continue
         metrics = {k: _cents(row["amount"]) for k, row in value["categories"].items()}
+        for account, amounts in value.get("accounts", {}).items():
+            name = "account " + account
+            metrics[name] = sum(_cents(v) for v in amounts.values())
+            for key, amount in amounts.items():
+                metrics[f"{name} / {key}"] = _cents(amount)
         metrics.update(total=_cents(value["total"]), essentials=_cents(value["essentials"]))
         if value.get("largest"):
             metrics["largest"] = _cents(value["largest"]["amount"])
@@ -320,6 +432,28 @@ def _monthly(sources):
         if entries.setdefault(value["month"], metrics) != metrics:
             entries[value["month"]] = None
     return months
+
+
+def checked_facts(sources):
+    """Prompt-only values. Project validated bindings without copying logs, descriptions or history."""
+    facts = {}
+    jobs, counts = _jobs(sources)
+    by_state = defaultdict(list)
+    for job, states in jobs.items():
+        if len(states) == 1:
+            by_state[next(iter(states))].append(job)
+    if by_state:
+        facts["job_states"] = dict(by_state)
+    if counts is not None:
+        facts["job_counts"] = dict(counts)
+    spending = {}
+    for currency, entries in _monthly(sources).items():
+        if None not in entries.values():
+            spending[currency] = {month: {key: f"{Decimal(cents) / 100:.2f}" for key, cents in amounts.items()}
+                                  for month, amounts in sorted(entries.items())}
+    if spending:
+        facts["monthly_spending"] = spending
+    return facts
 
 
 def _changes(months):
@@ -347,18 +481,42 @@ DIFFERENCE = re.compile(r"\b(?:change\w*|difference|delta|разниц\w*|изм
 
 
 MONTH_NAMES = {name.casefold(): i for i in range(1, 13) for name in (month_name[i], month_abbr[i])}
+# Include the Russian nominative, genitive and prepositional forms.
+for i, variants in enumerate(("январь января январе", "февраль февраля феврале", "март марта марте",
+                              "апрель апреля апреле", "май мая мае", "июнь июня июне", "июль июля июле",
+                              "август августа августе", "сентябрь сентября сентябре", "октябрь октября октябре",
+                              "ноябрь ноября ноябре", "декабрь декабря декабре"), 1):
+    MONTH_NAMES.update(dict.fromkeys(variants.split(), i))
 NAMED_MONTH = re.compile(r"\b(" + "|".join(MONTH_NAMES) + r")\b(?:\s+(\d{4})\b)?", re.I)
 
 
 def _periods(fragment, entries):
     periods = set(PERIOD.findall(fragment))
-    for name, year in NAMED_MONTH.findall(fragment):
+    for name, year in NAMED_MONTH.findall(fragment.casefold()):
         suffix = f"-{MONTH_NAMES[name.casefold()]:02d}"
         if year:
             periods.add(year + suffix)
         else:
-            periods.update(m for m in entries if m.endswith(suffix))
+            periods.update({m for m in entries if m.endswith(suffix)} or {"*" + suffix})
     return periods
+
+
+def _trend_gap(text, months):
+    """Check unqualified total-spending trends only for a single interval."""
+    if any(len(entries) != 2 for entries in months.values()):
+        return ""
+    changes = [values["total"] for _, _, _, values in _changes(months)]
+    for sentence in re.split(r"[.!?;\n]", text.casefold()):
+        match = re.fullmatch(
+            r"\s*(?:total |overall |общие )?(?:spending|expenses|расходы|траты) "
+            r"(rose|increased|fell|decreased|dropped|was unchanged|were unchanged|выросли|упали|снизились|не изменились)"
+            r"( in (?:both|all) currencies| в (?:обеих|обоих|всех) валютах)?\s*", sentence)
+        if not match or len(changes) > 1 and not match[2]:
+            continue
+        direction = 1 if UP.search(match[1]) else -1 if DOWN.search(match[1]) else 0
+        if any((change > 0) - (change < 0) != direction for change in changes):
+            return "The stated spending trend conflicts with the monthly totals."
+    return ""
 
 
 def _monthly_gap(text, months, amounts, *, mixed):
@@ -366,11 +524,13 @@ def _monthly_gap(text, months, amounts, *, mixed):
     for entries in months.values():
         if None in entries.values():
             return "The monthly reports disagree. Please recheck the underlying records."
+    if not mixed and (gap := _trend_gap(text, months)):
+        return gap
     previous = 0
     for match in MONEY.finditer(text):
         amount, currency = _money(match)
         entries = months.get(currency)
-        before = re.split(r"[.!?;\n]", text[previous:match.start()])[-1]
+        before = re.split(r"[.!?;\n]", text[previous:match.start()].replace(" г.", " г"))[-1]
         previous = match.end()
         if not entries:
             if mixed:
@@ -389,10 +549,11 @@ def _monthly_gap(text, months, amounts, *, mixed):
         keys = set().union(*(v.keys() for v in entries.values())) - {"total"}
         names = "|".join(map(re.escape, sorted(keys, key=len, reverse=True)))
         fragment = re.sub(r"\bessential (?:categories|spending)\b", "essentials", before.casefold())
-        metrics = re.findall(rf"\b(?:{names})\b", fragment)
-        metric = metrics[-1] if metrics else "total" if re.search(r"\btotal\b", fragment) else None
+        matched = re.findall(rf"\b(?:{names})\b", fragment, re.I)
+        metrics = [key for term in matched for key in keys if key.casefold() == term.casefold()]
+        metric = metrics[-1] if metrics else "total" if re.search(r"\b(?:total|итого|всего)\b", fragment) else None
         up, down = UP.search(before), DOWN.search(before)
-        delta = (up or down or DIFFERENCE.search(before)) and not re.search(r"\b(?:from|to)\s*$", before, re.I)
+        delta = (up or down or DIFFERENCE.search(before)) and not re.search(r"\b(?:from|to|с|до)\s*$", before, re.I)
         if mixed and not (periods & entries.keys() or metric or delta and len(entries) > 1):
             # Other tools may supply valid additional figures, e.g. a forecast.
             continue
@@ -416,6 +577,10 @@ def _monthly_gap(text, months, amounts, *, mixed):
 
 def claim_gap(text, sources):
     """Check explicit claims only where current records provide a bounded reference."""
+    for value in sources.values():
+        if isinstance(value, ReadResult) and hasattr(value, "check_claim"):
+            if reason := value.check_claim(text):
+                return reason
     gap = job_gap(text, sources)
     if gap:
         return gap

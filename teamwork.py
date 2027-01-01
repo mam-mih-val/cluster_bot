@@ -39,7 +39,7 @@ def fresh(facts):
         return False
 
 
-def collect(role, text, uid, read, focus=""):
+def collect(role, text, uid, read, focus="", *, audit_final=False):
     """A recheck never receives another role's results or model-supplied arguments."""
     try:
         reasoning.seconds_left()
@@ -52,8 +52,11 @@ def collect(role, text, uid, read, focus=""):
         facts = result.get("evidence")
         if (result.get("role") != role or result.get("job_id") != uid or result.get("focus") != focus):
             raise ValueError
+        # Apply the same gate to synthesis, individual fallbacks and rechecks.
+        if audit_final and (not isinstance(facts, dict) or facts.get("final_approved") is not True):
+            return "Final specialist approval missing.", None, ""
         if result.get("verified") is not True or not evidence.verified(facts):
-            return answer, None, ""
+            return ("Specialist check incomplete." if audit_final else answer), None, ""
         if (not reasoning.visible(answer.strip()) or len(facts["sources"]) > 12
                 or not all(re.fullmatch(r"R[1-9][0-9]?", ref) and isinstance(src, dict)
                            and isinstance(src.get("tool"), str) for ref, src in facts["sources"].items())):
@@ -163,13 +166,13 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False):
     if parallel:
         def collect_branch(role):
             with diagnostics.parallel_branch():
-                return collect(role, text, uid, read)
+                return collect(role, text, uid, read, audit_final=audit_final)
 
         with ThreadPoolExecutor(max_workers=len(roles)) as pool:
             jobs = {r: pool.submit(copy_context().run, collect_branch, r) for r in roles}
             results = {r: future.result() for r, future in jobs.items()}
     else:
-        results = {r: collect(r, text, uid, read) for r in roles}
+        results = {r: collect(r, text, uid, read, audit_final=audit_final) for r in roles}
 
     previous = ""
     reason = "Joint check incomplete."
@@ -218,7 +221,7 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False):
             diagnostics.context_count("team_rechecks")
             previous = follow
             results = {r: (answer, facts, "") for r, (answer, facts, _) in results.items()}
-            results[role] = collect(role, text, uid, read, focus)
+            results[role] = collect(role, text, uid, read, focus, audit_final=audit_final)
             reason = "Joint follow-up incomplete."
     except reasoning.BudgetExpired:
         diagnostics.issue("team_deadline")

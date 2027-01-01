@@ -20,7 +20,7 @@ ROLES = ("Jane", "Lorry")
 def result(role, text, uid, *, focus="", age=0, peer="", month="2026-01"):
     checked = datetime.now(timezone.utc) - timedelta(seconds=age)
     source = dict(tool="calendar" if role == "Jane" else "spending_overview", month=month)
-    facts = dict(answer_checked=True, status="finish", checked_at=checked.isoformat(), failed=[], outstanding=[],
+    facts = dict(answer_checked=True, final_approved=True, status="finish", checked_at=checked.isoformat(), failed=[], outstanding=[],
                  verdict="complete", coverage={"G1": ["R1"]}, goals={"G1": "Check scope"},
                  sources={"R1": source})
     return dict(role=role, job_id=uid, focus=focus, answer=f"{role} checked {month}.",
@@ -56,6 +56,23 @@ class JointChecks(unittest.TestCase):
         self.assertEqual(diagnostics.snapshot()["last"]["calls"], 2)
         self.assertIsNone(reasoning.deadline.get())
         self.assertEqual(tuple(self.ask.call_args.args[1]["observations"]), ROLES)
+
+    def test_missing_specialist_approval_blocks_combination(self):
+        def read(role, text, uid):
+            report = result(role, text, uid)
+            if role == "Jane":
+                if marker is None:
+                    report["evidence"].pop("final_approved")
+                else:
+                    report["evidence"]["final_approved"] = marker
+                    report["verified"] = False
+            return report
+
+        for marker in (None, False):
+            reply = self.combine(read)
+            self.ask.assert_not_called()
+            self.assertIn("Final specialist approval missing", reply)
+            self.assertNotIn("Jane checked", reply)
 
     def test_rejected_combination_keeps_only_individual_answers(self):
         self.ask.side_effect = [decision(summary="Invented connection."), ruling(*ROLES, result="insufficient")]
