@@ -106,7 +106,10 @@ class Handoff(unittest.TestCase):
             currency="RUB", start="2025-01-01", end="2025-01-31", matched=15,
             rows=[{"label": "private merchant"}], signed_total="-200.00", page=1, next_page=2))
         turn.read("transactions", {"merchant": "secret filter"})
-        result = evidence.report(turn, "finish", "Spending was 200 RUB.")
+        answer = "Spending was 200 RUB."
+        self.assertFalse(evidence.report(turn, "finish", answer)["verified"])
+        reply, status = turn.run(lambda *a, **kw: json.dumps(dict(tool="finish", summary=answer)), think=False)
+        result = evidence.report(turn, status, reply)
         self.assertTrue(result["verified"])
         self.assertNotIn("secret filter", str(result))
         self.assertNotIn("private merchant", str(result))

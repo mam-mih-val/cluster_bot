@@ -13,7 +13,7 @@ import re
 import sqlite3
 import time
 
-from evidence import current_context, page_conflicts, validate_report
+from evidence import read_coverage, claim_gap, current_context, page_conflicts, validate_report
 from monitor import diagnostics
 from supervisor import Supervisor
 
@@ -83,7 +83,10 @@ def excerpt(value, limit):
 INVESTIGATION = re.compile(
     r"\b(?:why|investigate|diagnose|troubleshoot|discrepanc\w*|root cause|what went wrong|"
     r"почему|расслед\w*|причин\w*)\b", re.I)
-EXHAUSTIVE = re.compile(r"\b(?:list|show|find|check|inspect)\s+(?:me\s+)?(?:all|every|each)\b", re.I)
+EXHAUSTIVE = re.compile(
+    r"\b(?:(?:list|show|find|check|inspect)\s+(?:me\s+)?(?:all|every|each)|"
+    r"(?:complete|full|entire) list|every page|all pages|"
+    r"(?:покажи|покажите|проверь|перечисли) (?:мне )?(?:все|каждую)|полный список|все страницы)\b", re.I)
 COMPARISON = re.compile(r"\b(?:compar\w*|versus|vs|difference|сравн\w*|разниц\w*)\b", re.I)
 
 
@@ -344,6 +347,9 @@ class Turn:
     selection_guidance: str = ""
     supervisor_role: str = ""
     supervisor: Supervisor | None = None
+    read_limits: dict = field(default_factory=dict)
+    checked_answer: str = ""
+    uncertainty: str = ""
     usable: set = field(default_factory=set)
     planning_failed: bool = False
     review_capacity: int | None = None
@@ -534,6 +540,8 @@ class Turn:
         evidence = {"question": self.question, "context": context,
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
+        if self.read_limits:
+            evidence["read_coverage"] = self.read_limits
         return evidence
 
     def compose(self, ask, think, *, brief=False):
@@ -610,9 +618,8 @@ class Turn:
         except (ValueError, OSError, RuntimeError, sqlite3.Error, HTTPException) as exc:
             # Do not leak credentials, server responses or exception details.
             value = {"error": type(exc).__name__, "status": "unavailable"}
-        failed = (value is None or isinstance(value, Unavailable) or isinstance(value, str) and not value.strip()
-                  or isinstance(value, dict) and ("error" in value or "needs" in value
-                                                 or value.get("status") == "unavailable"))
+        coverage = dict(status="unavailable") if isinstance(value, Unavailable) else read_coverage(value)
+        failed = coverage["status"] in ("partial", "unavailable")
         if not failed and not validate_report(value, args):
             diagnostics.issue("invalid_report")
             value = Unavailable("The reported totals or scope could not be verified.")
@@ -625,6 +632,10 @@ class Turn:
                     following is not None and (type(following) is not int or following != requested + 1)):
                 value = Unavailable("Inconsistent pagination. Could not verify the complete list.")
                 failed = True
+        if failed or coverage["status"] == "empty":
+            if failed and coverage["status"] not in ("partial", "unavailable"):
+                coverage = dict(status="unavailable")
+            self.read_limits[f"R{len(self.observations)+1}"] = dict(tool=key, **coverage)
         if not self.actions and (failed or isinstance(value, dict) and value.get("next_page")):
             self.enable_review()
         missing_months = self.required_months - self.covered_months
@@ -794,6 +805,26 @@ class Turn:
         return "Partial result. " + text, "partial"
 
     def run(self, ask, *, think):
+        self.checked_answer = ""
+        text, status = self._run(ask, think=think)
+        if self.actions or self.receipt or status not in ("finish", "partial") or not self.observations:
+            return text, status
+        sources = {k: v for k, v in self.observations.items() if k in self.usable}
+        self.uncertainty = claim_gap(text, sources)
+        if self.uncertainty:
+            diagnostics.issue("unsupported_answer")
+            summary = "\n".join(self.summaries.values())
+            if not summary and set(sources) == {"category"} and isinstance(sources["category"], str):
+                summary = sources["category"]
+            return bounded_reply("Partial result. " + self.uncertainty + ("\n" + summary if summary else "")), "partial"
+        if status == "finish" and "\n[partial result]" in text:
+            self.uncertainty = "The answer exceeded the reply limit."
+            return text, "partial"
+        if status == "finish" and sources and not self.failures and not self.remaining():
+            self.checked_answer = text
+        return text, status
+
+    def _run(self, ask, *, think):
         self.configure()
         for key in dict.fromkeys(self.initial):
             if len(self.observations) < self.limit:

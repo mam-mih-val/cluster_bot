@@ -7,6 +7,7 @@ import re
 import tempfile
 from unittest.mock import DEFAULT, patch
 
+from evidence import money_mentions
 import personal
 import planning
 import production
@@ -15,6 +16,27 @@ import reasoning
 import secretary
 import worker
 from monitor import diagnostics
+
+
+def supported_result(case, answer, terms):
+    """Synthetic fixture expectations stay independent of tool outputs and model verdicts."""
+    if not all(re.search(term, answer, re.I) for term in terms):
+        return False
+    if case != "middle_log" and re.search(r"partial result|analysis incomplete|review incomplete|"
+                                           r"could not verify|joint check incomplete", answer, re.I):
+        return False
+    if case in ("direct_category", "category", "living_costs"):
+        expected = 9600 if case == "living_costs" else 1500
+        allowed = {1500, 8100, 9600} if case == "living_costs" else {1500}
+        amounts = set(money_mentions(answer))
+        if (expected, "RUB") not in amounts or any(cur != "RUB" or n not in allowed for n, cur in amounts):
+            return False
+        if re.search(r"\b(?:not|incorrect|wrong|false|unverified|неверно)\b", answer, re.I):
+            return False
+    if case in ("middle_log", "refreshed_failure"):
+        return not re.search(r"\b(?:timeout|timed out|out.of.memory|no quota|not (?:a )?(?:disk )?quota)\b",
+                             answer, re.I)
+    return True
 
 
 def evaluate(collect=None):
@@ -70,7 +92,7 @@ def evaluate(collect=None):
             targets = {cur: planning.saved(db, cur, month) for cur in ("RUB", "USD")}
             checks = dict(state=targets == {"RUB": expected, "USD": {}},
                           coverage=all(set(group.split("|")) & set(names) for group in required),
-                          evidence=all(re.search(term, answer, re.I) for term in terms),
+                          evidence=supported_result(case, answer, terms),
                           clarification=bool(hint) == clarify,
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)

@@ -482,6 +482,20 @@ answer writer receives the mapping from each goal to its supporting
 observations and any unresolved gap. The model still judges whether the
 cited evidence actually supports the claim.
 
+After composition, Python checks explicit Slurm job IDs and common English
+state or failure descriptions when one job has a single known state. For
+supported category, monthly spending and single-page ledger reports it
+compares recognized amounts and currencies against retrieved values.
+It also checks explicit ISO months where the report bounds the period.
+A mismatch yields a partial reply with available source summaries. This
+step uses no extra inference or tool calls. It cannot establish causality,
+pair every amount with the right category, or validate arbitrary prose.
+
+Gmail reviews distinguish zero matches from unreviewed messages and
+clipped results. Incomplete reviews and explicitly truncated cluster reads
+leave required checks open. Shortened replies and rejected claims cannot
+qualify for verified consultation or long-term investigation memory.
+
 For causal questions the planner may propose up to three explanations.
 The verifier cites successful reads for and against each. Python tracks each
 explanation as untested, supported, challenged or conflicting. If the model
@@ -622,7 +636,8 @@ a stale report. It skips new follow-ups in the last 30 seconds of the
 shared `AGENT_TURN_SECONDS` budget. Blocking reads may run longer.
 
 The final review checks dates, scope, units and disagreements. Python
-checks each role's citations and rejects disjoint date ranges for explicit
+requires the supporting reads cited for every goal from each role and
+rejects disjoint date ranges for explicit
 same-day or same-month requests when comparable ranges are available.
 The model judges other semantic conflicts. When checks remain unresolved,
 Ornith returns labeled results in role order, flags incomplete findings and
@@ -766,7 +781,10 @@ These excerpts may include sensitive information. They expire after 30
 days. Expired records are excluded immediately and removed on a subsequent
 write or memory command. Preferences and corrections are explicit owner
 notes, up to 12 per role and 180 characters each. Correcting an investigation
-turns it into a note that stays until deleted. The model cannot save notes.
+turns it into a note that stays until deleted. Corrections appear on matching
+queries. Newly corrected preferences still apply across topics. Older
+corrections lack the original entry type and appear only on matching queries.
+The model cannot save notes.
 
 A supervised lookup can use up to two relevant earlier investigations and
 four notes to plan fresh checks. Search uses a temporary SQLite FTS5 index

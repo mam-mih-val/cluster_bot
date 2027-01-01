@@ -19,7 +19,7 @@ ROLES = ("Jane", "Lorry")
 def result(role, text, uid, *, focus="", age=0, peer="", month="2026-01"):
     checked = datetime.now(timezone.utc) - timedelta(seconds=age)
     source = dict(tool="calendar" if role == "Jane" else "spending_overview", month=month)
-    facts = dict(status="finish", checked_at=checked.isoformat(), failed=[], outstanding=[],
+    facts = dict(answer_checked=True, status="finish", checked_at=checked.isoformat(), failed=[], outstanding=[],
                  verdict="complete", coverage={"G1": ["R1"]}, goals={"G1": "Check scope"},
                  sources={"R1": source})
     return dict(role=role, job_id=uid, focus=focus, answer=f"{role} checked {month}.",

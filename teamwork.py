@@ -72,7 +72,7 @@ PROMPT = (
     "a joint conclusion. Distinguish different scopes from conflicts. Use recheck for one useful "
     "targeted follow-up if offered. If the conflict persists choose conflict. If evidence is "
     "insufficient choose partial. Only combine when consistent and sufficient. For combine, cite "
-    "supporting read IDs from every role in citations and write a concise plain-text reply in the "
+    "supporting read IDs for every goal of every role in citations and write a concise plain-text reply in the "
     "owner's language. IDs are local to each role. Exclude IDs and internal metadata from the reply. "
     "Never claim to have taken an action. Use none for follow_up unless requesting a recheck."
 )
@@ -137,6 +137,11 @@ def reconcile(text, reports, previous, ask):
             return "recheck", follow
         if follow == "none":
             if decision == "combine" and all(refs.values()) and reasoning.visible(summary.strip()):
+                for role, report in reports.items():
+                    if any(set(ids) - set(refs[role]) for ids in report.get("coverage", {}).values()):
+                        raise ValueError
+                if evidence.job_gap(summary, {role: r["answer"] for role, r in reports.items()}):
+                    raise ValueError
                 if mismatch:
                     return "conflict", ""
                 return "combine", summary.strip()

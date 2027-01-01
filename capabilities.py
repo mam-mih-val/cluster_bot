@@ -309,7 +309,10 @@ def queue_page(report, page):
             rows.append(line.split("|"))
     if not rows:
         return report
-    return page_of(rows, page, "Slurm", columns=report.splitlines()[0], snapshot="live at each query")
+    result = page_of(rows, page, "Slurm", columns=report.splitlines()[0], snapshot="live at each query")
+    if report.endswith("[truncated]"):
+        result["truncated"] = True
+    return result
 
 
 def queue_summary(value):

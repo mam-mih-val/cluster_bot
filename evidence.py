@@ -1,6 +1,7 @@
 """Bounded records for specialist handoffs and resuming read-only investigations."""
 from collections import Counter
 from datetime import datetime, timezone
+from decimal import Decimal
 import re
 
 
@@ -54,9 +55,13 @@ def snapshot(turn, status):
                if k in turn.usable}
     result = dict(status=status, checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   sources=sources, failed=list(turn.failures), outstanding=turn.remaining())
+    if turn.read_limits:
+        result["read_coverage"] = turn.read_limits
+    if turn.uncertainty:
+        result["gap"] = turn.uncertainty
     if review:
         result.update(goals=review.goals, verdict=review.verdict, coverage=review.coverage)
-        if review.gap:
+        if review.gap and not turn.uncertainty:
             result["gap"] = review.gap
     return result
 
@@ -65,6 +70,7 @@ def checkpoint(turn, status, answer):
     """Only the owner's question and bounded evidence metadata survive the turn."""
     prior = turn.context.get("investigation", {})
     result = snapshot(turn, status)
+    result["answer_checked"] = bool(answer and turn.checked_answer == answer)
     result["request"] = prior.get("request", turn.question[:1200])
     result["required_sources"] = {goal: sorted(keys) for goal, keys in turn.requirements.items()
                                   if goal != "fresh evidence"}
@@ -83,8 +89,13 @@ def checkpoint(turn, status, answer):
 def verified(facts):
     """Reject inconsistent or incomplete handoffs before model synthesis."""
     if (not isinstance(facts, dict) or facts.get("status") != "finish"
+            or facts.get("gap") or facts.get("answer_checked") is not True
             or not isinstance(facts.get("sources"), dict) or not facts["sources"]
             or facts.get("failed") != [] or facts.get("outstanding") != []):
+        return False
+    limits = facts.get("read_coverage", {})
+    if not isinstance(limits, dict) or any(not isinstance(item, dict) or item.get("status") not in ("ok", "empty")
+                                           for item in limits.values()):
         return False
     if "verdict" not in facts:
         return "goals" not in facts and "coverage" not in facts
@@ -98,6 +109,7 @@ def verified(facts):
 
 def report(turn, status, answer):
     facts = snapshot(turn, status)
+    facts["answer_checked"] = bool(answer and turn.checked_answer == answer)
     return dict(answer=answer[:3200], verified=bool(answer) and verified(facts), evidence=facts)
 
 
@@ -113,7 +125,14 @@ def validate_report(value, arguments):
     if not isinstance(value, dict):
         return True
     try:
+        if value.get("source") in ("monthly spending", "imported ledger"):
+            if not isinstance(value["currency"], str):
+                return False
         if value.get("source") == "monthly spending":
+            if not isinstance(value["month"], str):
+                return False
+            if value.get("largest"):
+                _cents(value["largest"]["amount"])
             if arguments.get("month", value["month"]) != value["month"]:
                 return False
             categories = value["categories"].values()
@@ -123,13 +142,15 @@ def validate_report(value, arguments):
                 return False
         elif value.get("source") == "imported ledger":
             rows = value["rows"]
+            _cents(value["signed_total"])
+            subtotal = sum(_cents(r["signed_amount"]) for r in rows)
             if any(arguments.get(k) and arguments[k] != value[k] for k in ("start", "end")):
                 return False
             if value["matched"] < len(rows) or len({r["id"] for r in rows}) != len(rows):
                 return False
             if value["page"] == 1 and not value.get("next_page"):
                 if (len(rows) != value["matched"] or
-                        sum(_cents(r["signed_amount"]) for r in rows) != _cents(value["signed_total"])):
+                        subtotal != _cents(value["signed_total"])):
                     return False
         else:
             return True
@@ -160,3 +181,120 @@ def page_conflicts(pages):
                 except (KeyError, TypeError, ValueError):
                     return ["Ledger totals could not be validated."]
     return []
+
+
+class ReadResult(str):
+    """Keep command output printable while exposing read coverage to the agent."""
+    def __new__(cls, text, *, requested, inspected, clipped=False, empty=False):
+        result = super().__new__(cls, text)
+        failed = requested - inspected
+        status = ("unavailable" if requested and not inspected else "partial" if failed or clipped
+                  else "empty" if empty else "ok")
+        result.coverage = dict(status=status, requested=requested, inspected=inspected,
+                               failed=failed, clipped=clipped)
+        return result
+
+
+def read_coverage(value):
+    if isinstance(value, ReadResult):
+        return value.coverage
+    if isinstance(value, dict):
+        status = value.get("status")
+        if "error" in value or "needs" in value or status in ("unavailable", "error", "failed"):
+            return dict(status="unavailable")
+        if value.get("truncated") or status in ("partial", "incomplete", "truncated"):
+            return dict(status="partial")
+        if status == "empty" or value.get("rows") == []:
+            return dict(status="empty")
+    if value is None or isinstance(value, str) and not value.strip():
+        return dict(status="unavailable")
+    if isinstance(value, str) and ("\n[truncated]" in value or "\n[partial result]" in value):
+        return dict(status="partial")
+    return dict(status="ok")
+
+
+JOB = re.compile(r"\bjob\s*(?:id\s*[=:]?\s*)?#?(\d+(?:_\d+)?)\b", re.I)
+STATES = {
+    "OUT_OF_MEMORY": r"out[ _-]of[ _-]memory|oom|memory limit (?:was )?exceeded|exceeded (?:its |the )?memory limit",
+    "TIMEOUT": r"timeout|timed out|time limit (?:was )?(?:expired|exceeded)|exceeded (?:its |the )?time limit",
+    "PENDING": r"pending|queued",
+    "RUNNING": r"running",
+    "COMPLETED": r"completed successfully|succeeded",
+    "CANCELLED": r"cancelled|canceled",
+}
+MONEY = re.compile(r"(?<![\w.,])(-?(?:\d{1,3}(?:[,\s]\d{3})+|\d+)(?:[.,]\d{1,2})?)\s*"
+                   r"(RUB|USD|EUR|GBP|CAD|CNY|JPY|INR|CHF)\b", re.I)
+
+
+def money_mentions(text):
+    for match in MONEY.finditer(text):
+        number = "".join(match[1].split())
+        if re.search(r",\d{1,2}$", number):
+            number = ".".join(number.rsplit(",", 1))
+        yield Decimal(number.replace(",", "")), match[2].upper()
+
+
+def job_gap(text, sources):
+    ids, states = set(), set()
+    for label, value in sources.items():
+        if isinstance(value, dict) and value.get("source") == "Slurm":
+            rows = value.get("rows", [])
+        elif isinstance(value, str) and label.split()[0] in ("detail", "job", "jobs", "failed", "history", "Austin"):
+            ids.update(JOB.findall(value))
+            rows = [line.split("|") for line in value.splitlines()]
+            states.update(re.findall(r"\b(?:OUT_OF_MEMORY|TIMEOUT|CANCELLED|PENDING|RUNNING|COMPLETED)\b", value))
+        else:
+            continue
+        for row in rows:
+            if isinstance(row, list) and len(row) >= 2 and re.fullmatch(r"\d+(?:_\d+)?", str(row[0])):
+                ids.add(str(row[0]))
+                states.add(str(row[1]).strip().rstrip("+"))
+    if ids and set(JOB.findall(text)) - ids:
+        return "I couldn't verify the job ID against the retrieved records."
+    if len(ids) != 1 or len(states) != 1:
+        return ""
+    state = next(iter(states))
+    if state not in STATES:
+        return ""
+    for other, pattern in STATES.items():
+        if other == state:
+            continue
+        for match in re.finditer(r"\b(?:" + pattern + r")\b", text, re.I):
+            if not re.search(r"\b(?:not|never|no|without|might|could|if|possibly)\b[^.!?\n]{0,35}$",
+                             text[:match.start()], re.I):
+                return f"The retrieved state for job {next(iter(ids))} is {state}. I couldn't verify the explanation."
+    return ""
+
+
+def claim_gap(text, sources):
+    """Check explicit claims only where current records provide a bounded reference."""
+    gap = job_gap(text, sources)
+    if gap:
+        return gap
+    amounts, periods = set(), set()
+    for label, value in sources.items():
+        if label == "category" and isinstance(value, str):
+            amounts.update(money_mentions(value))
+            periods.update(re.findall(r"\b\d{4}-\d\d\b", value))
+        elif isinstance(value, dict) and value.get("source") == "monthly spending":
+            totals = [value["total"], value["essentials"], *(v["amount"] for v in value["categories"].values())]
+            if value.get("largest"):
+                totals.append(value["largest"]["amount"])
+            periods.add(value["month"])
+            amounts.update((Decimal(_cents(t)) / 100, value["currency"]) for t in totals)
+        elif isinstance(value, dict) and value.get("source") == "imported ledger":
+            if "payment_check" in value or value.get("next_page") or value["page"] != 1:
+                return ""
+            totals = [value["signed_total"], *(row["signed_amount"] for row in value["rows"])]
+            for total in totals:
+                amount = Decimal(_cents(total)) / 100
+                amounts.update(((amount, value["currency"]), (abs(amount), value["currency"])))
+            if value.get("start") == value.get("end") and isinstance(value.get("start"), str):
+                periods.add(value["start"][:7])
+        else:
+            return ""
+    if periods and set(re.findall(r"\b\d{4}-\d\d\b", text)) - periods:
+        return "I couldn't match the stated month to the retrieved report."
+    if amounts and set(money_mentions(text)) - amounts:
+        return "I couldn't match the stated amount and currency to the retrieved report."
+    return ""

@@ -158,11 +158,11 @@ def recall(path, role, query):
         if not _settings(db, role)[0]:
             return {}
         rows = _entries(db, role, time.time())
-    notes = [r for r in rows if r[1] != "investigation"]
+    notes = [r for r in rows if r[1] == "preference"]
     ranked = _rank(rows, query)
     preferred = [r for r in ranked if r[1] != "investigation"]
     result = {}
-    if notes:
+    if preferred or notes:
         result["owner_notes"] = [r[2] for r in (preferred + [r for r in notes if r not in preferred])[:4]]
     episodes = [r for r in ranked if r[1] == "investigation"][:2]
     if episodes:
@@ -238,8 +238,9 @@ def manage(path, prompt, message, history, *, apply=False):
                     db.execute("INSERT INTO memories(role,kind,body,created) VALUES(?,?,?,?)",
                                (role, "preference", arg, now))
                 elif action == "correct":
-                    db.execute("""UPDATE memories SET kind='correction',body=?,created=?,expires=NULL
-                                  WHERE role=? AND id=?""", (arg, now, role, uid))
+                    db.execute("""UPDATE memories SET kind=?,body=?,created=?,expires=NULL
+                                  WHERE role=? AND id=?""",
+                               ("preference" if entry[1] == "preference" else "correction", arg, now, role, uid))
                 elif action == "forget":
                     db.execute("DELETE FROM memories WHERE role=? AND id=?", (role, uid))
                 if action in {"on", "off"}:

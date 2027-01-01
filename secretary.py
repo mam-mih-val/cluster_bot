@@ -16,6 +16,7 @@ import time
 from zoneinfo import ZoneInfo
 from urllib.parse import quote
 
+from evidence import ReadResult
 import personal
 import routing
 
@@ -389,12 +390,15 @@ def review(ask, question):
             query += " is:unread"
         ids = list(recent(query))
         if not ids:
-            return f"No incoming Gmail matches for sender “{sender[1]}”."
+            return ReadResult(f"No incoming Gmail matches for sender “{sender[1]}”.",
+                              requested=0, inspected=0, empty=True)
         lines = [f"Gmail sender search · {sender[1]} · showing {min(len(ids), 15)} of up to 100 matches"]
         with ThreadPoolExecutor(max_workers=4) as pool:
             for msg in pool.map(lambda mid: read_message(mid, headers_only=True), ids[:15]):
                 lines.append(f"{msg['received']} · {msg['sender']} · {msg['subject']}")
-        return "\n".join(lines)[:3800]
+        text = "\n".join(lines)
+        return ReadResult(text[:3800], requested=len(ids), inspected=min(len(ids), 15),
+                          clipped=len(text) > 3800 or len(ids) > 15)
     ids = list(recent())
     hits = []
     fallback = 0
@@ -414,12 +418,15 @@ def review(ask, question):
     now = time.time()
     hits.sort(key=lambda item: (0, item[0]) if item[0] and item[0] >= now
               else (1, -item[0]) if item[0] else (2, 0))
+    clipped = False
     for n, (_, line) in enumerate(hits):
         if sum(map(len, lines)) + len(line) > 3650 or n == 15:
+            clipped = True
             lines.append(f"{len(hits)-n} more. Narrow your question with /mail followed by a topic.")
             break
         lines.append(line)
-    return "\n".join(lines)
+    return ReadResult("\n".join(lines), requested=len(ids), inspected=len(ids) - fallback,
+                      clipped=clipped, empty=not hits)
 
 
 def tasks(con, page=1, ids=None):

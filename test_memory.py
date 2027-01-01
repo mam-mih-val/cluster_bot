@@ -15,7 +15,7 @@ import worker
 
 
 def checkpoint(question="Investigate Kalinka merge"):
-    return dict(request=question, status="finish", verdict="complete", failed=[], outstanding=[],
+    return dict(answer_checked=True, request=question, status="finish", verdict="complete", failed=[], outstanding=[],
                 goals={"G1": "Find cause"}, coverage={"G1": ["R1"]},
                 sources={"R1": {"tool": "jobs", "private": "raw evidence"}})
 
@@ -68,7 +68,7 @@ class Memory(unittest.TestCase):
 
     def test_only_complete_reviewed_episodes_and_no_duplicate_dispatch(self):
         self.command(1, "/memory Austin on")
-        for uid, changes in enumerate([dict(status="partial"), dict(verdict="partial"), dict(failed=["jobs"]),
+        for uid, changes in enumerate([dict(answer_checked=False), dict(status="partial"), dict(verdict="partial"), dict(failed=["jobs"]),
                                        dict(coverage={"G1": ["R9"]}), dict(outstanding=["calendar"])], 2):
             self.save(uid, dict(checkpoint(), **changes))
         self.assertFalse(self.recall())
@@ -99,6 +99,7 @@ class Memory(unittest.TestCase):
         self.save(2)
         self.save(3)
         self.command(4, "/memory Austin correct 1 Kalinka needs more scratch space")
+        self.assertFalse(self.recall("unrelated"))
         with patch.object(conversation.time, "time", return_value=10**10):
             self.assertEqual(self.recall(), {"owner_notes": ["Kalinka needs more scratch space"]})
         self.command(6, "/clear")
