@@ -141,6 +141,12 @@ class Store:
         self.counts = {}
         self.gap = ""
         tools, wanted = _scope(question, goals)
+        scope = context.get("read_scope", {})
+        # A model can request complete counts for unfamiliar phrasing. Only
+        # trusted, explicit count-only requests allow dropping the original rows.
+        compact = bool(tools)
+        if scope.get("intent") == "count" and not wanted:
+            tools.update(s["source"] for s in scope["steps"] if s["source"] in SOURCES)
         groups = defaultdict(dict)
         for label, page in observations.items():
             key = label.partition(" ")[0]
@@ -167,6 +173,8 @@ class Store:
                     continue
             else:
                 self.counts[tool] = total
+            if not compact:
+                continue
             for label, page in pages.items():
                 summary = {k: v for k, v in page.items() if k != "rows"}
                 summary.update(matched=total, page_count=len(ids[label]),

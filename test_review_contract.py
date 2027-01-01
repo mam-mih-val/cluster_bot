@@ -45,14 +45,14 @@ class ReviewContract(unittest.TestCase):
             self.assertEqual(ask.call_args.kwargs["stage"], "final")
             self.assertFalse(evidence.report(case, status, text)["verified"])
 
-    def test_local_check_is_not_an_audited_handoff(self):
+    def test_single_approval_is_not_a_team_handoff(self):
         case = turn("Austin", "Check queue")
         case.bind_read("jobs", "Queue", lambda: "42|PENDING")
-        text, status = case.run(Mock(return_value="Job 42 is pending."), think=False)
+        text, status = case.run(Mock(side_effect=["Job 42 is pending.", ruling()]), think=False)
         result = evidence.report(case, status, text)
         self.assertEqual(status, "finish")
         self.assertTrue(result["evidence"]["answer_checked"])
-        self.assertFalse(result["evidence"]["final_approved"])
+        self.assertTrue(result["evidence"]["final_approved"])
         self.assertFalse(result["verified"])
 
     def test_clarification_cannot_smuggle_a_conclusion(self):

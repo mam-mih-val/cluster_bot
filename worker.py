@@ -610,6 +610,8 @@ def route_voice(prompt):
                         r"(?:do i have|any) (?:any )?(?:meetings|appointments|plans))"
                         r" (?:for )?(today|tomorrow|this week)", phrase):
             return "Jane", "/agenda " + phrase.split()[-1]
+        if routing.mail_sender(prompt) and routing.mail_allowed(prompt):
+            return "Jane", "/mail " + prompt
         if re.fullmatch(r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
                         r"(?:(?:my|new|unread|recent) )*(?:e-?mails?|mail|messages? in gmail) "
                         r"(?:from|about|regarding|by|with) .+", phrase):
@@ -1304,6 +1306,10 @@ def jane_tools(turn, con, job_id, reference):
                       "Default today. All-day end dates are exclusive.",
                       lambda **args: tools.calendar(turn, reference, **args),
                       start=tools.DAY, end=tools.DAY, page=tools.PAGE)
+        days = re.findall(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", turn.question)
+        if len(days) == 1 and not re.search(r"\b(from|since|until|after|before|through)\b", turn.question, re.I):
+            turn.restrict("calendar", "start", days)
+            turn.restrict("calendar", "end", days, required=False)
         if sources is not None:
             turn.requirements["calendar"] = {"calendar", "today", "tomorrow", "week", "agenda"}
     for key, (cmd, description) in AGENT_READS["Jane"].items():
@@ -1349,7 +1355,6 @@ def lorry_tools(turn, con, job_id, reference):
             continue
         turn.tools[key] = (description, lambda c=cmd: personal.read_finance(con, c, job_id, personal_model))
     tools.finance(turn, con)
-    investigation.add_tools(turn, con)
 
     def read_plan(month="", currency=""):
         month = month or datetime.now().strftime("%Y-%m")
@@ -1370,6 +1375,7 @@ def lorry_tools(turn, con, job_id, reference):
         "without a saved plan. For a future allocation use propose_target with its period. "
         "A budget draft requires confirmation."
     )
+    investigation.add_tools(turn, con)
     # Preserve exact filters as bound reads. No model-supplied strings enter a
     # command parser, even for less common merchant and period requests.
     if category := lorry.category_request(turn.question):
@@ -1379,7 +1385,7 @@ def lorry_tools(turn, con, job_id, reference):
         month, currency, merchant = spending
         if month and currency and not merchant:
             reference["month"] = currency
-            read = lambda: personal.summary(con, month, currency)
+            read = lambda: personal.summary(con, month, currency, include_units=True)
         else:
             read = lambda: lorry.spending_total(con, spending)
         turn.bind_read("spending", "Requested period, currency and merchant", read)
@@ -1497,6 +1503,9 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
                 raise personal.InputError("Which FLO run should I check first?")
             targets[key] = (routing.flo_diagnosis(part) or part) if key == "flo_status" else part
     turn.initial = list(targets)
+    if (voice == "Austin" and "flo_status" in targets and routing.flo_request(routing.phrase(text))
+            and not routing.flo_snapshot(text)):
+        turn.enable_review()
     turn.instructions += " All tools are read-only. Never claim a change."
     con = None
     if voice == "Austin":
@@ -1599,7 +1608,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
                             addressed=addressed == voice and text == routed, continuation=continuation)
         if turn is None:
             return None
-        if voice == "Austin" and turn.initial == ["flo_status"] and reasoning.INVESTIGATION.search(text):
+        if voice == "Austin" and turn.initial == ["flo_status"] and (turn.review or reasoning.INVESTIGATION.search(text)):
             # Resolve the saved run before spending any model calls investigating.
             turn.initial.clear()
             turn.read("flo_status")
@@ -1607,7 +1616,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
                 return reasoning.report(turn.observations["flo_status"])
         # A fully resolved status read already has a displayable report. Pagination
         # alone must not turn a snapshot into a multi-minute investigation.
-        if (voice == "Austin" and len(turn.initial) == 1
+        if (voice == "Austin" and not turn.review and len(turn.initial) == 1
                 and turn.initial[0] in {"jobs", "failed", "history", "n_jobs", "flo_status"}
                 and "investigation" not in turn.context
                 and not reasoning.EXHAUSTIVE.search(text)

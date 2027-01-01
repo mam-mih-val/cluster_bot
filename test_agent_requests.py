@@ -346,7 +346,7 @@ class AgentRequests(unittest.TestCase):
 
     def test_model_mail_selection_preserves_filter(self):
         self.model.side_effect = ['{"agent":"Jane"}', lookup("mail_review"),
-                                  '{"tool":"finish","summary":"Sam was mentioned."}']
+                                  '{"tool":"finish","summary":"Sam was mentioned."}', ruling()]
         with patch.object(secretary, "review", return_value="results") as review:
             self.process("Was there an email concerning Sam?")
             self.assertIn("Sam", review.call_args.args[1])

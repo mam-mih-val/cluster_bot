@@ -42,6 +42,8 @@ def supported_result(case, answer, terms):
 
 # Expected operations stay outside production prompts and routing rules.
 INTENTS = [
+    ("Lorry", "How much did I spend at Shell each month?",
+     "aggregate", dict(category="all", merchant="shell", group_by="month")),
     ("Lorry", "What did filling up the car set me back, broken down into months?",
      "aggregate", dict(category="gas", group_by="month")),
     ("Lorry", "Сколько уходило на бензин по годам в рублях?",
@@ -59,23 +61,48 @@ INTENTS = [
 ]
 
 
+class FirstDecision(Exception):
+    """Stop the synthetic worker at its first read, before dispatch or repair."""
+
+
+def first_decision(prompt, uid):
+    decide = reasoning.Turn.decide
+
+    def capture(turn, key, args=None):
+        raise FirstDecision(key, args or {}, list(turn.dependencies))
+
+    def select(turn, ask, think):
+        try:
+            key, _, args, _ = decide(turn, ask, think)
+        except reasoning.InvalidDecision:
+            capture(turn, "invalid")
+        capture(turn, key, args)
+
+    # Pre-bound shortcuts reach read directly. Model choices include validated
+    # scope and arguments. Stop before a second planning or verification call.
+    with patch.object(reasoning.Turn, "read", capture), patch.object(reasoning.Turn, "decide", select), \
+            patch.object(reasoning.Turn, "start_review"):
+        try:
+            worker.process(dict(prompt=prompt, id=uid, lease="evaluation"))
+        except FirstDecision as selected:
+            return selected.args
+    return "no read", {}, []
+
+
 def evaluate_intents():
-    """Score first-attempt model decisions in isolation. Do not execute a selected tool."""
+    """Score the owner-facing route and first binding without executing a selected tool."""
     passed = 0
-    with tempfile.TemporaryDirectory() as home, ExitStack() as stack:
-        root = Path(home)
-        stack.enter_context(patch.object(personal, "DB", root / "personal.db"))
-        stack.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
-        stack.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=0))
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(secretary, "api", side_effect=AssertionError("Unexpected Google request")))
+        stack.enter_context(patch.object(worker, "cluster_read", side_effect=AssertionError("Unexpected cluster read")))
+        stack.enter_context(patch.object(worker, "relay", return_value={"accepted": True}))
         for uid, (role, question, tool, expected) in enumerate(INTENTS, 1):
-            with ExitStack() as resources:
-                turn = worker.prepare_turn(role, question, question, uid, {}, resources, addressed=True)
-                # Score the planner alone. No prior exchange, execution, repair or reviewer hints.
-                turn.supervisor_role = ""
-                try:
-                    key, _, args, _ = turn.decide(worker.personal_model, False)
-                except reasoning.InvalidDecision:
-                    key, args = "invalid", {}
+            with tempfile.TemporaryDirectory() as home, ExitStack() as resources:
+                root = Path(home)
+                resources.enter_context(patch.object(personal, "DB", root / "personal.db"))
+                resources.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
+                resources.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=0))
+                key, args, steps = first_decision(f"{role}, {question}", uid)
                 if key == "unavailable":
                     raise SystemExit("Evaluation unavailable. Check the local Ollama URL and model.")
                 if args.get("page") == 1:
@@ -84,9 +111,11 @@ def evaluate_intents():
                     args.pop("operation")
                 if key == "calendar" and "start" in args and args.get("end") == args["start"]:
                     args.pop("end")
-                ok = key == tool and args == expected and list(turn.dependencies) == [tool]
+                if "merchant" in args:
+                    args["merchant"] = args["merchant"].casefold()
+                ok = key == tool and args == expected and steps in ([], [tool])
                 passed += ok
-                print(json.dumps(dict(role=role, question=question, passed=ok, selected=key,
+                print(json.dumps(dict(role=role, question=question, passed=ok, selected=key, steps=steps,
                                       arguments=args, expected=[tool, expected]), ensure_ascii=False), flush=True)
     print(f"{passed}/{len(INTENTS)} first-attempt decisions passed for {worker.MODEL}")
     return passed == len(INTENTS)
@@ -150,7 +179,7 @@ def evaluate(collect=None):
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
-                    "gas_series", "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
+                    "gas_series", "merchant_series", "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
                 counts = trace.get("context_counts", {})
                 checks["delegated"] = counts.get("assistant_reports", 0) >= (2 if case in ("compound", "joint") else 1)
                 checks["approved"] = counts.get("final_approve", 0) >= (3 if case == "joint" else 1)
@@ -161,7 +190,7 @@ def evaluate(collect=None):
             if case == "joint":
                 checks["synthesis"] = any(stage == "team" for stage, _ in trace.get("stages", [])) and not (
                     "\n\nJane · " in answer or "\n\nAustin · " in answer)
-            if case == "gas_series":
+            if case in ("gas_series", "merchant_series"):
                 checks["scope"] = set(money_mentions(answer)) == set(money_mentions("34.50 RUB and 49.25 RUB"))
                 checks["periods"] = set(re.findall(r"\b[0-9]{4}-[0-9]{2} ·", answer)) == {"2019-01 ·", "2019-02 ·"}
             if case == "refreshed_failure":
@@ -181,7 +210,8 @@ def evaluate(collect=None):
         check("living_costs", "Lorry, what are my living expenses this month in RUB?", {},
               ["spending_overview|category_summary"], [r"9[ ,]?600"])
         check("direct_category", "Lorry, what are my housing expenses?", {},
-              ["category"], [r"1[ ,]?500", "RUB"], calls=1)
+              ["category"], [r"1[ ,]?500", "RUB"],
+              calls=2 if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION else 1)
         check("category", "Lorry, what did housing alone cost me this month in RUB?", {},
               ["category|category_summary|spending_overview|transactions"], [r"1[ ,]?500"])
         check("discrepancy", "But I paid about 25000 RUB each month in rent. What might explain that?", {},
@@ -246,6 +276,11 @@ def evaluate(collect=None):
                               VALUES(?,'RUB','sample','Station',?,'gas')""",
                            [("2019-01-05", -2200), ("2019-01-17", -1250), ("2019-02-08", -4925)])
         check("gas_series", "Lorry, for 2019, break down what I paid at the pump by month in RUB.",
+              booked, ["aggregate"], [r"2019-01 · 34[.]50 RUB", r"2019-02 · 49[.]25 RUB"])
+        with db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES('2019-01-20','RUB','sample','Other',-9000,'gas')""")
+        check("merchant_series", "Lorry, how much did I spend at Station each month in 2019 in RUB?",
               booked, ["aggregate"], [r"2019-01 · 34[.]50 RUB", r"2019-02 · 49[.]25 RUB"])
         if collect is None:
             print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")

@@ -152,6 +152,12 @@ def validate_report(value, arguments):
     if not isinstance(value, dict):
         return True
     try:
+        if "category_detail" in value:
+            whole = value["whole_month"]
+            return (isinstance(value["category_detail"], str) and isinstance(whole, dict)
+                    and whole.get("source") == "monthly spending"
+                    and whole.get("month") == value["month"] and whole.get("currency") == value["currency"]
+                    and value["category"] == arguments["category"] and validate_report(whole, arguments))
         if value.get("source") == "spending series":
             return _valid_series(value, arguments)
         if value.get("source") in ("monthly spending", "imported ledger"):
@@ -642,9 +648,17 @@ def claim_gap(text, sources):
         if gap or not mixed:
             return gap
     for label, value in sources.items():
-        if label == "category" and isinstance(value, str):
+        if label in ("category", "spending") and isinstance(value, str):
             amounts.update(money_mentions(value))
             periods.update(re.findall(r"\b\d{4}-\d\d\b", value))
+        elif isinstance(value, dict) and "category_detail" in value and "whole_month" in value:
+            detail = value["category_detail"]
+            amounts.update(money_mentions(detail))
+            periods.update(PERIOD.findall(detail))
+            for currency, entries in _monthly({"overview": value["whole_month"]}).items():
+                periods.update(entries)
+                for metrics in entries.values():
+                    amounts.update((Decimal(v) / 100, currency) for v in metrics.values())
         elif isinstance(value, dict) and value.get("source") == "monthly spending":
             totals = monthly.get(value.get("currency"), {}).get(value.get("month"))
             if not totals:
@@ -664,6 +678,6 @@ def claim_gap(text, sources):
             return ""
     if periods and set(re.findall(r"\b\d{4}-\d\d\b", text)) - periods:
         return "I couldn't match the stated month to the retrieved report."
-    if amounts and set(money_mentions(text)) - amounts:
+    if sources and set(money_mentions(text)) - amounts:
         return "I couldn't match the stated amount and currency to the retrieved report."
     return ""

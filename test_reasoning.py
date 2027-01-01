@@ -60,9 +60,10 @@ class Conversations(unittest.TestCase):
         with self.db as db:
             db.execute("UPDATE entries SET category='transfer' WHERE day=?", (self.last.isoformat(),))
         answer = self.process("Did I pay it last month?", '{"agent":"Lorry"}',
-                              scoped("rent_history"), choose("finish", "I found a transfer. Check #1."))
+                              scoped("rent_history"), choose("finish", "I found a transfer. Check #1."), ruling())
         self.assertIn("transfer", answer)
-        router, lookup, result = [call.args[1] for call in self.model.call_args_list]
+        router, lookup, result, audit = [call.args[1] for call in self.model.call_args_list]
+        self.assertEqual(audit["draft"], "I found a transfer. Check #1.")
         self.assertEqual(router["recent_specialist"], "Lorry")
         self.assertNotIn("34000", str(router))
         self.assertIn("34000", str(lookup["context"]["recent_exchanges"]))
@@ -119,9 +120,9 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, anything still waiting?", scoped("jobs"), "{}", choose("finish", "Partial queue."))
+            self.process("Austin, anything still waiting?", scoped("jobs"), "{}", choose("finish", "Partial queue."), ruling())
             read.assert_called_once()
-            view = self.model.call_args.args[1]["observations"]["jobs"]
+            view = self.model.call_args_list[-2].args[1]["observations"]["jobs"]
             self.assertEqual(view.strip(), ("PENDING " * 500).strip())
 
     def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):

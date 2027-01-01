@@ -53,8 +53,6 @@ GUIDANCE = {
 
 
 def desk(role, tool):
-    if role == "Lorry" and tool.startswith(("trace_", "monthly_")):
-        return "anomalies"
     return next((name for name, tools in DESKS[role].items() if tool in tools), "source analysis")
 
 
@@ -104,7 +102,7 @@ def valid_refs(refs, ids):
 def intent(context):
     """Carry the original objective across a continuation without replaying old results."""
     clean = evidence.current_context(context)
-    return {k: clean[k] for k in ("now", "consultation", "follow_up", "investigation", "open_task")
+    return {k: clean[k] for k in ("now", "consultation", "follow_up", "investigation", "open_task", "constraints", "read_scope")
             if k in clean}
 
 

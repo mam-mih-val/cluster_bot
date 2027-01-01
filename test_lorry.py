@@ -8,6 +8,7 @@ import lorry
 import personal
 import production
 import worker
+from test_delegation import ruling
 from test_personal import workbook
 
 
@@ -31,11 +32,10 @@ class Lorry(unittest.TestCase):
         voice, prompt = worker.route_voice(question)
         self.assertEqual(voice, "Lorry")
         reply = "Housing averaged 200.00 RUB in the previous two recorded months."
-        with patch.object(worker, "personal_model", return_value=reply) as model:
+        with patch.object(worker, "personal_model", side_effect=[reply, ruling()]) as model:
             self.assertEqual(worker.agent_request(question, voice, prompt, 1), reply)
-            model.assert_called_once()
-            self.assertEqual(model.call_args.kwargs["stage"], "brief")
-            self.assertIn("200.00", model.call_args.args[1]["observations"]["category"])
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["brief", "final"])
+            self.assertIn("200.00", model.call_args_list[0].args[1]["observations"]["category"])
         answer = self.chat(prompt)
         self.ask.assert_not_called()
         self.assertIn("Budget average · 200.00", answer)

@@ -97,6 +97,29 @@ def flo_request(text):
                               r"done|completed?|how far|what stage|ready|how(?:'s| is)|report)\b", text))
 
 
+def flo_snapshot(text):
+    """Only a plain status request can finish without an interpretation step.
+
+    Consume the target separately. Extra words outside the status vocabulary
+    must reach the specialist, even when a project/run pair is present.
+    """
+    q = phrase(text)
+    if not flo_request(q) or len(parts(q)) != 1:
+        return False
+    rest = re.sub(r"\b[\w.-]+/[\w.-]+\b", " ", q)
+    words = re.findall(r"[\w'-][\w'.-]*", rest)
+    unknown = [w for w in words if w not in FLO_WORDS]
+    # A named run may itself be an arbitrary word. Limit this to a target
+    # position in a direct question. Never interpret extra prose as a run.
+    if unknown:
+        if len(unknown) != 1:
+            return False
+        i = words.index(unknown[0])
+        if not i or words[i-1] not in {"flo", "flo_env", "run", "called", "named", "project"}:
+            return False
+    return True
+
+
 def fast_read(text):
     """Exact, independent reads allowed while the foreground request is busy."""
     if text in {"/jobs", "/n_jobs", "/history", "/nodes", "/quota", "/failed",
@@ -111,8 +134,7 @@ def fast_read(text):
     match = read(voice, cleaned)
     if match and match[1] in {"/jobs", "/n_jobs", "/nodes", "/quota", "/failed"}:
         return match[1]
-    if (flo_request(cleaned) and len(parts(cleaned)) == 1 and not flo_diagnosis(cleaned)
-            and not re.search(r"\b(?:why|compare|diagnose|investigate|troubleshoot)\b", cleaned)):
+    if flo_snapshot(cleaned):
         return "/flo status"
 
 
@@ -210,8 +232,21 @@ GENERAL_HELP = re.compile(
     r"как (?:мне|работает)|что такое)\b")
 
 
+def mail_sender(text):
+    """One literal sender-search contract for permission checks and Gmail filters."""
+    match = re.fullmatch(
+        r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?|look up|pull up) "
+        r"(?:(?:my|unread) )*(?:e-?mails?|mail|messages? in gmail) from ([\w@.+-]+(?: [\w.-]+){0,2})",
+        phrase(text, preserve_case=True), re.I)
+    if match and not re.search(r"\b(?:today|yesterday|last|this|about|on|since|regarding|and|or|please)\b",
+                               match[1], re.I):
+        return match[1]
+
+
 def mail_lookup(q):
     """An explicit search, comparison or question about received correspondence."""
+    if mail_sender(q):
+        return True
     if re.search(r"\b(?:whether|if|how) (?:my )?(?:gmail|e-?mail) (?:is|works|supports|can)\b", q):
         return False
     return bool(re.search(

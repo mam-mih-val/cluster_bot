@@ -298,8 +298,10 @@ def finance(turn, con, *, proposals=True):
     turn.short_reports["aggregate"] = series_summary
     turn.register("spending_overview",
                   "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
-                  lambda **args: spending_overview(con, categories=turn.comparison_categories,
-                                                   by_account=turn.compare_accounts, **args), currency=CURRENCY,
+                  lambda month=None, **args: spending_overview(
+                      con, month=month or turn.context.get("constraints", {}).get("month"),
+                      categories=turn.comparison_categories, by_account=turn.compare_accounts, **args),
+                  currency=CURRENCY,
                   month=MONTH)
     turn.register("payment_matches",
                   "Check a past payment across categories and transfers. Give amount in currency units. "

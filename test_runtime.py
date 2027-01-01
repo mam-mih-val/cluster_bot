@@ -122,7 +122,7 @@ class Runtime(unittest.TestCase):
         import agents
         from monitor import diagnostics
         prompt = "Lorry, what costs did I have at the pump?"
-        for args, label in [({"category": "gas", "month": "2026-01"}, "category_summary.month unexpected"),
+        for args, label in [({"category": "gas", "day": "2026-01"}, "category_summary.day unexpected"),
                             ({"private user field": "private value"}, "category_summary unexpected"),
                             ({"category": "private value"}, "category_summary.category invalid"),
                             ({}, "category_summary.category missing")]:
@@ -176,7 +176,7 @@ class Runtime(unittest.TestCase):
             db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
         self.request("Lorry, how much did I earmark for the third month of 2028?",
                      lookup("plan", final_read=True), '{"month":"2028-03","currency":"RUB"}',
-                     "55,500 RUB.")
+                     "55,500 RUB.", ruling())
         report = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(report["month"], "2028-03")
         self.assertIn("55,500.00", report["report"])
@@ -242,11 +242,11 @@ class Runtime(unittest.TestCase):
         self.assertIn("Saved 34,000.00 RUB", reply)
         self.assertFalse(planning.saved(self.db, "USD", self.month))
         self.assertNotIn("pending_rent", worker.previous_read("Lorry"))
-        self.request("Lorry, show my plan", "Housing.")
+        self.request("Lorry, show my plan", "Housing.", ruling())
         self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
         self.request("Did I pay it last month?", '{"agent":"Lorry"}', lookup("rent_history"),
-                     decision("finish", "One transfer, payee uncertain."))
-        self.assertIn("transfer · Oak", self.model.call_args.args[1]["observations"]["rent_history"])
+                     decision("finish", "One transfer, payee uncertain."), ruling())
+        self.assertIn("transfer · Oak", self.model.call_args_list[-2].args[1]["observations"]["rent_history"])
         # A delayed redelivery cannot overwrite a new plan or create another receipt.
         planning.handle(self.db, planning.Request("set", "RUB", "housing", 5000000))
         replay = planning.rent_check(self.db, planning.Request("set", "RUB", "housing", 3400000),
@@ -413,8 +413,8 @@ class Runtime(unittest.TestCase):
                        end={"dateTime": "2030-03-04T11:00:00Z"}, summary="Review")]
         with patch.object(secretary, "pages", return_value=events), patch.dict("os.environ", PERSONAL_TZ="UTC"):
             self.request("Jane, check tomorrow's calendar without changing anything",
-                         lookup("calendar"), '{"start":"2030-03-04"}', decision("finish", "Review."))
-        data = self.model.call_args.args[1]
+                         lookup("calendar"), '{"start":"2030-03-04"}', decision("finish", "Review."), ruling())
+        data = self.model.call_args_list[-2].args[1]
         self.assertNotIn("mail_review", data["tools"])
         self.assertNotIn("private", str(data))
         self.assertIn("11:00", next(iter(data["observations"].values()))["rows"][0]["end"])

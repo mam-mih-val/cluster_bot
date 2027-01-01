@@ -8,6 +8,7 @@ from unittest.mock import patch
 import personal
 import reasoning
 import worker
+from test_delegation import finding, judge, plan, ruling
 
 
 class Investigation(unittest.TestCase):
@@ -29,24 +30,28 @@ class Investigation(unittest.TestCase):
                             "prompt": "Lorry, my housing expenses look suspiciously low. Can you investigate?"})
             return send.call_args.args[1]["reply"]
 
-    @patch.object(worker, "AGENT_SUPERVISION", False)
-    def test_focused_checks_in_one_call(self):
-        def model(system, data, schema, **kwargs):
-            results = data["observations"]
-            self.assertIn("34,000.00", results["monthly_housing"])
-            self.assertEqual(len(results), 2)
-            self.assertIn("transfer · Alex Smith", results["trace_housing"])
-            self.assertNotIn("trace_housing", schema["properties"]["tool"]["enum"])
-            return '{"tool":"finish","summary":"Check transfer #2."}'
-        answer = self.query(model)
-        self.assertIn("Check transfer #2.", answer)
-        self.assertEqual(answer, "Lorry · Check transfer #2.")
+    def test_focused_checks_use_typed_assigned_reads(self):
+        def inspect(system, data, schema, **kwargs):
+            if kwargs["stage"] == "assistant":
+                ref, value = next(iter(data["observations"].items()))
+                if data["assignment"] == "category_summary":
+                    self.assertIn("34,000.00", value["category_detail"])
+                else:
+                    self.assertEqual(data["assignment"], "trace")
+                    self.assertIn("transfer · Alex Smith", value)
+                return finding(ref)
+            return next(responses)
+        responses = iter([plan("Check housing", "category_summary", "trace"),
+                          '{"tool":"category_summary","arguments":{"category":"housing"}}',
+                          '{"tool":"trace","arguments":{"category":"housing"},"final_read":true}',
+                          judge("R1", "R2"), "Check transfer #2.", ruling("R1", "R2")])
+        self.assertEqual(self.query(inspect), "Lorry · Check transfer #2.")
 
     def test_unavailable_and_unsupported(self):
         for raw in ("", '{"tool":"/lorry reset","summary":""}', '{"tool":"monthly_housing","summary":""}'):
             answer = self.query(lambda *a, **k: raw)
-            self.assertIn("transfer · Alex Smith", answer)
-            self.assertIn("incomplete", answer)
+            self.assertNotIn("Alex Smith", answer)
+            self.assertNotIn("34,000", answer)
             self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 2)
 
     def test_transcript(self):
@@ -58,10 +63,13 @@ class Investigation(unittest.TestCase):
             def run(text):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
+            model.side_effect = [plan("Find candidates", "trace"),
+                                 '{"tool":"trace","arguments":{"category":"housing"},"final_read":true}',
+                                 finding(), judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
-            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["goal", "select"])
-            model.reset_mock()
+            self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])
+            model.reset_mock(side_effect=True)
             self.assertIn("Nothing changed", run("4030 is a housing payment?"))
             self.assertIn("other → housing", run("4030 is a housing payment"))
             self.assertIn("Already classified", run("Lorry, classify transaction 4030 as housing payment"))

@@ -15,8 +15,9 @@ import time
 
 import delegation
 import investigation
+from investigation import comparison_months
 import records
-from evidence import (MONTH_NAMES, NAMED_MONTH, claim_gap, current_context, job_ids, page_conflicts,
+from evidence import (checked_facts, claim_gap, current_context, job_ids, page_conflicts,
                       read_coverage, validate_report)
 from monitor import diagnostics
 from supervisor import Supervisor
@@ -137,18 +138,6 @@ def bounded_reply(text):
     if len(text) > 3200:
         diagnostics.context_count("clipped_answers")
     return excerpt(text, 3200)
-
-
-def comparison_months(question, *, include_single=False):
-    """Explicit monthly comparisons only. Keep the year when specified."""
-    periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
-    for name, year in NAMED_MONTH.findall(question.casefold()):
-        periods.add((year or "*") + f"-{MONTH_NAMES[name.casefold()]:02d}")
-    years = {m[:4] for m in periods if not m.startswith("*")}
-    if len(years) == 1:
-        year = years.pop()
-        periods = {m.replace("*", year) for m in periods}
-    return periods if include_single or len(periods) > 1 else set()
 
 
 def comparison_currencies(question, available):
@@ -445,7 +434,8 @@ CLAIM = re.compile(
 SCOPE_GUIDANCE = (
     "Interpret the owner's intent in any language, including indirect questions. Return scope with "
     "the first decision. Choose lookup for facts, investigate for causes or discrepancies, compare "
-    "for contrasts, chat only for conversation. Decompose the owner's request into steps, one per "
+    "for contrasts, count for unfiltered totals of tasks, calendar events or jobs, chat only for "
+    "conversation. Keep filtered searches as lookups. Decompose the owner's request into steps, one per "
     "necessary read source, including relevant preloaded reads. Use [] for chat, clarification or "
     "a draft. Set after to an earlier source only if its result is needed to choose the next read "
     "(e.g. jobs before job when the ID is unknown), otherwise none. Start with a ready source. "
@@ -460,7 +450,7 @@ SCOPE_GUIDANCE = (
 def scope_schema(sources):
     step = dict(source=dict(type="string", enum=sources),
                 after=dict(type="string", enum=["none", *sources]), all_pages=dict(type="boolean"))
-    fields = dict(intent=dict(type="string", enum=["lookup", "investigate", "compare", "chat"]),
+    fields = dict(intent=dict(type="string", enum=["lookup", "investigate", "compare", "count", "chat"]),
                   steps=dict(type="array", maxItems=6, items=dict(type="object", properties=step,
                              required=list(step), additionalProperties=False)),
                   months=dict(type="array", maxItems=12, items=dict(type="string", pattern=r"^\d{4}-(0[1-9]|1[0-2])$")))
@@ -470,7 +460,7 @@ def scope_schema(sources):
 def parse_scope(scope, sources, parameters):
     """Validate the complete graph before changing requirements or running any reads."""
     if (not isinstance(scope, dict) or scope.keys() != {"intent", "steps", "months"}
-            or scope["intent"] not in ("lookup", "investigate", "compare", "chat")
+            or scope["intent"] not in ("lookup", "investigate", "compare", "count", "chat")
             or not isinstance(scope["steps"], list) or len(scope["steps"]) > 6):
         raise InvalidDecision("Specify a valid intent and up to six read steps.")
     months = scope["months"]
@@ -539,6 +529,7 @@ class Turn:
     checked_answer: str = ""
     uncertainty: str = ""
     usable: set = field(default_factory=set)
+    merchant_reads: dict = field(default_factory=dict)
     planning_failed: bool = False
     review_capacity: int | None = None
     reviewed_input: dict | None = None
@@ -562,6 +553,14 @@ class Turn:
     def register(self, name, description, handler, **fields):
         self.tools[name] = (description, handler)
         self.parameters[name] = fields
+
+    def restrict(self, tool, field, values, *, required=True):
+        """Use one per-turn field contract for constrained generation and validation."""
+        spec = self.parameters[tool][field]
+        allowed = [v for v in values if "enum" not in spec or v in spec["enum"]]
+        if not allowed:
+            raise ValueError("Empty field restriction")
+        self.parameters[tool][field] = dict(spec, enum=allowed, required=required or spec.get("required", False))
 
     def comparison_groups(self):
         """Require a matching read for each source, period and currency together."""
@@ -654,6 +653,9 @@ class Turn:
 
     def remaining(self):
         missing = [goal for goal, keys in self.requirements.items() if not keys & self.successful]
+        for i, labels in enumerate(self.merchant_reads.values(), 1):
+            if not labels.intersection(self.usable):
+                missing.append(f"merchant filter {i}")
         for key, _, page in sorted(self.required_pages - self.covered_pages):
             missing.append(f"{key} page {page} with the same filters")
         if self.comparison_cells:
@@ -664,6 +666,14 @@ class Turn:
     def configure(self):
         if self.actions or not self.tools:
             return
+        filters = self.context.get("constraints", {})
+        if not self.resolved_read:
+            if "group_by" in filters:
+                self.requirements["aggregate"] = {"aggregate"}
+            for merchant in filters.get("merchants", []):
+                self.merchant_reads.setdefault(merchant, set())
+            if len(self.merchant_reads) > 1:
+                self.enable_review()
         prior = self.context.get("investigation")
         scope = prior["request"] if prior else self.question
         comparison = COMPARISON.search(scope)
@@ -692,8 +702,19 @@ class Turn:
             if dependencies or scope["months"] or (key == "chat") != (intent == "chat"):
                 raise InvalidDecision("A clarification, chat or proposal cannot schedule reads.")
             return dependencies, exhaustive
+        if intent == "count":
+            if any(name not in records.SOURCES or "page" not in self.parameters.get(name, {})
+                   for name in dependencies):
+                raise InvalidDecision("Count only paginated tasks, calendar events or jobs.")
+            exhaustive.update(dependencies)
         if intent == "chat" or key != "finish" and key not in dependencies:
             raise InvalidDecision("Include the selected read in the scope.")
+        filters = self.context.get("constraints", {})
+        if not self.resolved_read:
+            if "group_by" in filters and "aggregate" not in dependencies:
+                raise InvalidDecision("Use aggregate for the requested series.")
+            if filters.get("merchants") and not {"aggregate", "transactions"}.intersection(dependencies):
+                raise InvalidDecision("Include a read with the requested merchant filter.")
         for name, parent in dependencies.items():
             if parent != "none" and name in self.attempted and parent not in self.successful:
                 raise InvalidDecision("A completed lookup cannot depend on a future read.")
@@ -775,6 +796,8 @@ class Turn:
                 self.retry_tool = key
                 raise InvalidDecision("Supply only the exact arguments for this tool.") from None
         try:
+            if isinstance(args, dict) and isinstance(args.get("merchant"), str) and "enum" in fields.get("merchant", {}):
+                args = dict(args, merchant=args["merchant"].casefold())
             validate(args, fields)
             validate_dates(key, args)
             if key == "job" and "job_id" in args:
@@ -783,10 +806,11 @@ class Turn:
                 ids.add(self.context.get("previous_job"))
                 if args["job_id"] not in ids:
                     raise InvalidArguments("Use an ID from the owner or a checked job list.", "invalid", "job_id")
-            if key == "aggregate":
+            if key in ("aggregate", "category_summary", "trace"):
                 named = set(investigation.categories(self.question)) - {"other"}
                 if len(named) == 1 and args["category"] not in named:
                     raise InvalidArguments("Use the requested spending category.", "invalid", "category")
+            if key == "aggregate":
                 currencies = comparison_currencies(self.question, self.context.get("available_currencies", []))
                 if len(currencies) == 1 and args.get("currency") not in currencies:
                     raise InvalidArguments("Respect the requested currency.", "invalid", "currency")
@@ -1239,6 +1263,9 @@ class Turn:
         else:
             self.successful.add(key)
             self.usable.add(label)
+            if args.get("merchant") in self.merchant_reads and (key == "aggregate" or
+                    key == "transactions" and "group_by" not in self.context["constraints"]):
+                self.merchant_reads[args["merchant"]].add(label)
             if paged:
                 filters = tuple(sorted((k, v) for k, v in args.items() if k != "page"))
                 self.pages.setdefault((key, filters), []).append(value)
@@ -1375,6 +1402,7 @@ class Turn:
         for month in sorted(self.required_months):
             groups.append({label for label in self.usable
                            if any(month in (m, "*" + m[4:]) for m in observed_months(self.observations[label]))})
+        groups.extend(labels.intersection(self.usable) for labels in self.merchant_reads.values())
         groups.extend(self.comparison_groups().values())
         # A page-specific citation already covers its source. Avoid repeating
         # equivalent constraints in the verifier prompt on small contexts.
@@ -1500,12 +1528,31 @@ class Turn:
             self.department.revisions += 1
             revision = dict(draft=text, correction=reason)
 
+    def audit_lookup(self, ask, text, sources):
+        """Review a single lookup directly, without inventing a team investigation."""
+        refs = {f"R{i}": label for i, label in enumerate(self.observations, 1) if label in sources}
+        data = dict(specialist=self.department.role, question=self.question,
+                    context=delegation.intent(self.context), goals={"G1": self.question},
+                    draft=text, required=list(refs), sources=refs,
+                    observations={ref: sources[label] for ref, label in refs.items()},
+                    checked_facts=checked_facts(sources))
+        ruling, _ = delegation.audit(ask, data, list(refs), False)
+        if ruling == "approve":
+            self.department.approved = text
+
     def run(self, ask, *, think):
         self.checked_answer = ""
+        if self.department:
+            self.department.approved = ""
         text, status = self._run(ask, think=think)
         if self.actions or self.receipt or status not in ("finish", "partial") or not self.observations:
             return text, status
         sources = {k: v for k, v in self.observations.items() if k in self.usable}
+        if not self.review and len(sources) == 1 and status == "finish":
+            value = next(iter(sources.values()))
+            if (isinstance(value, dict) and value.get("source") == "Google Calendar"
+                    and value.get("rows") == [] and value.get("page") == 1 and not value.get("next_page")):
+                text = f"No calendar events returned for {value['start']} to {value['end']}."
         self.uncertainty = claim_gap(text, sources)
         if self.uncertainty:
             diagnostics.issue("unsupported_answer")
@@ -1515,10 +1562,16 @@ class Turn:
             return bounded_reply("Partial result. " + self.uncertainty + ("\n" + summary if summary else "")), "partial"
         if status == "finish" and "\n[partial result]" in text:
             self.uncertainty = "The answer exceeded the reply limit."
+            if self.department:
+                return self.unverified(self.uncertainty)
             return text, "partial"
-        if (self.department and self.review and self.supervisor_role and status == "finish"
-                and (not self.supervisor or text != self.department.approved)):
-            return self.unverified("The answer has no final approval.")
+        if self.department and status == "finish":
+            if not sources or self.failures or self.remaining():
+                return self.unverified("I couldn't verify the requested evidence.")
+            if not self.review or not self.supervisor_role:
+                self.audit_lookup(ask, text, sources)
+            if text != self.department.approved:
+                return self.unverified("The answer has no final approval.")
         if status == "finish" and sources and not self.failures and not self.remaining():
             self.checked_answer = text
         return text, status
@@ -1567,6 +1620,8 @@ class Turn:
                         report_text, _ = self.incomplete("partial")
                         return "Goal review unavailable. " + report_text, "partial"
                     if key == "finish" and self.failures:
+                        if self.department and not self.actions:
+                            return self.incomplete("partial", allow_reads=False)
                         key = "partial"
                     return text + ("\n" + self.receipt if self.receipt else ""), key
                 if key in self.actions:
@@ -1608,6 +1663,8 @@ class Turn:
                         if answer is None:
                             continue
                         return answer
+                    if self.department:
+                        return self.incomplete("partial", allow_reads=False)
                     # The same read can't advance this turn. Don't ask the selector again.
                     text = self.compose(ask, think)
                     if text:

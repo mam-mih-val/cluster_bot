@@ -38,6 +38,10 @@ def structured(data):
     return response({"done": True, "message": {"content": json.dumps(data)}})
 
 
+def approval():
+    return structured(json.loads(ruling()))
+
+
 def final(text):
     return response({"message": {"thinking": "hidden"}},
                     {"message": {"content": text}, "done": True, "prompt_eval_count": 456, "eval_count": 23})
@@ -81,24 +85,24 @@ class Answers(unittest.TestCase):
 
     def test_ordinary_question_then_correction(self):
         answer = self.process("Lorry, how much have I spent on living expenses this month?", *first_read("spending_overview"),
-                              select("finish"), final("Essential categories total 9,600 RUB. Check #2."))
+                              select("finish"), final("Essential categories total 9,600 RUB. Check #2."), approval())
         self.assertIn("9,600", answer)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True, False])
         self.assertTrue(all(r["options"]["num_ctx"] == 16384 for r in self.requests))
-        self.assertNotIn("format", self.requests[-1])
+        self.assertNotIn("format", self.requests[-2])
         self.assertNotIn("tools", self.inputs[-1])
-        overview = self.inputs[-1]["observations"]["spending_overview"]
+        overview = next(iter(self.inputs[-2]["observations"].values()))
         self.assertEqual(overview["essentials"], "9,600.00")
         self.assertEqual(overview["total"], "9,800.00")
         self.assertEqual(overview["largest"]["id"], 2)
         self.assertNotIn("hidden", str(lorry.chat_history(self.db)))
-        self.assertEqual(diagnostics.snapshot()["last"]["generations"][-1], ("answer", 456, 23, 16384))
+        self.assertEqual(diagnostics.snapshot()["last"]["generations"][-2], ("answer", 456, 23, 16384))
         self.process("And what did housing cost?", response({"message": {"content": '{"agent":"Lorry"}'}}),
-                     *first_read("category_summary", category="housing"), select("finish"), final("Housing is 1,500 RUB."))
+                     *first_read("category_summary", category="housing"), select("finish"), final("Housing is 1,500 RUB."), approval())
         result = self.process("But I paid roughly 25000 RUB a month in rent",
                               response({"message": {"content": '{"agent":"Lorry"}'}}),
                               *first_read("payment_matches", amount=25000, currency="RUB"),
-                              select("finish"), final("Check transfer #4. The amount alone cannot confirm rent."))
+                              select("finish"), final("Check transfer #4. The amount alone cannot confirm rent."), approval())
         self.assertIn("transfer #4", result)
         self.assertIn("1,500 RUB", str(self.inputs[1]["context"]["recent_exchanges"]))
         self.assertNotIn("record_rent", self.inputs[1]["tools"])
@@ -163,12 +167,12 @@ class Answers(unittest.TestCase):
     def test_model_can_request_one_read_and_go_straight_to_reasoning(self):
         decision = response({"message": {"content": lookup("spending_overview", final_read=True)}, "done": True})
         reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}),
-                             final("Essential categories total 9,600 RUB."))
+                             final("Essential categories total 9,600 RUB."), approval())
         self.assertIn("9,600", reply)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, True, False])
         self.assertIn("final_read", self.requests[0]["format"]["properties"])
         self.assertNotIn("tools", self.inputs[-1])
-        self.assertEqual(self.inputs[-1]["observations"]["spending_overview"]["total"], "9,800.00")
+        self.assertEqual(self.inputs[-2]["observations"]["spending_overview"]["total"], "9,800.00")
 
     def test_comparison_selector_streams_thinking_and_reviews_both_periods(self):
         first = response({"message": {"thinking": "internal"}},
@@ -250,18 +254,18 @@ class Answers(unittest.TestCase):
                 slow = SlowStream()
                 decision = structured(json.loads(lookup("spending_overview", final_read=True)))
                 reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), slow,
-                                     final("Essential categories total 9,600 RUB."))
+                                     final("Essential categories total 9,600 RUB."), approval())
                 self.assertIn("9,600", reply)
                 self.assertTrue(slow.closed)
                 self.assertEqual(self.inputs[2], self.inputs[3])
                 self.assertNotIn("private", str(self.inputs[-1]))
-                self.assertEqual([r["think"] for r in self.requests], [False, False, True, False])
+                self.assertEqual([r["think"] for r in self.requests], [False, False, True, False, False])
                 trace = diagnostics.snapshot()["last"]
                 self.assertEqual(len(trace["checks"]), 1)
                 self.assertEqual(trace["issue"], issue)
         self.process("Lorry, what does everyday life cost me?", *first_read("spending_overview"),
-                     select("finish"), final("9,600 RUB."))
-        self.assertTrue(self.requests[-1]["think"])
+                     select("finish"), final("9,600 RUB."), approval())
+        self.assertTrue(self.requests[-2]["think"])
 
     def test_second_limit_uses_checked_report(self):
         def limited():

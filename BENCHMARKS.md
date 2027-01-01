@@ -48,7 +48,7 @@ approval with all six pages accounted for. A separate test keeps titles
 for requests that require them.
 
 ```bash
-python3 -m unittest test_budgets test_review_contract test_records test_checked_facts test_jane_mail
+python3 -m unittest test_read_contract test_budgets test_review_contract test_records test_checked_facts test_jane_mail
 ```
 
 These tests check worker behavior when the model makes specific choices.
@@ -60,12 +60,13 @@ Use the live comparison below to evaluate the model's own choices.
 AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py --intents
 ```
 
-This shorter live check gives each specialist a fresh synthetic context.
-It scores the selected source, the read plan and the validated arguments
-before any read, correction or review. It accepts equivalent defaults such
-as page one. The expected answers are kept outside model prompts.
-The specialist is supplied, so the result excludes coordinator routing and
-answer quality. An unavailable endpoint stops the evaluation. To measure
+The worker routes each addressed question in a fresh synthetic context.
+The check captures the first preselected read or model decision before
+execution, correction or review. It scores the source, any proposed read
+plan and validated arguments. Equivalent defaults such as page one are
+accepted. The expected answers stay outside model prompts. The prompts
+name the specialist, so this measures routing within an addressed request.
+Use the full evaluation to assess answer quality. An unavailable endpoint stops the evaluation. To measure
 generalization after tuning, rotate in fresh phrasings in `INTENTS` and
 keep the expected operations fixed.
 

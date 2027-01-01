@@ -190,13 +190,13 @@ class Departments(unittest.TestCase):
             self.assertNotEqual(turn.run(ask, think=False)[1], "finish")
             self.assertFalse(turn.observations)
 
-    def test_short_and_action_paths_skip_all_delegation(self):
+    def test_short_lookups_require_approval_and_actions_keep_receipts(self):
         turn = self.turn()
         turn.question = "Lookup"
         turn.bind_read("jobs", "Queue", lambda: "Pending.")
-        ask = Mock(return_value="Pending.")
+        ask = Mock(side_effect=["Pending.", ruling()])
         self.assertEqual(turn.run(ask, think=False), ("Pending.", "finish"))
-        self.assertEqual(ask.call_args.kwargs["stage"], "brief")
+        self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list], ["brief", "final"])
         turn = self.turn()
         turn.initial = ["check"]
         turn.register("check", "Read", lambda: "Checked")

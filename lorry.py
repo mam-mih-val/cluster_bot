@@ -938,11 +938,13 @@ def spending_request(text):
     q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
     match = re.fullmatch(
         r"(?:show(?: me)? my spending|(?:how much|what) (?:did i spend|have i spent)|how did i do)"
-        r"(?: at (.+?))?(?: (?:in|for) (\d{4}-\d\d|[a-z]+ \d{4}|(?:this|last) month))?"
+        r'(?: at ("[^"]+"|[\w.&+-]+))?(?: (?:in|for) (\d{4}-\d\d|[a-z]+ \d{4}|(?:this|last) month))?'
         r"(?: (?:in )?([a-z]{3}))?", q)
     if not match or not any(match.groups()):
         return None
     merchant_name, period, currency = match.groups()
+    if merchant_name:
+        merchant_name = merchant_name.strip('"')
     if period in ("this month", "last month"):
         today = date.today()
         period = (today.replace(day=1) - timedelta(days=int(period == "last month"))).isoformat()[:7]
@@ -975,7 +977,7 @@ def spending_total(con, request):
         scope += f" · descriptions containing “{merchant_name}”"
     if not amounts:
         return scope + " · No matching purchases in the imported entries."
-    return f"{scope} · Spending {fmt(sum(amounts))} · {len(amounts)} purchases"
+    return f"{scope} · Spending {fmt(sum(amounts))} {currency} · {len(amounts)} purchases"
 
 
 def chat_history(con):

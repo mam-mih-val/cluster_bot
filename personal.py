@@ -1179,7 +1179,7 @@ def import_statement(con, raw, currency, account, suggest=None, ask=None, *, und
     return "\n".join(lines)
 
 
-def summary(con, month, currency, compact=False):
+def summary(con, month, currency, compact=False, *, include_units=False):
     income = spending = 0
     groups = Counter()
     for row in con.execute("""SELECT category,cents FROM entries WHERE substr(day,1,7)=?
@@ -1197,14 +1197,17 @@ def summary(con, month, currency, compact=False):
             left = budget[0] - spending
             status = (" · Remaining " if left >= 0 else " · Over budget by ") + fmt(abs(left))
         return f"{month} · Income {fmt(income)} · Spending {fmt(spending)} · Net {fmt(income-spending)}{status}"
-    lines = [f"{month} · {currency}", f"Income {fmt(income)} · Spending {fmt(spending)}",
-             f"Net {fmt(income-spending)}"]
+    def money(cents):
+        return fmt(cents) + (" " + currency if include_units else "")
+
+    lines = [f"{month} · {currency}", f"Income {money(income)} · Spending {money(spending)}",
+             f"Net {money(income-spending)}"]
     if not income and not spending:
         lines.append("No nonzero income or spending recorded. Check the statement import and currency.")
     if budget:
-        lines.append(f"Budget {fmt(budget[0])}")
+        lines.append(f"Budget {money(budget[0])}")
         left = budget[0] - spending
-        lines.append(("Remaining " if left >= 0 else "Over budget by ") + fmt(abs(left)))
+        lines.append(("Remaining " if left >= 0 else "Over budget by ") + money(abs(left)))
         if left < 0:
             lines.append("That limit wasn’t a decorative flourish. Let’s check the receipts.")
         elif left == 0:
@@ -1214,21 +1217,21 @@ def summary(con, month, currency, compact=False):
         today = date.today()
         if left > 0 and today.isoformat()[:7] == month:
             days = monthrange(today.year, today.month)[1] - today.day + 1
-            lines.append(f"Daily allowance including today {fmt(left // days)}")
+            lines.append(f"Daily allowance including today {money(left // days)}")
     accounts = list(account_rows(con, month, currency))
     if len(accounts) > 1:
         lines.append(f"Across {len(accounts)} accounts")
         for _, _, name, credits, debits in accounts[:10]:
-            lines.append(f"{name} · Income {fmt(credits)} · Spending {fmt(debits)}")
+            lines.append(f"{name} · Income {money(credits)} · Spending {money(debits)}")
         if len(accounts) > 10:
             lines.append("Use /ledger for all accounts.")
-    lines.extend(f"{key.title()} {fmt(value)}" for key, value in groups.most_common())
+    lines.extend(f"{key.title()} {money(value)}" for key, value in groups.most_common())
     for key, value in groups.most_common():
         if key in ("dining", "entertainment", "shopping", "subscriptions") and value >= 10:
             if budget and left < 0 and value >= -left:
-                lines.append(f"Next month, cap {key} at {fmt(value+left)} to cover this gap at the same spending level elsewhere.")
+                lines.append(f"Next month, cap {key} at {money(value+left)} to cover this gap at the same spending level elsewhere.")
             else:
-                lines.append(f"Cutting {key} by 10% would save about {fmt(value//10)}.")
+                lines.append(f"Cutting {key} by 10% would save about {money(value//10)}.")
             break
     if groups["other"]:
         lines.append(f"Review uncategorized spending and IDs with /entries {month} {currency}.")

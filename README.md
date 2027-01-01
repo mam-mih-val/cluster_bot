@@ -566,7 +566,10 @@ If the refresh fails, the worker reports the failure and withholds the
 old state. A paginated queue or a read with dependent results cannot be
 replaced in isolation.
 
-For count-only questions at 16K, the worker can give reviewers validated
+For an unfiltered count of tasks, calendar events or jobs, a specialist
+can choose the `count` intent. The worker follows all pages and validates
+the total against the records. It retains full rows for unfamiliar wording.
+For explicit count-only questions, the worker can give reviewers validated
 page counts, IDs and totals while keeping full records for the current
 turn. A lookup for specific IDs can retain just the requested rows in the
 prompt. Requests for full lists or other details still need the records.
@@ -586,8 +589,12 @@ the configured host can select a log. The model receives a fixed diagnostic
 hint, status and scope. Raw log text and arbitrary paths stay outside
 inference. Other job queries still depend on Slurm and recorded run data.
 
-Ordinary lookups, greetings and pre-authorized actions skip delegation.
-Assistants work with thinking off. The [specialist token budgets](#specialist-token-budgets)
+An ordinary lookup skips assistant assignments. With supervision and
+delegation enabled, a model-written answer about retrieved records still
+needs a separate `final` call. The verifier checks the exact answer against
+the original question and fresh evidence. A rejected draft stays private.
+Direct status reports, command receipts and general chat skip this check.
+Assistants and the short lookup verifier work with thinking off. The [specialist token budgets](#specialist-token-budgets)
 allow more space for analysis on larger windows. Check `/health jane` in
 split mode for timings, verdicts and reductions in output limits.
 Set `AGENT_DELEGATION=false` for the previous goal and evidence review,
@@ -597,10 +604,11 @@ worker or specialist services after changing the environment.
 #### Specialist replies
 
 When a single category, spending or plan query already resolves the whole
-request, Lorry skips selection. One short call (shown as `brief`) sees the
-question and the verified report, with no tool menu or old dialogue. It
-uses up to 256 tokens with thinking off, a 30-second socket timeout and a
-30-second stream deadline. If it fails, Lorry returns the verified report.
+request, Lorry skips selection. The `brief` call sees the question and
+the report, with no tool menu or old dialogue. It uses up to 256 tokens
+with thinking off, a 30-second socket timeout and a 30-second stream
+deadline. If this call fails, Lorry returns the worker's report. Otherwise
+the default `final` review adds one model call before delivery.
 A category report compares the current month with up to six prior recorded
 months. If spending is unusually low, it can flag a larger charge seen in
 at least two prior months and a possible match within 10% elsewhere in
@@ -733,9 +741,9 @@ For a quick check of the worker without Ollama, run
 Use `python3 -m unittest discover` for the full regression suite.
 
 To measure how well the local model selects tools and fills their inputs
-on the first attempt, run `python3 eval_ollama.py --intents`. The eight
-English and Russian prompts cover all three specialists. This mode
-stops before tool execution. It prints the expected and selected inputs.
+on the first attempt, run `python3 eval_ollama.py --intents`. The nine
+English and Russian prompts cover all three specialists. This mode runs
+the addressed request through worker routing and stops before tool execution. It prints the expected and selected inputs.
 See [the benchmark guide](BENCHMARKS.md) for interpretation.
 
 From the checkout with the worker environment loaded, run
@@ -747,7 +755,7 @@ checks used, latency and pass criteria for each scenario. Compare
 `AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py` on the same model host.
 Each case reports generation counts and context reductions when available.
 Review the answers alongside the scores. The finance cases include a broad spending
-question, a single-call category lookup, a narrower follow-up and a disputed
+question, a category lookup with final review, a narrower follow-up and a disputed
 payment without a saved target. They also test a dated transfer, a
 month-specific budget draft and a misspelled planning request.
 Text checks can miss a good paraphrase
@@ -1164,6 +1172,12 @@ includes a worker-generated table alongside Lorry's interpretation. With
 supervision and delegation enabled, the verifier sees the exact draft
 including the table before approval.
 
+For example, “How much did I spend at Shell each month?” requires a
+merchant filter and monthly grouping. The worker restricts the model's
+allowed inputs when it recognizes explicit filters. For two stores, use
+“at Shell and at Aldi” so each needs a separate check and citation. Quote
+multi-word names such as “at `"Shell Oil"` each month”.
+
 Group by week (Monday start), month or year. You can ask for changes
 since the previous recorded period, or the highest periods including ties.
 Optional filters include inclusive dates, currency, account and merchant.
@@ -1195,13 +1209,13 @@ without forwarding bank descriptions. A missing match leaves payment
 status unresolved.
 
 Ask “Lorry, my housing expenses look suspiciously low. Can you investigate?”
-or “Lorry, why is my spending unusually high?” For a single category Lorry
-runs the monthly breakdown and cross-check together, then asks local
-Ollama to interpret them and choose any further checks within the adaptive read limit. These include
-saved plans, forecasts, recurring merchants and cross-category comparisons.
+or “Lorry, why was gas spending high in January 2022?” Lorry can
+assign a category breakdown and a cross-check to separate assistants.
+Both tools accept the category and month. The lead can also request
+saved plans, forecasts and recurring merchants within the read limit.
 
-The cross-check looks at this calendar month and the previous six across
-accounts. It flags similar merchant labels and amounts within 10% of the
+The cross-check looks at the requested month and the previous six across
+accounts. It defaults to this month when you omit the period. It flags similar merchant labels and amounts within 10% of the
 three largest distinct charges in that category, including transfers.
 A match is a lead to verify. Months without imported debits may reflect
 incomplete statements. If Ollama fails, Lorry shows the available checks. Investigations use a read-only SQLite connection

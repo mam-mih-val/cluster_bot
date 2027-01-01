@@ -1,15 +1,55 @@
 """Read-only Lorry investigations using imported debits and saved plans."""
+from calendar import monthrange
 from datetime import date, timedelta
 import re
 
 import capabilities
+from evidence import MONTH_NAMES, NAMED_MONTH
 import lorry
 import planning
 
 
+ALIASES = {"rent": "housing", "petrol": "gas", "fuel": "gas", "restaurants": "dining"}
+CATEGORY = re.compile(r"\b(?:" + "|".join(sorted(lorry.CATEGORIES | ALIASES.keys(), key=len, reverse=True)) + r")\b")
+INTERVAL = re.compile(r"\b(?:(?:each|every|per|by) (week|month|year)|(?:(week|month|year)ly))\b")
+MERCHANT = re.compile(r'\bat (?:"([^"]+)"|([\w.&+-]+)(?= (?:each|every|per|by|and at|in|for|last|this)\b|[?!.,]*$))', re.I)
+
+
 def categories(text):
-    return list(dict.fromkeys(re.findall(r"\b(?:public transport|" + "|".join(sorted(lorry.CATEGORIES))
-                                        + r")\b", re.sub(r"\brent\b", "housing", text.lower()))))
+    return list(dict.fromkeys(ALIASES.get(k, k) for k in CATEGORY.findall(text.casefold())))
+
+
+def comparison_months(question, *, include_single=False):
+    """Explicit monthly comparisons only. Keep the year when specified."""
+    periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
+    for name, year in NAMED_MONTH.findall(question.casefold()):
+        periods.add((year or "*") + f"-{MONTH_NAMES[name.casefold()]:02d}")
+    years = {m[:4] for m in periods if not m.startswith("*")}
+    if len(years) == 1:
+        year = years.pop()
+        periods = {m.replace("*", year) for m in periods}
+    return periods if include_single or len(periods) > 1 else set()
+
+
+def constraints(question):
+    """Bind unambiguous owner filters independently of the model's proposed arguments."""
+    q = " ".join(question.casefold().split()).rstrip(".!?")
+    result = {}
+    months = comparison_months(q, include_single=True)
+    for relative in re.findall(r"\b(this|last) month\b", q):
+        first = date.today().replace(day=1)
+        months.add((first - timedelta(days=int(relative == "last"))).isoformat()[:7])
+    if len(months) == 1 and "*" not in next(iter(months)) and not re.search(
+            r"\b(?:since|until|after|before|from|through)\b|\d{4}-\d\d-\d\d", q):
+        result["month"] = next(iter(months))
+    if re.search(r"\b(?:spend|spent|spending|costs?|expenses?|charges?)\b", q):
+        merchants = list(dict.fromkeys(a or b for a, b in MERCHANT.findall(q)))
+        if merchants:
+            result["merchants"] = merchants
+        units = {a or b for a, b in INTERVAL.findall(q)}
+        if len(units) == 1 and "month" not in result and not re.search(r"\b(?:average|typical|budget|target|limit|plan)\b", q):
+            result["group_by"] = units.pop()
+    return result
 
 
 def requested(text):
@@ -65,41 +105,54 @@ def trace(con, currency, category, now):
 def add_tools(turn, con):
     """Expose the same evidence for ordinary queries and deeper investigations."""
     question = turn.question
+    filters = constraints(question)
+    if filters:
+        turn.context["constraints"] = filters
+    if "group_by" in filters:
+        turn.restrict("aggregate", "group_by", [filters["group_by"]])
+    for tool in ("aggregate", "transactions"):
+        if "merchants" in filters:
+            turn.restrict(tool, "merchant", filters["merchants"])
+        if "month" in filters:
+            month = filters["month"]
+            last = monthrange(*map(int, month.split("-")))[1]
+            turn.restrict(tool, "start", [month + "-01"])
+            turn.restrict(tool, "end", [f"{month}-{last}"])
+    if "month" in filters:
+        turn.restrict("spending_overview", "month", [filters["month"]], required=False)
     currencies = planning.currencies(con)
     selected = [c for c in currencies if re.search(r"\b" + re.escape(c) + r"\b", question, re.I)] or currencies
-    if len(selected) != 1:
+    if not selected:
         return
-    cur = selected[0]
-    now = date.today().isoformat()[:7]
-    named = categories(question)
-    turn.tools.update({
-        "forecast": ("Income, expenses and estimated reserves", lambda: lorry.monthly(con, cur, now)),
-        "plan": ("Saved limits and actual spending", lambda: planning.overview(con, cur, now)),
-        "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
-    })
-    category = {"type": "string", "enum": sorted(lorry.CATEGORIES), "required": True}
-    def breakdown(category):
-        # Keep the requested subset distinct from the cost of living as a whole.
-        return {"category_detail": lorry.category_report(con, category, None, cur, now, concise=True),
-                "whole_month": capabilities.spending_overview(con, cur, now)}
+    cur = selected[0] if len(selected) == 1 else None
+    anchor = filters.get("month", date.today().isoformat()[:7])
+    if cur:
+        turn.tools.update({
+            "forecast": ("Income, expenses and estimated reserves", lambda: lorry.monthly(con, cur, anchor)),
+            "recurring": ("Unclear recurring merchants", lambda: lorry.review(con, cur) or "No unclear recurring charges."),
+        })
+
+    fields = dict(category=dict(type="string", enum=sorted(lorry.CATEGORIES), required=True),
+                  month=capabilities.MONTH)
+    if "month" in filters:
+        fields["month"] = dict(capabilities.MONTH, enum=[anchor])
+    if not cur:
+        fields["currency"] = dict(type="string", enum=selected, required=True)
+
+    def breakdown(category, month=anchor, currency=cur):
+        return {"month": month, "currency": currency, "category": category,
+                "category_detail": lorry.category_report(con, category, None, currency, month, concise=True),
+                "whole_month": capabilities.spending_overview(con, currency, month)}
 
     def brief_category(value):
         return value["category_detail"] + "\n" + capabilities.overview_summary(value["whole_month"])
 
-    turn.register("category_summary", "Current category vs prior average and current household total. For a time series use aggregate.",
-                  breakdown, category=category)
+    turn.register("category_summary", "One category vs prior average and household total for the requested month.",
+                  breakdown, **fields)
     turn.short_reports["category_summary"] = brief_category
-    turn.register("trace", "Compare labels and amounts across categories including transfers",
-                  lambda category: trace(con, cur, category, now), category=category)
-    for key in named if len(named) == 1 and requested(question) else []:
-        turn.tools["monthly_" + key] = ("Monthly totals and recent charges",
-                                        lambda k=key: lorry.category_report(con, k, None, cur, now))
-        turn.tools["trace_" + key] = ("Compare labels and amounts across categories and transfers",
-                                      lambda k=key: trace(con, cur, k, now))
-    if requested(question):
-        turn.instructions += (" Check trace for missing or low costs. Cite IDs. Similar amounts are "
-                              "only candidates. Missing imports are possible.")
-        if len(named) == 1:
-            turn.initial.extend(["monthly_" + named[0], "trace_" + named[0]])
-        else:
-            turn.fallback.extend(["forecast", "recurring"])
+    turn.register("trace", "Compare labels and amounts including transfers over seven months ending in month.",
+                  lambda category, month=anchor, currency=cur: trace(con, currency, category, month), **fields)
+    turn.selection_guidance += (" For missing or low costs compare category_summary and trace. "
+                                "Use the requested month, or this month if unspecified.")
+    turn.instructions += (" Cite IDs for candidates. Similar amounts alone do not prove a match. "
+                          "Missing imports are possible.")

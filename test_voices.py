@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import worker
 import production
-from test_delegation import lookup
+from test_delegation import lookup, ruling
 
 
 def decision(tool, summary=""):
@@ -94,14 +94,15 @@ class Voices(IsolatedWorker):
                 self.assertEqual(worker.route_voice(text), target)
 
     def test_austin_greeting_interprets_jobs(self):
-        with (patch.object(worker, "personal_model", return_value=json.dumps(dict(json.loads(lookup("n_jobs", "Two running.")), tool="finish"))) as model,
+        choice = json.dumps(dict(json.loads(lookup("n_jobs", "Two running.")), tool="finish"))
+        with (patch.object(worker, "personal_model", side_effect=[choice, ruling("R1", "R2")]) as model,
               patch.object(worker, "save"),
               patch.object(worker, "cluster_read", return_value="2 running") as read,
               patch.object(worker, "generate", side_effect=AssertionError),
               patch.object(worker, "relay", return_value={"accepted": True}) as send):
             worker.process({"id":1, "lease":"x", "prompt":"Hey Austin, what’s new?"})
             read.assert_called_once_with("n_jobs")
-            self.assertEqual(model.call_args.args[1]["observations"]["n_jobs"], "2 running")
+            self.assertEqual(model.call_args_list[0].args[1]["observations"]["n_jobs"], "2 running")
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · Two running.")
 
     def test_jane_agenda_scope(self):
@@ -149,7 +150,7 @@ class Voices(IsolatedWorker):
             self.assertIn("standup", send.call_args.args[1]["reply"])
 
     def test_lorry_tool_selection(self):
-        with (patch.object(worker, "personal_model", side_effect=[lookup("accounts"), decision("finish", "ledger accounts")]),
+        with (patch.object(worker, "personal_model", side_effect=[lookup("accounts"), decision("finish", "ledger accounts"), ruling()]),
               patch.object(worker.personal, "accountant", return_value="ledger accounts") as handle,
               patch.object(worker.secretary, "handle", side_effect=AssertionError("Jane received finance request")),
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
@@ -223,7 +224,7 @@ class AgentRouting(IsolatedWorker):
                     self.assertIn("live queue", reply)
 
     def test_unaddressed_dispatch(self):
-        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', lookup("jobs"), "{}", decision("finish", "live queue")]),
+        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', lookup("jobs"), "{}", decision("finish", "live queue"), ruling()]),
               patch.object(worker,"cluster_read",return_value="live queue") as read,
               patch.object(worker,"relay",return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
@@ -231,7 +232,7 @@ class AgentRouting(IsolatedWorker):
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
             handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
-            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}',lookup(tool), *(["{}"] if name == "Jane" else []), decision("finish", "data")]),
+            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}',lookup(tool), *(["{}"] if name == "Jane" else []), decision("finish", "data"), ruling()]),
                   patch.object(*handler, return_value="data"),
                   patch.object(worker,"relay",return_value={"accepted":True}) as send):
                 worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})

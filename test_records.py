@@ -138,6 +138,19 @@ class Records(unittest.TestCase):
         self.assertEqual(turn.run(ask, think=False), ("45 tasks.", "finish"))
         self.assertEqual(turn.department.store.counts, {"tasks": 45})
 
+    def test_semantic_count_checks_full_pages_and_keeps_rows(self):
+        turn = reasoning.Turn("Give me the size of my to-do list.", "Jane", supervisor_role="Jane",
+                              department=delegation.Department("Jane"), review_capacity=32768-3072)
+        turn.register("tasks", "Tasks", task_page, page=capabilities.PAGE)
+        choice = json.loads(lookup("tasks", final_read=True))
+        choice["scope"]["intent"] = "count"
+        refs = ["R1", "R2", "R3"]
+        ask = Mock(side_effect=[json.dumps(choice), '{"goals":["Count tasks"]}', finding(*refs),
+                                judge(*refs), "45 tasks.", ruling(*refs)])
+        self.assertEqual(turn.run(ask, think=False), ("45 tasks.", "finish"))
+        self.assertTrue(turn.department.store.claim_gap("44 tasks."))
+        self.assertIn("rows", turn.department.view["tasks"])
+
     def test_count_comparison_passes_16k_review_and_preserves_raw_rows(self):
         turn = reasoning.Turn(QUESTION, "Jane", supervisor_role="Jane", context=self.context,
                               department=delegation.Department("Jane"), review_capacity=16384-3072)

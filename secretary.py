@@ -429,20 +429,16 @@ def scan(con, ask=None, *, recheck=False):
 def review(ask, question):
     if question == SCAN:
         question = REVIEW
-    sender = re.fullmatch(
-        r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
-        r"(?:(?:my|unread) )*(?:e-?mails?|mail|messages? in gmail) from ([\w@.+-]+(?: [\w.-]+){0,2})",
-        routing.phrase(question, preserve_case=True), re.I)
-    if sender and not re.search(r"\b(?:today|yesterday|last|this|about|on|since|regarding|and|or|please)\b", sender[1], re.I):
+    if sender := routing.mail_sender(question):
         # Gmail can search sender headers beyond the unfiltered preview window.
-        query = INCOMING + ' from:"' + sender[1] + '"'
+        query = INCOMING + ' from:"' + sender + '"'
         if re.search(r"\bunread\b", question, re.I):
             query += " is:unread"
         ids = list(recent(query))
         if not ids:
-            return ReadResult(f"No incoming Gmail matches for sender “{sender[1]}”.",
+            return ReadResult(f"No incoming Gmail matches for sender “{sender}”.",
                               requested=0, inspected=0, empty=True)
-        lines = [f"Gmail sender search · {sender[1]} · showing {min(len(ids), 15)} of up to 100 matches"]
+        lines = [f"Gmail sender search · {sender} · showing {min(len(ids), 15)} of up to 100 matches"]
         evidence = [mail_text(lines[0])]
         statuses = set()
         with ThreadPoolExecutor(max_workers=4) as pool:
