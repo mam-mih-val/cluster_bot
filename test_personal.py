@@ -285,7 +285,9 @@ class Assistants(unittest.TestCase):
             self.assertEqual(mock.call_count, 102)
             self.assertEqual(self.con.execute("SELECT count(*) FROM tasks").fetchone()[0], 0)
         self.assertEqual(worker.route_voice("Jane, did I miss anything?"),
-                         ("Jane", "/mail did I miss anything?"))
+                         ("Jane", "did I miss anything?"))
+        self.assertEqual(worker.route_voice("Jane, did I miss anything in Gmail?"),
+                         ("Jane", "/mail did I miss anything in Gmail?"))
 
     def test_mail_suggestions(self):
         ids = {"messages":[{"id":"abc"},{"id":"def"}]}

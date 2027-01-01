@@ -104,7 +104,7 @@ class Conversations(unittest.TestCase):
         self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
 
     def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
-        self.process("Jane, help me prioritize", scoped("clarify", "Is the physics seminar urgent?"))
+        self.process("Jane, help me prioritize my physics seminar", scoped("clarify", "Is it urgent?"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
         self.assertIn("goal", worker.previous_read("Jane"))
         self.process("Jane, yes, it is", scoped("chat", "Put the seminar first."))

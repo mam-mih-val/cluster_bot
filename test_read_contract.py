@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import lorry
 import personal
 import production
 import routing
@@ -51,10 +52,26 @@ class ReadContract(unittest.TestCase):
                 self.assertNotIn("999,999", self.request(prompt, *responses, ruling()))
         with patch.object(secretary, "meetings", return_value=[]):
             answer = self.request("Jane, check my calendar for 2030-01-01",
-                                  lookup("calendar", final_read=True), '{"start":"2030-01-01"}',
+                                  lookup("calendar", arguments={"start":"2030-01-01"}, final_read=True),
                                   "You have an appointment at noon.", ruling())
+            self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+            self.assertNotIn("today", self.model.call_args_list[0].args[1]["tools"])
             self.assertNotIn("noon", answer)
             self.assertIn("2030-01-01", answer)
+
+    def test_no_unchecked_selector_or_prior_month_claims(self):
+        for prompt, responses in [
+            ("what did petrol cost me?", [lookup("chat", "You spent 999,999 RUB.")]),
+            ("how much did I spend on gas each month?", [lookup("clarify", "You paid 999,999 RUB. Which month?")]),
+            ("what did gas cost me in February 2022?", [
+                lookup("category_summary", final_read=True), '{"category":"gas"}',
+                "Gas was 15 RUB in February 2022.", ruling()]),
+        ]:
+            with self.subTest(prompt=prompt):
+                reply = self.request("Lorry, " + prompt, *responses)
+                self.assertNotIn("999,999", reply)
+                self.assertNotIn("15 RUB in February", reply)
+                self.assertNotIn("Worker error", reply)
 
     def test_short_answer_requires_approval_of_the_exact_draft(self):
         prompt = "Lorry, how much did I spend at Shell in January 2022?"
@@ -85,6 +102,28 @@ class ReadContract(unittest.TestCase):
                 self.assertNotIn("RUB", blocked)
                 self.assertTrue(blocked.endswith("?"))
 
+    def test_literal_series_contract_reaches_binding_once(self):
+        prompt = "Lorry, how much did I spend on gas each month in 2022?"
+        args = dict(group_by="month", category="gas", start="2022-01-01", end="2022-12-31")
+        with patch.object(lorry, "parse_spending", wraps=lorry.parse_spending) as parse:
+            reply = self.request(prompt, lookup("aggregate"), json.dumps(args), '{"goals":["Monthly totals"]}',
+                                 finding(), judge(), "Here are the totals.", ruling())
+            parse.assert_called_once()
+        self.assertIn("29.00 RUB", reply)
+        fields = self.model.call_args_list[1].args[2]["properties"]
+        self.assertNotIn("merchant", fields)
+        self.assertEqual(fields["operation"]["enum"], ["sum"])
+        self.assertEqual(fields["start"]["enum"], ["2022-01-01"])
+        self.assertEqual(fields["end"]["enum"], ["2022-12-31"])
+        self.assertEqual(lorry.spending_request("What did I spend at Shell Oil?"), (None, None, "shell oil"))
+
+    def test_merchant_word_cannot_redefine_the_category(self):
+        text = 'What did I spend at "Gas Station" each month?'
+        with ExitStack() as stack:
+            turn = worker.prepare_turn("Lorry", text, text, 1, {}, stack, addressed=True)
+            args = dict(group_by="month", category="all", merchant="gas station")
+            self.assertEqual(turn.bind_arguments(None, "aggregate", dict(arguments=args), separate=False), args)
+
     def test_each_merchant_requires_a_separate_read_and_citation(self):
         reply = self.request("Lorry, how much did I spend at Shell and at Aldi?",
                              plan("Check both stores", "transactions"),
@@ -108,13 +147,24 @@ class ReadContract(unittest.TestCase):
     def test_cause_and_status_have_distinct_paths(self):
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','older','{}','failed','seed · SSH timeout')")
-        for text in ("How come FLO demo/older failed?", "What caused the failed FLO demo/older run?"):
+        self.assertIn("No recorded FLO run matching demo/missing",
+                      self.request("Austin, what is the demo/missing FLO status?"))
+        for text in ("How come FLO demo/older failed?", "What caused the failed FLO demo/older run?",
+                     "How come FLO run older failed?", "What caused the failed FLO run older?"):
             with self.subTest(text=text):
                 self.assertIsNone(routing.fast_read("Austin, " + text))
                 reply = self.request("Austin, " + text, plan("Explain", "flo_status"), '{"tool":"finish"}',
                                      finding(), judge(), "The seed step timed out.", ruling())
                 self.assertIn("seed step", reply)
                 self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+
+    def test_email_delivery_is_not_a_mailbox_read(self):
+        for text in ("check my tasks and email me the list", "check my calendar, then email me a summary",
+                     "check my tasks and please email the results"):
+            with self.subTest(text=text), patch.object(secretary, "recent") as search:
+                self.request("Jane, " + text, "", "")
+                search.assert_not_called()
+                self.assertNotIn("mail_review", self.model.call_args_list[0].args[1]["tools"])
 
     def test_sender_filter_survives_routing(self):
         for verb in ("Check", "Look up", "Pull up", "Find"):
@@ -124,3 +174,17 @@ class ReadContract(unittest.TestCase):
                 self.assertEqual(self.model.call_args.kwargs["stage"], "final")
                 self.assertIn('from:"Sam"', search.call_args.args[0])
                 self.assertFalse(routing.mail_allowed(f"Don't {verb.lower()} my emails from Sam."))
+        for suffix in (" from Sam about invoices", " from Sam today", " today from Sam",
+                       " from Sam since Monday", " from about invoices"):
+            with self.subTest(suffix=suffix), patch.object(secretary, "recent", return_value=[]) as search, \
+                    patch.object(routing, "parse_jane", wraps=routing.parse_jane) as parse:
+                reply = self.request("Jane, check my unread emails" + suffix, "", "")
+                parse.assert_called_once()
+                if suffix in (" from Sam since Monday", " from about invoices"):
+                    search.assert_not_called()
+                    self.assertIn(secretary.MAIL_CLARIFICATION, reply)
+                    continue
+                query = search.call_args.args[0]
+                self.assertIn('from:"Sam"', query)
+                self.assertIn("is:unread", query)
+                self.assertIn("after:" if "today" in suffix else '"invoices"', query)

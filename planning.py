@@ -98,7 +98,7 @@ def draft_period(period, today):
         return f"{today.year + (month < today.month):04d}-{month:02d}"
 
 
-def month_request(text, today=None):
+def month_request(text, today=None, *, literal=...):
     """Bind unambiguous month, money and category slots for reads and drafts only."""
     # Keep the literal write grammar separate. In particular, normalizing a
     # conversational prefix must never turn the resulting text into a write.
@@ -106,7 +106,8 @@ def month_request(text, today=None):
     tokens = q.replace(",", " ").split()
     if not {"budget", "plan", "allocate", "reserve"}.intersection(tokens):
         return None
-    literal = parse(text)
+    if literal is ...:
+        literal = parse(text)
     if literal and literal.action in ("set", "remove"):
         return None
     today = today or date.today()

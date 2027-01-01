@@ -453,6 +453,8 @@ def _monthly(sources):
     """Index exact amounts by currency, period and metric. Never average duplicate reads."""
     months = defaultdict(dict)
     for value in sources.values():
+        if isinstance(value, dict) and "category_detail" in value:
+            value = value.get("whole_month")
         if not isinstance(value, dict) or value.get("source") != "monthly spending":
             continue
         if not validate_report(value, {}):

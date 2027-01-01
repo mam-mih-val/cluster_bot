@@ -137,6 +137,7 @@ def suggested_time(text, *, require_clock=False):
 
 
 SCAN_LOCK = threading.Lock()
+MAIL_CLARIFICATION = "I haven't opened Gmail. Which sender or topic should I search? I can filter by today or yesterday."
 INCOMING = "-in:sent -in:drafts -in:chats"
 REVIEW = "Did I miss any requests, deadlines, changes or meetings?"
 SCAN = "Task scan"
@@ -426,14 +427,26 @@ def scan(con, ask=None, *, recheck=False):
         SCAN_LOCK.release()
 
 
-def review(ask, question):
+def review(ask, question, *, search=None):
     if question == SCAN:
         question = REVIEW
-    if sender := routing.mail_sender(question):
-        # Gmail can search sender headers beyond the unfiltered preview window.
-        query = INCOMING + ' from:"' + sender + '"'
-        if re.search(r"\bunread\b", question, re.I):
-            query += " is:unread"
+    search = search or routing.mail_filters(question)
+    if search.ambiguous:
+        raise personal.InputError(MAIL_CLARIFICATION)
+    query = INCOMING
+    if search.sender:
+        query += f' from:"{search.sender}"'
+    if search.topic:
+        query += f' "{search.topic}"'
+    if search.unread:
+        query += " is:unread"
+    if search.period:
+        start = datetime.now(zone()).replace(hour=0, minute=0, second=0, microsecond=0)
+        if search.period == "yesterday":
+            start -= timedelta(days=1)
+        query += f" after:{int(start.timestamp())-1} before:{int((start+timedelta(days=1)).timestamp())}"
+    if search.sender and not search.topic:
+        sender = search.sender
         ids = list(recent(query))
         if not ids:
             return ReadResult(f"No incoming Gmail matches for sender “{sender}”.",
@@ -451,7 +464,7 @@ def review(ask, question):
         text = "\n".join(lines)
         return MailReview("\n".join(evidence), text[:3800], statuses,
                           requested=len(ids), inspected=min(len(ids), 15), clipped=len(text) > 3800 or len(ids) > 15)
-    ids = list(recent())
+    ids = list(recent(query))
     hits = []
     fallback = 0
     for index, (_, msg, items) in enumerate(mail_batches(ids, ask, question), 1):

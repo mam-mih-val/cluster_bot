@@ -6,17 +6,15 @@ import re
 import capabilities
 from evidence import MONTH_NAMES, NAMED_MONTH
 import lorry
-import planning
 
 
-ALIASES = {"rent": "housing", "petrol": "gas", "fuel": "gas", "restaurants": "dining"}
-CATEGORY = re.compile(r"\b(?:" + "|".join(sorted(lorry.CATEGORIES | ALIASES.keys(), key=len, reverse=True)) + r")\b")
+CATEGORY = re.compile(r"\b(?:" + "|".join(sorted(lorry.CATEGORIES | lorry.CATEGORY_ALIASES.keys(), key=len, reverse=True)) + r")\b")
 INTERVAL = re.compile(r"\b(?:(?:each|every|per|by) (week|month|year)|(?:(week|month|year)ly))\b")
 MERCHANT = re.compile(r'\bat (?:"([^"]+)"|([\w.&+-]+)(?= (?:each|every|per|by|and at|in|for|last|this)\b|[?!.,]*$))', re.I)
 
 
 def categories(text):
-    return list(dict.fromkeys(ALIASES.get(k, k) for k in CATEGORY.findall(text.casefold())))
+    return list(dict.fromkeys(lorry.CATEGORY_ALIASES.get(k, k) for k in CATEGORY.findall(text.casefold())))
 
 
 def comparison_months(question, *, include_single=False):
@@ -31,8 +29,13 @@ def comparison_months(question, *, include_single=False):
     return periods if include_single or len(periods) > 1 else set()
 
 
-def constraints(question):
+def constraints(question, purchase=None):
     """Bind unambiguous owner filters independently of the model's proposed arguments."""
+    if purchase:
+        result = {k: v for k, v in vars(purchase).items() if v}
+        if purchase.group_by:
+            result.update(category=purchase.category or "all", operation="sum")
+        return result
     q = " ".join(question.casefold().split()).rstrip(".!?")
     result = {}
     months = comparison_months(q, include_single=True)
@@ -102,14 +105,18 @@ def trace(con, currency, category, now):
     return "\n".join(lines)
 
 
-def add_tools(turn, con):
+def add_tools(turn, con, filters):
     """Expose the same evidence for ordinary queries and deeper investigations."""
     question = turn.question
-    filters = constraints(question)
     if filters:
         turn.context["constraints"] = filters
     if "group_by" in filters:
         turn.restrict("aggregate", "group_by", [filters["group_by"]])
+    if "year" in filters:
+        year = filters["year"]
+        for tool in ("aggregate", "transactions"):
+            turn.restrict(tool, "start", [year + "-01-01"])
+            turn.restrict(tool, "end", [year + "-12-31"])
     for tool in ("aggregate", "transactions"):
         if "merchants" in filters:
             turn.restrict(tool, "merchant", filters["merchants"])
@@ -120,7 +127,16 @@ def add_tools(turn, con):
             turn.restrict(tool, "end", [f"{month}-{last}"])
     if "month" in filters:
         turn.restrict("spending_overview", "month", [filters["month"]], required=False)
-    currencies = planning.currencies(con)
+    if "operation" in filters:
+        # A complete literal series permits only the requested dimensions.
+        fields = turn.parameters["aggregate"]
+        for key in ("category", "operation", "currency"):
+            if key in filters:
+                turn.restrict("aggregate", key, [filters[key]], required=key != "operation")
+        for key in ("account", "merchant", "start", "end", "currency"):
+            if "enum" not in fields[key]:
+                del fields[key]
+    currencies = turn.context["available_currencies"]
     selected = [c for c in currencies if re.search(r"\b" + re.escape(c) + r"\b", question, re.I)] or currencies
     if not selected:
         return

@@ -25,6 +25,7 @@ import monitor
 import production
 import personal
 import planning
+import intake
 import investigation
 import reasoning
 import capabilities as tools
@@ -518,14 +519,15 @@ INTRO = {
 }
 
 
-def route_voice(prompt):
-    """Choose a single assistant and route recognized requests to existing handlers."""
+def route_voice(prompt, *, request=None):
+    """Apply deterministic commands and exact reads before asking the selector."""
     prompt = prompt.strip()
+    request = request or intake.Request.parse(prompt)
     if routing.diagnostics_request(prompt):
         return None, prompt
     if re.fullmatch(r"/budget(?:\s+[A-Za-z]{3})?", prompt):
         return "Lorry", prompt[1:]
-    voice, prompt = routing.address(prompt)
+    voice, prompt = request.role, request.text
     if voice and (not prompt or prompt.startswith("/")):
         # Nested slash commands must not bypass the relay allowlist.
         return voice, ""
@@ -539,125 +541,14 @@ def route_voice(prompt):
             return "Austin", prompt
         return None, prompt
 
-    phrase = routing.phrase(prompt)
-    direct = routing.read(voice, phrase)
-    if direct:
+    phrase = request.phrase
+    if direct := routing.read(voice, phrase):
         return direct
-
-    if voice in (None, "Austin"):
-        if production.build_diagnosis_target(prompt):
-            return "Austin", prompt
-        if re.fullmatch(
-                r"(?:(?:can|could|would) you )?(?:please )?"
-                r"(?:re-?merge|merger?(?: (?:the )?(?:fill|calibration)(?: files)?)? (?:again|one more time))"
-                r",? (?:and |then |and then )?(?:resume|continue|restart) (?:from|at|with) "
-                r"(?:the )?correlations?(?: step| stage)?", prompt.rstrip(".!?"), re.I):
-            return "Austin", "/flo remerge"
-        # A bare /flo pair identifies the checkpoint. Only the owner's
-        # explicit resume verb can request a preview, never a trailing action.
-        resume = re.fullmatch(
-            r"(?:(?:can|could|would) you )?(?:please )?resume "
-            rf"(?:(?:the )?flo run (?:on|for) ({production.NAME}) (?:with|using) )?"
-            rf"/?flo ({production.NAME}) ({production.NAME})[!?]?", " ".join(prompt.split()), re.I)
-        if resume:
-            stated, project, run = resume.groups()
-            if stated is None or stated == project:
-                return "Austin", f"/flo {project} {run} resume"
-        if re.fullmatch(r"(?:list|show|check|inspect) (?:me )?all (?:my )?(?:slurm )?jobs", phrase):
-            return "Austin", "/jobs"
-        if job := re.fullmatch(rf"why (?:did|is|was) (?:my )?(?:slurm )?job #?({JOB_ID}) "
-                               r"(?:fail|failed|stuck|pending|time out|cancelled|canceled)", phrase):
-            return "Austin", "/job " + job[1]
-        if routing.flo_diagnosis(phrase) and len(routing.parts(phrase)) == 1:
-            return "Austin", "/flo status"
-        if routing.flo_request(phrase) or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
-                                           and re.search(r"\b(status|done|progress|finished)\b", phrase)
-                                           and not routing.NEGATIVE.search(phrase)):
-            if len(routing.parts(phrase)) == 1:
-                return "Austin", "/flo status"
-            return "Austin", prompt
-        auto = re.fullmatch(rf"(?:(?:can|could|would) you )?(?:please )?(?:run|start|launch) "
-                            rf"(?:the )?flo(?:_env)? auto(?: for| on)?(?: ({production.NAME}))?"
-                            rf"(?: (?:as|with run name) ({production.NAME}))?", prompt.rstrip(".!?"), re.I)
-        if not auto:
-            auto = re.fullmatch(rf"(?:please )?(?:run|start|launch) flo for ({production.NAME}) "
-                                rf"({production.NAME})", prompt.rstrip(".!?"), re.I)
-        if auto:
-            project, run = auto.groups()
-            return "Austin", f"/flo {project} {run} auto" if run else "/flo " + (project + " " if project else "") + "auto"
-        if job := re.fullmatch(rf"(?:check|show|what's the status of) (?:my )?job #?({JOB_ID})", phrase):
-            return "Austin", "/job " + job[1]
-        if production.normalize(prompt).split()[0] in production.ACTIONS:
-            return "Austin", prompt
-        if voice == "Austin" and phrase == "what failed":
-            return voice, "/failed"
-        if phrase in ("is it done", "is it finished", "how far along is it", "where's the report",
-                      "where is the report", "where's my report", "what's the progress",
-                      "what's the status", "what happened to it", "what stage are we at") and (
-                voice == "Austin" or production.austin_context().get("state") in {"waiting", "ready", "running"}):
-            return "Austin", "/flo status"
-        if voice == "Austin" and phrase in ("what's the progress", "what is the progress", "progress",
-                                           "how's it going", "how is it going", "any updates", "any progress"):
-            return voice, "/flo status"
-        if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
-            return voice, "/jobs"
-
-    if voice in (None, "Jane") and not routing.denied(phrase, private=True):
-        if re.fullmatch(r"(?:did i miss (?:any |my )?(?:meetings?|appointments?)|"
-                        r"what (?:meetings?|appointments?) did i miss) today", phrase):
-            return "Jane", "/agenda earlier"
-        if re.fullmatch(r"(?:what(?:'s| is) (?:on |in )?my (?:schedule|day)|"
-                        r"(?:do i have|any) (?:any )?(?:meetings|appointments|plans))"
-                        r" (?:for )?(today|tomorrow|this week)", phrase):
-            return "Jane", "/agenda " + phrase.split()[-1]
-        if routing.mail_sender(prompt) and routing.mail_allowed(prompt):
-            return "Jane", "/mail " + prompt
-        if re.fullmatch(r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?) "
-                        r"(?:(?:my|new|unread|recent) )*(?:e-?mails?|mail|messages? in gmail) "
-                        r"(?:from|about|regarding|by|with) .+", phrase):
-            return "Jane", "/mail " + prompt
-
-    if not voice and routing.russian_mail_request(phrase):
-        return "Jane", "/mail " + prompt
-    if voice == "Jane" or (not voice and re.fullmatch(
-            r"(?:did i miss anything in (?:my )?(?:gmail|inbox|emails?)|any (?:new |unread )?emails?(?: about .+)?)", phrase)):
-        if routing.denied(phrase, private=True):
-            return voice, prompt
-        if routing.mail_allowed(phrase) or re.search(
-                r"\b(?:miss(?:ed|ing)? anything|unread|replied|replies|пропустил[аи]?)\b", phrase):
-            return "Jane", "/mail " + prompt
-
-    if voice in (None, "Lorry"):
-        if planning.month_request(prompt):
-            return "Lorry", prompt
-        if not routing.NEGATIVE.search(phrase) and investigation.requested(prompt):
-            return "Lorry", prompt
-        if (plan := planning.parse(prompt)) and (voice or plan.action != "help"):
-            return "Lorry", prompt
-        intent = lorry.ledger_request(prompt)
-        if (intent and (voice or intent[0] in {"payments", "scan", "scan_help", "correct_entry", "correction_preview"})) or lorry.category_request(phrase):
-            return "Lorry", prompt
-        spending = lorry.spending_request(phrase)
-        if spending:
-            month, currency, merchant = spending
-            if month and currency and not merchant:
-                return "Lorry", f"/month {month} {currency}"
-            return "Lorry", prompt
-        if re.fullmatch(r"(?:(?:what(?:'s| is)|show me) my budget|how much (?:free money do i have|can i spend)|"
-                        r"(?:graph|plot|show) my spending(?: for the last \d+ months)?)(?: [a-z]{3})?", phrase):
-            return "Lorry", prompt
-    if voice == "Lorry":
-        if re.fullmatch(r"(?:review|check|find|group|scan) (?:my |the )?(?:similar |repeated )?(?:vendors|merchants)(?: on (?:all|each) accounts?)?", phrase):
-            return voice, "/recurring" if re.search("[?？]", prompt) else "/vendors"
-        if phrase == "classify":
-            return voice, "/classify"
-        charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?((?:public transport|[a-z]+)(?: (?:bill|essential|flexible))?)", phrase)
-        if charge and re.search("[?？]", prompt):
-            return voice, f"/classify {charge[1]}"
-        if charge:
-            return voice, f"/classify {charge[1]} {charge[2]}"
+    for role, handler in (("Austin", _austin_route), ("Jane", _jane_route), ("Lorry", _lorry_route)):
+        if voice in (None, role) and (result := handler(request)):
+            return result
     if not voice and not routing.NEGATIVE.search(phrase):
-        clauses = routing.parts(phrase)
+        clauses = request.parts
         if 1 < len(clauses) <= 3:
             reads = [routing.read(None, routing.phrase(clause)) for clause in clauses]
             if all(reads) and len({item[0] for item in reads}) == 1:
@@ -669,6 +560,110 @@ def route_voice(prompt):
         elif re.search(r"\b(?:my (?:budget|spending|bank accounts)|did i spend|have i spent)\b", phrase):
             voice = "Lorry"
     return voice, prompt
+
+
+def _austin_route(request):
+    voice, prompt, phrase = request.role, request.text, request.phrase
+    if request.build_project:
+        return "Austin", prompt
+    if re.fullmatch(
+            r"(?:(?:can|could|would) you )?(?:please )?"
+            r"(?:re-?merge|merger?(?: (?:the )?(?:fill|calibration)(?: files)?)? (?:again|one more time))"
+            r",? (?:and |then |and then )?(?:resume|continue|restart) (?:from|at|with) "
+            r"(?:the )?correlations?(?: step| stage)?", prompt.rstrip(".!?"), re.I):
+        return "Austin", "/flo remerge"
+    # A bare /flo pair identifies the checkpoint. Only the owner's
+    # explicit resume verb can request a preview, never a trailing action.
+    resume = re.fullmatch(
+        r"(?:(?:can|could|would) you )?(?:please )?resume "
+        rf"(?:(?:the )?flo run (?:on|for) ({production.NAME}) (?:with|using) )?"
+        rf"/?flo ({production.NAME}) ({production.NAME})[!?]?", " ".join(prompt.split()), re.I)
+    if resume:
+        stated, project, run = resume.groups()
+        if stated is None or stated == project:
+            return "Austin", f"/flo {project} {run} resume"
+    if re.fullmatch(r"(?:list|show|check|inspect) (?:me )?all (?:my )?(?:slurm )?jobs", phrase):
+        return "Austin", "/jobs"
+    if job := re.fullmatch(rf"why (?:did|is|was) (?:my )?(?:slurm )?job #?({JOB_ID}) "
+                           r"(?:fail|failed|stuck|pending|time out|cancelled|canceled)", phrase):
+        return "Austin", "/job " + job[1]
+    if request.flo or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
+                                       and re.search(r"\b(status|done|progress|finished)\b", phrase)
+                                       and not routing.NEGATIVE.search(phrase)):
+        if len(request.parts) == 1:
+            return "Austin", "/flo status"
+        return "Austin", prompt
+    auto = re.fullmatch(rf"(?:(?:can|could|would) you )?(?:please )?(?:run|start|launch) "
+                        rf"(?:the )?flo(?:_env)? auto(?: for| on)?(?: ({production.NAME}))?"
+                        rf"(?: (?:as|with run name) ({production.NAME}))?", prompt.rstrip(".!?"), re.I)
+    if not auto:
+        auto = re.fullmatch(rf"(?:please )?(?:run|start|launch) flo for ({production.NAME}) "
+                            rf"({production.NAME})", prompt.rstrip(".!?"), re.I)
+    if auto:
+        project, run = auto.groups()
+        return "Austin", f"/flo {project} {run} auto" if run else "/flo " + (project + " " if project else "") + "auto"
+    if job := re.fullmatch(rf"(?:check|show|what's the status of) (?:my )?job #?({JOB_ID})", phrase):
+        return "Austin", "/job " + job[1]
+    if production.normalize(prompt).split()[0] in production.ACTIONS:
+        return "Austin", prompt
+    if voice == "Austin" and phrase == "what failed":
+        return voice, "/failed"
+    if phrase in ("is it done", "is it finished", "how far along is it", "where's the report",
+                  "where is the report", "where's my report", "what's the progress",
+                  "what's the status", "what happened to it", "what stage are we at") and (
+            voice == "Austin" or production.austin_context().get("state") in {"waiting", "ready", "running"}):
+        return "Austin", "/flo status"
+    if voice == "Austin" and phrase in ("what's the progress", "what is the progress", "progress",
+                                       "how's it going", "how is it going", "any updates", "any progress"):
+        return voice, "/flo status"
+    if voice == "Austin" and phrase in ("what's new", "what is new", "what's up"):
+        return voice, "/jobs"
+
+
+def _jane_route(request):
+    voice, prompt, phrase = request.role, request.text, request.phrase
+    if routing.denied(request.phrase, private=True):
+        return None
+    if re.fullmatch(r"(?:did i miss (?:any |my )?(?:meetings?|appointments?)|"
+                    r"what (?:meetings?|appointments?) did i miss) today", phrase):
+        return "Jane", "/agenda earlier"
+    if re.fullmatch(r"(?:what(?:'s| is) (?:on |in )?my (?:schedule|day)|"
+                    r"(?:do i have|any) (?:any )?(?:meetings|appointments|plans))"
+                    r" (?:for )?(today|tomorrow|this week)", phrase):
+        return "Jane", "/agenda " + phrase.split()[-1]
+    search = request.jane.search
+    if search and (voice == "Jane" or search.sender or routing.RU_MAIL_PATTERN.search(phrase)
+                   or phrase.startswith(("any ", "did i miss ", "check ", "find ", "show ", "search "))):
+        return "Jane", "/mail " + prompt
+
+
+def _lorry_route(request):
+    voice, prompt, phrase = request.role, request.text, request.phrase
+    if request.purchase:
+        purchase = request.purchase
+        if purchase.total_read and purchase.month and purchase.currency and not purchase.merchants:
+            return "Lorry", f"/month {purchase.month} {purchase.currency}"
+        return "Lorry", prompt
+    if request.month_plan or request.plan and (voice or request.plan.action != "help"):
+        return "Lorry", prompt
+    if not routing.NEGATIVE.search(phrase) and investigation.requested(prompt):
+        return "Lorry", prompt
+    if request.ledger and (voice or request.ledger[0] in {"payments", "scan", "scan_help", "correct_entry", "correction_preview"}):
+        return "Lorry", prompt
+    if re.fullmatch(r"(?:(?:what(?:'s| is)|show me) my budget|how much (?:free money do i have|can i spend)|"
+                    r"(?:graph|plot|show) my spending(?: for the last \d+ months)?)(?: [a-z]{3})?", phrase):
+        return "Lorry", prompt
+    if voice != "Lorry":
+        return None
+    if re.fullmatch(r"(?:review|check|find|group|scan) (?:my |the )?(?:similar |repeated )?(?:vendors|merchants)(?: on (?:all|each) accounts?)?", phrase):
+        return voice, "/recurring" if re.search("[?？]", prompt) else "/vendors"
+    if phrase == "classify":
+        return voice, "/classify"
+    charge = re.fullmatch(r"(?:classify )?#?(\d+) (?:is |as )?((?:public transport|[a-z]+)(?: (?:bill|essential|flexible))?)", phrase)
+    if charge and re.search("[?？]", prompt):
+        return voice, f"/classify {charge[1]}"
+    if charge:
+        return voice, f"/classify {charge[1]} {charge[2]}"
 
 
 def signed(voice, reply, limit=4000):
@@ -1230,7 +1225,7 @@ def save_turn(voice, turn, reply):
         save_chat({"chats": data["chats"]}, voice)
 
 
-def austin_tools(turn, targets, reference):
+def austin_tools(turn, targets, reference, request=None):
     """A single validated detail tool works for any job in the user's queue."""
     def detail(job_id):
         reference["job"] = job_id
@@ -1253,7 +1248,7 @@ def austin_tools(turn, targets, reference):
             return report
         return tools.queue_page(report, page, boundaries.setdefault(key, {}))
 
-    project = production.build_diagnosis_target(turn.question)
+    project = (request or intake.Request("Austin", turn.question)).build_project
     if project:
         def build_log():
             if not HOST or AUTH not in ("key", "password"):
@@ -1289,10 +1284,11 @@ def austin_tools(turn, targets, reference):
             turn.context["previous_job"] = previous
 
 
-def jane_tools(turn, con, job_id, reference):
+def jane_tools(turn, con, job_id, reference, request=None):
     # Bind tools to the literal request before the planner or preloaded reads.
     # Unnamed follow-ups can use normal calendar/task resolution, never mail.
-    sources = routing.jane_sources(turn.question)
+    jane = (request or intake.Request("Jane", turn.question)).jane
+    sources = jane.sources
 
     def read(args):
         result = secretary.handle(con, args, job_id, personal_model, reference=reference,
@@ -1306,12 +1302,11 @@ def jane_tools(turn, con, job_id, reference):
                       "Default today. All-day end dates are exclusive.",
                       lambda **args: tools.calendar(turn, reference, **args),
                       start=tools.DAY, end=tools.DAY, page=tools.PAGE)
-        days = re.findall(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", turn.question)
-        if len(days) == 1 and not re.search(r"\b(from|since|until|after|before|through)\b", turn.question, re.I):
-            turn.restrict("calendar", "start", days)
-            turn.restrict("calendar", "end", days, required=False)
+        if jane.day:
+            turn.restrict("calendar", "start", [jane.day])
+            turn.restrict("calendar", "end", [jane.day], required=False)
         if sources is not None:
-            turn.requirements["calendar"] = {"calendar", "today", "tomorrow", "week", "agenda"}
+            turn.requirements["calendar"] = {"calendar"} if jane.day else {"calendar", "today", "tomorrow", "week", "agenda"}
     for key, (cmd, description) in AGENT_READS["Jane"].items():
         if key == "mail_review":
             if not sources or "mail" not in sources:
@@ -1319,7 +1314,8 @@ def jane_tools(turn, con, job_id, reference):
             turn.requirements["mail"] = {key}
             turn.instructions += (" Ground mail claims in the quoted excerpts. Never repeat private source "
                                   "text or internal message references in a reply.")
-            args = ["/mail", turn.question]
+            turn.tools[key] = (description, lambda: secretary.review(personal_model, turn.question, search=jane.search))
+            continue
         elif key == "tasks":
             if sources is None or "tasks" in sources:
                 turn.register(key, description, lambda page=1: read(["/tasks"] if page == 1 else ["/tasks", str(page)]),
@@ -1329,16 +1325,16 @@ def jane_tools(turn, con, job_id, reference):
                     turn.requirements["tasks"] = {key}
             continue
         else:
-            if "calendar" not in turn.tools:
+            if jane.day or "calendar" not in turn.tools:
                 continue
             args = cmd.split()
         turn.tools[key] = (description, lambda a=args: read(a))
     turn.initial = [key for key in turn.initial if key in turn.tools]
 
 
-def lorry_tools(turn, con, job_id, reference):
+def lorry_tools(turn, con, job_id, reference, request):
     turn.context["available_currencies"] = planning.currencies(con)
-    plan = planning.parse(turn.question)
+    plan = request.plan
     if plan and plan.action == "help" and not turn.context.get("consultation"):
         # The literal command parser could not safely bind a write. Let the
         # model interpret the original words, with only a draft capability.
@@ -1375,13 +1371,13 @@ def lorry_tools(turn, con, job_id, reference):
         "without a saved plan. For a future allocation use propose_target with its period. "
         "A budget draft requires confirmation."
     )
-    investigation.add_tools(turn, con)
+    investigation.add_tools(turn, con, request.filters)
     # Preserve exact filters as bound reads. No model-supplied strings enter a
     # command parser, even for less common merchant and period requests.
-    if category := lorry.category_request(turn.question):
+    if category := request.category:
         turn.bind_read("category", "Requested category and period", lambda: lorry.category_report(
             con, *category, datetime.now().strftime("%Y-%m"), concise=True))
-    elif spending := lorry.spending_request(turn.question):
+    elif spending := request.spending:
         month, currency, merchant = spending
         if month and currency and not merchant:
             reference["month"] = currency
@@ -1392,7 +1388,7 @@ def lorry_tools(turn, con, job_id, reference):
     elif plan and plan.action == "show":
         turn.parameters.pop("plan", None)
         turn.bind_read("plan", "Requested spending plan", lambda: planning.handle(con, plan))
-    elif (intent := lorry.ledger_request(turn.question)) and intent[0] == "payments":
+    elif (intent := request.ledger) and intent[0] == "payments":
         # A match by amount or label is only a lead. Keep the investigation open.
         turn.tools["payments"] = ("Requested payments across accounts", lambda: lorry.payment_report(con, *intent[1]))
         turn.initial.append("payments")
@@ -1414,8 +1410,9 @@ def saved_investigation(voice):
     return {}
 
 
-def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed, consultation=False, continuation=False):
+def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed, consultation=False, continuation=False, request=None):
     """Create one capability set from the original goal. No model text goes through routing."""
+    request = request or intake.Request(voice, text)
     turn = reasoning.Turn(text, SPECIALIST_PROMPTS[voice], supervisor_role=voice if AGENT_SUPERVISION else "")
     if AGENT_SUPERVISION and AGENT_DELEGATION:
         turn.department = delegation.Department(voice)
@@ -1475,41 +1472,41 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
             routed = text
         elif voice == "Austin" and job_hint:
             routed = text
-        elif not (voice == "Lorry" and routed.startswith("/month ") and lorry.spending_request(text)):
+        elif not (voice == "Lorry" and routed.startswith("/month ") and request.spending):
             return None
 
     # Exact read shortcuts supply evidence. They no longer terminate the turn.
     targets = {}
-    parts = routing.parts(text)
-    if voice == "Austin" and routing.phrase(text) in ("what's new", "what is new", "what's up"):
+    parts = request.parts
+    if voice == "Austin" and request.phrase in ("what's new", "what is new", "what's up"):
         # This fixed greeting has no investigation to plan.
         turn.supervisor_role = ""
         targets = {"flo_status": "", "n_jobs": text}
     elif routed in by_command:
         targets[by_command[routed]] = text
         if routed == "/flo status":
-            if routing.phrase(text) in DIAGNOSIS_FOLLOWUP and "flo" in prior:
+            if request.phrase in DIAGNOSIS_FOLLOWUP and "flo" in prior:
                 targets["flo_status"] = "/".join(prior["flo"])
             else:
-                targets["flo_status"] = routing.flo_diagnosis(text) or text
+                targets["flo_status"] = request.flo or text
     elif 1 < len(parts) <= 3:
         for part in parts:
-            who, cmd = route_voice(f"{voice}, {part}")
+            clause = intake.Request(voice, part)
+            who, cmd = route_voice(part, request=clause)
             if who != voice or cmd not in by_command:
                 targets.clear()
                 break
             key = by_command[cmd]
             if key == "flo_status" and key in targets:
                 raise personal.InputError("Which FLO run should I check first?")
-            targets[key] = (routing.flo_diagnosis(part) or part) if key == "flo_status" else part
+            targets[key] = (clause.flo or part) if key == "flo_status" else part
     turn.initial = list(targets)
-    if (voice == "Austin" and "flo_status" in targets and routing.flo_request(routing.phrase(text))
-            and not routing.flo_snapshot(text)):
+    if isinstance(targets.get("flo_status"), routing.FloRead) and targets["flo_status"].investigate:
         turn.enable_review()
     turn.instructions += " All tools are read-only. Never claim a change."
     con = None
     if voice == "Austin":
-        austin_tools(turn, targets, reference)
+        austin_tools(turn, targets, reference, request)
         if job_hint:
             turn.context.pop("previous_job", None)
             turn.context.pop("current_flo", None)
@@ -1518,12 +1515,12 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
         con = resources.enter_context(personal.closing(personal.database()))
         con.execute("PRAGMA query_only=ON")
         if voice == "Jane":
-            jane_tools(turn, con, job_id, reference)
+            jane_tools(turn, con, job_id, reference, request)
             if mail_hint and "mail_review" in turn.tools:
                 turn.initial.append("mail_review")
         else:
-            lorry_tools(turn, con, job_id, reference)
-    phrase = routing.phrase(text)
+            lorry_tools(turn, con, job_id, reference, request)
+    phrase = request.phrase
     resume = RESUME.fullmatch(phrase)
     follow = prior.get("active_investigation") and (FOLLOW_INVESTIGATION.fullmatch(phrase)
               or continuation and prior.get("goal") and routed == text)
@@ -1549,20 +1546,23 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
     return turn
 
 
-def agent_request(original, voice, routed, job_id, reference=None, *, memory=None, continuation=False):
+def agent_request(original, voice, routed, job_id, reference=None, *, memory=None, continuation=False, request=None):
     """Preserve the owner's original question, including dates, names and constraints."""
     if not voice or not routed:
         return None
-    addressed, text = routing.address(original)
+    request = request or intake.Request.parse(original)
+    addressed, text = request.role, request.text
     if not addressed and original.startswith("/"):
         return None
-    phrase = routing.phrase(text)
+    phrase = request.phrase
     if re.fullmatch(r"(?:please )?(?:what (?:tools (?:do you have|can you use)|can you do(?: for me)?)|"
                     r"(?:show|list)(?: me)? your (?:tools|skills)|help|tools)", phrase):
         return capabilities(voice)
     stop_question = (voice == "Austin" and phrase.endswith(" stop")
-                     and (phrase == "why did it stop" or routing.flo_diagnosis(phrase)))
-    if voice == "Jane" and routing.jane_sources(text) == set():
+                     and (phrase == "why did it stop" or request.flo and request.flo.investigate))
+    if voice == "Jane" and request.jane.search and request.jane.search.ambiguous:
+        return secretary.MAIL_CLARIFICATION
+    if voice == "Jane" and request.jane.sources == frozenset():
         if not routed.startswith("/") and (routing.GENERAL_HELP.search(phrase) or re.match(
                 r"(?:what is|how |что такое|как )", phrase)):
             # Ordinary chat uses no Jane tools and cannot preload a mail read.
@@ -1573,7 +1573,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     if voice == "Lorry":
         # These requests have all the slots needed for a read or a preview.
         # Rebind only the original owner text. Never pass it to the write path.
-        bound = planning.month_request(text)
+        bound = request.month_plan
         if continuation and not bound:
             pending = previous_read(voice).get("pending_draft", {})
             if text.upper() in pending.get("choices", []):
@@ -1594,8 +1594,8 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
                 if memory is not None:
                     memory.update(question=text, tools=[key])
                 return answer
-        intent = lorry.ledger_request(routed)
-        plan = planning.parse(routed)
+        intent = request.ledger
+        plan = request.plan
         if (intent and intent[0] != "payments") or (plan and plan.action in ("set", "remove")):
             return None
         if re.search(r"\b(?:graphs?|charts?|plot|flexible|essential|forget)\b", phrase):
@@ -1605,7 +1605,7 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
     with ExitStack() as resources:
         refs = reference if reference is not None else {}
         turn = prepare_turn(voice, text, routed, job_id, refs, resources,
-                            addressed=addressed == voice and text == routed, continuation=continuation)
+                            addressed=addressed == voice and text == routed, continuation=continuation, request=request)
         if turn is None:
             return None
         if voice == "Austin" and turn.initial == ["flo_status"] and (turn.review or reasoning.INVESTIGATION.search(text)):
@@ -1652,7 +1652,9 @@ def agent_request(original, voice, routed, job_id, reference=None, *, memory=Non
             if reference is not None:
                 reference["incomplete"] = {"question": turn.question[:500], "checks": sorted(turn.attempted)}
             return answer or f"Local model {status}. Nothing was checked. Try /help {voice.lower()}."
-    if status == "chat" and (lookup_request(phrase) or turn.actions):
+    if status == "chat" and (lookup_request(phrase) or turn.actions or turn.requirements or
+                             voice == "Lorry" and (request.filters or investigation.categories(text)
+                                                   or any(evidence.money_mentions(answer)))):
         return f"I couldn't match that to a lookup. Nothing was checked. Try /help {voice.lower()}."
     if retain and memory is not None:
         memory.update(question=turn.question, tools=sorted(turn.successful))
@@ -1764,9 +1766,9 @@ def previous_read(voice):
 DIAGNOSIS_FOLLOWUP = {"why did it fail", "why did it stop", "why is it stuck", "what went wrong with it"}
 
 
-def resolve_followup(job, original):
-    voice, request = routing.address(original)
-    text = routing.phrase(request)
+def resolve_followup(job, original, *, parsed=None):
+    parsed = parsed or intake.Request.parse(original)
+    voice, request, text = parsed.role, parsed.text, parsed.phrase
     previous = previous_read(voice)
     if voice in (None, "Austin") and text in DIAGNOSIS_FOLLOWUP:
         if "flo" in previous and "job" not in previous:
@@ -1873,6 +1875,7 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
     try:
         # Check the literal command before voice shortcuts or chat normalization.
         original = original_prompt if original_prompt is not None else job["prompt"].strip()
+        request = intake.Request.parse(original)
         reset_books = personal.is_book_reset(original)
         selection = None
         team = routing.team_answer(original)
@@ -1882,10 +1885,10 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
             if selection == "team":
                 team = collaborate(scope, original, job["id"], read_specialist)
         if original_prompt is None and not job.get("independent") and not team:
-            job["voice"], job["prompt"] = route_voice(original)
-            if selection in routing.ROLES and not routing.address(original)[0]:
+            job["voice"], job["prompt"] = route_voice(original, request=request)
+            if selection in routing.ROLES and not request.role:
                 job.update(voice=selection, prompt=original)
-            resolve_followup(job, original)
+            resolve_followup(job, original, parsed=request)
             if not team and not reset_books and not job["voice"] and not original.startswith("/"):
                 job["voice"] = choose_agent(original, strict=not job.get("chat_hint"))
                 if not job["voice"] and job.get("chat_hint") in routing.ROLES:
@@ -1908,7 +1911,7 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
             job["voice"] = None
             reply = team
         elif job["prompt"] == "/flo status" and (original == "/flo status" or "target" in job):
-            target = job.get("target", routing.address(original)[1])
+            target = job.get("target", request.text)
             reply = flo_status(target, reference)
         elif reset_books:
             job["voice"] = "Lorry"
@@ -1925,7 +1928,7 @@ def process(job, *, dispatch=None, original_prompt=None, read_specialist=consult
             reply = INTRO[job["voice"]]
         elif "organizer" not in job and (direct := agent_request(
                 original, job["voice"], job["prompt"], job["id"], reference, memory=memory,
-                continuation=job.get("chat_hint") == job["voice"])) is not None:
+                continuation=job.get("chat_hint") == job["voice"], request=request)) is not None:
             data = None
             reply = direct
             if "goal" in reference or memory and reply.rstrip().endswith(("?", "？")):

@@ -452,6 +452,15 @@ Ornith passes your original message to the specialist. When routing is
 ambiguous, local Ollama sees the current message and the last specialist's
 name. The router receives no prior replies or records.
 
+Each worker keeps one request object in `intake.py` for the current message.
+Routing and tool setup share its parsed fields. For example, “Lorry, how
+much did I spend on gas each month in 2022?” fixes the category, monthly
+totals and year. Jane treats “email me the list” as a delivery request.
+It gives her no permission to open Gmail. For “check my unread emails
+from Sam about invoices”, Jane applies the sender, unread and topic
+filters in Gmail before reading messages. If a sender restriction is
+ambiguous, she asks for clarification.
+
 Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
 sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next

@@ -1,5 +1,6 @@
 """Shared, side-effect-free parsing for the Telegram relay and worker."""
 
+from dataclasses import dataclass
 import re
 
 
@@ -88,36 +89,36 @@ def flo_diagnosis(text):
             return subject
 
 
-def flo_request(text):
-    # An explicit FLO read can bypass both model decisions. Never infer a write.
-    if NEGATIVE.search(text) or re.match(r"(?:update|pull|build|rebuild|launch|start|run|register|add) ", text):
-        return False
-    return bool(re.search(r"(?<![\w-])flo(?:_env)?(?![\w-])", text)
-                and re.search(r"\b(?:status|state|progress|updates?|finish(?:ed)?|running|failed|happened|going|"
-                              r"done|completed?|how far|what stage|ready|how(?:'s| is)|report)\b", text))
+FLO_PAIR = re.compile(r"\b([\w.-]+)/([\w.-]+)\b")
 
 
-def flo_snapshot(text):
-    """Only a plain status request can finish without an interpretation step.
+@dataclass(frozen=True)
+class FloRead:
+    targets: tuple
+    investigate: bool
 
-    Consume the target separately. Extra words outside the status vocabulary
-    must reach the specialist, even when a project/run pair is present.
-    """
-    q = phrase(text)
-    if not flo_request(q) or len(parts(q)) != 1:
-        return False
-    rest = re.sub(r"\b[\w.-]+/[\w.-]+\b", " ", q)
-    words = re.findall(r"[\w'-][\w'.-]*", rest)
-    unknown = [w for w in words if w not in FLO_WORDS]
-    # A named run may itself be an arbitrary word. Limit this to a target
-    # position in a direct question. Never interpret extra prose as a run.
-    if unknown:
-        if len(unknown) != 1:
-            return False
-        i = words.index(unknown[0])
-        if not i or words[i-1] not in {"flo", "flo_env", "run", "called", "named", "project"}:
-            return False
-    return True
+
+def parse_flo(q):
+    """Separate the question from the identifier once, before selecting a status shortcut."""
+    if not (marker := re.search(r"(?<![\w-])flo(?:_env)?(?![\w-])", q)):
+        return None
+    diagnosis = flo_diagnosis(q)
+    if not diagnosis:
+        if NEGATIVE.search(q) or q.split()[0] in {"update", "pull", "build", "rebuild", "launch", "start", "run", "register", "add"}:
+            return None
+        if not re.search(r"\b(?:status|state|progress|updates?|finish(?:ed)?|running|failed|happened|going|"
+                         r"done|completed?|how far|what stage|ready|how(?:'s| is)|report)\b", q):
+            return None
+    # Interpret the question separately from the literal run or project/run pair.
+    if pair := FLO_PAIR.search(q):
+        targets = pair.groups()
+        framing = q[:pair.start()] + " " + q[pair.end():]
+    else:
+        targets = _flo_names(diagnosis or q[marker.start():])
+        framing = q
+    words = set(re.findall(r"[\w'-][\w'.-]*", framing))
+    investigate = bool(diagnosis or words - FLO_WORDS - set(targets) - {"jobs"})
+    return FloRead(tuple(targets), investigate)
 
 
 def fast_read(text):
@@ -134,7 +135,8 @@ def fast_read(text):
     match = read(voice, cleaned)
     if match and match[1] in {"/jobs", "/n_jobs", "/nodes", "/quota", "/failed"}:
         return match[1]
-    if flo_snapshot(cleaned):
+    flo = parse_flo(cleaned)
+    if flo and not flo.investigate and len(parts(cleaned)) == 1 and len(flo.targets) <= 2:
         return "/flo status"
 
 
@@ -167,10 +169,14 @@ report pdf new up to today currently hows whats
 
 
 def flo_targets(text):
+    if isinstance(text, FloRead):
+        return text.targets
     text = phrase(text)
-    pair = re.search(r"\b([\w.-]+)/([\w.-]+)\b", text)
-    if pair:
-        return list(pair.groups())
+    pair = FLO_PAIR.search(text)
+    return list(pair.groups()) if pair else _flo_names(text)
+
+
+def _flo_names(text):
     # Keep a literal target even when its name is a common word. Never
     # discard a separate project constraint when a run label is present.
     targets = []
@@ -219,6 +225,7 @@ RU_MAIL = r"почт(?:а|у|е|ы|ой)|писем|письм(?:о|а|е|у|а�
 RU_OWNER = r"мо(?:й|я|ё|е|и|ю|их|ём|ем|ей|его|ему)"
 
 
+RU_MAIL_PATTERN = re.compile(rf"\b(?:{RU_MAIL})\b")
 MAIL = re.compile(rf"\b(?:e-?mails?|gmail|inbox|mail|mailbox|correspondence|{RU_MAIL})\b")
 CALENDAR = re.compile(rf"\b(?:calendar|agenda|my schedule|meetings?|appointments?|free slot|{RU_CALENDAR})\b")
 TASKS = re.compile(rf"\b(?:tasks|my deadlines|to-do list|{RU_TASKS})\b")
@@ -232,36 +239,104 @@ GENERAL_HELP = re.compile(
     r"как (?:мне|работает)|что такое)\b")
 
 
-def mail_sender(text):
-    """One literal sender-search contract for permission checks and Gmail filters."""
-    match = re.fullmatch(
-        r"(?:any|show(?: me)?|check|find|search(?: for)?|do i have(?: any)?|look up|pull up) "
-        r"(?:(?:my|unread) )*(?:e-?mails?|mail|messages? in gmail) from ([\w@.+-]+(?: [\w.-]+){0,2})",
-        phrase(text, preserve_case=True), re.I)
-    if match and not re.search(r"\b(?:today|yesterday|last|this|about|on|since|regarding|and|or|please)\b",
-                               match[1], re.I):
-        return match[1]
+@dataclass(frozen=True)
+class MailSearch:
+    sender: str = ""
+    topic: str = ""
+    period: str = ""
+    unread: bool = False
+    ambiguous: bool = False
+
+
+@dataclass(frozen=True)
+class JaneRequest:
+    sources: frozenset | None
+    search: MailSearch | None = None
+    day: str = ""
+
+
+def mail_filters(text):
+    """Parse literal Gmail filters once. Unsupported sender clauses must never widen a search."""
+    words = phrase(text, preserve_case=True).split()
+    keys = [word.casefold().strip(",;") for word in words]
+    unread = "unread" in keys
+    sender, topic, period = [], [], ""
+    fields = {"from": sender, "от": sender, "about": topic, "regarding": topic}
+    field = None
+    mailbox = False
+    for i, key in enumerate(keys):
+        if field is None and MAIL.fullmatch(key):
+            mailbox = True
+        elif mailbox and key in fields:
+            if fields[key] or field == []:
+                return MailSearch(ambiguous=True)
+            field = fields[key]
+        elif key in {"yesterday", "today"}:
+            if period and period != key:
+                return MailSearch(ambiguous=True)
+            period = key
+        elif mailbox and key in {"since", "until", "before", "after", "last", "this", "on"}:
+            return MailSearch(ambiguous=True)
+        elif field is not None:
+            if key == "with" and (CALENDAR.search(" ".join(keys[i+1:])) or TASKS.search(" ".join(keys[i+1:]))):
+                break
+            if key in {"and", "or", "with"}:
+                return MailSearch(ambiguous=True)
+            field.append(words[i])
+    name, subject = " ".join(sender), " ".join(topic)
+    if field == []:
+        return MailSearch(ambiguous=True)
+    if name and not re.fullmatch(r"[\w@.+-]+(?: [\w.-]+){0,2}", name):
+        return MailSearch(ambiguous=True)
+    if subject and not re.fullmatch(r"[\w '.+-]{1,100}", subject):
+        return MailSearch(ambiguous=True)
+    return MailSearch(name, subject, period, unread)
+
+
+MAIL_VERBS = frozenset("""
+check cross-check search review inspect read show find scan compare summarize summarise investigate list
+проверь проверьте найди найдите посмотри посмотрите покажи покажите прочитай прочитайте поищи поищите
+сравни сравните
+""".split())
+MAIL_QUESTIONS = ("any ", "was there ", "were there ", "are there ", "is there ", "what email",
+                  "do i have ", "did i get ", "did i receive ", "did i miss ", "have i got ",
+                  "have i received ", "what's in ", "what is in ", "how many ", "есть ли ",
+                  "какие ", "что в ", "пропустил ", "пропустила ")
+MAIL_NOUN_PREFIX = MAIL_VERBS | {"my", "the", "an", "a", "any", "unread", "new", "recent", "in", "for", "up"}
+
+
+def _source_mentions(text):
+    """Recognize a mailbox as the object of a read. Delivery never grants a read."""
+    sources = {name for name, pattern in JANE_SOURCES.items() if name != "mail" and pattern.search(text)}
+    words = text.split()
+    for i, word in enumerate(words):
+        word = word.strip(",;:.")
+        if not MAIL.fullmatch(word):
+            continue
+        if word in {"email", "e-mail", "mail"}:
+            previous = words[i-1] if i else ""
+            if previous not in MAIL_NOUN_PREFIX and not previous.endswith("'s"):
+                continue
+        sources.add("mail")
+        break
+    return sources
 
 
 def mail_lookup(q):
-    """An explicit search, comparison or question about received correspondence."""
-    if mail_sender(q):
-        return True
+    """Grant an explicit read independently of tool selection or filters."""
     if re.search(r"\b(?:whether|if|how) (?:my )?(?:gmail|e-?mail) (?:is|works|supports|can)\b", q):
         return False
-    return bool(re.search(
-        r"^(?:check|cross-check|search|look (?:in|through|for|at)|review|inspect|read|show|find|scan|"
-        r"compare|summari[sz]e|investigate|list|any|was there|were there|are there|is there|what emails?|"
-        r"do i have|did i (?:get|receive|miss)|have i (?:got|received)|what(?:'s| is) in|how many|"
-        r"проверь(?:те)?|найди(?:те)?|посмотри(?:те)?|покажи(?:те)?|прочитай(?:те)?|"
-        r"поищи(?:те)?|сравни(?:те)?|есть ли|какие|что в|пропустил[аи]?)\b", q)
-        or re.search(r"^(?:who|when|what|where|did|has|have)\b.*\b(?:in|from|through) my "
-                     r"(?:e-?mails?|gmail|inbox|mail|mailbox)\b", q))
+    command = q.partition(" ")[0]
+    if command in MAIL_VERBS or q.startswith(MAIL_QUESTIONS):
+        return True
+    if q.startswith(("look up ", "look in ", "look through ", "look for ", "look at ", "pull up ")):
+        return True
+    return command in {"who", "when", "what", "where", "did", "has", "have"} and any(
+        link in q for link in (" in my ", " from my ", " through my "))
 
 
-def jane_sources(text):
-    """Return explicit source grants, or None for a follow-up without named sources."""
-    q = read_phrase(address(text)[1])
+def _grants(q):
+    """Restrict each source to the positive part of the owner's request."""
     q = re.sub(r"^(?:пожалуйста,? |можешь |(?:and )?(?:austin|lorry|jane), )", "", q)
     # Keep a clearly requested check before a restriction. Never restore a
     # restricted source from an earlier command, a prior turn or a tool result.
@@ -287,9 +362,9 @@ def jane_sources(text):
     if topic and any(p.search(positive[:topic.start()]) for p in JANE_SOURCES.values()):
         extra = re.search(r"\b(?:and|plus|with|и) (?:my|check|search|проверь|мой|мои)\b", positive[topic.end():])
         positive = positive[:topic.start()] + (positive[topic.end()+extra.start():] if extra else "")
-    named = {name for name, pattern in JANE_SOURCES.items() if pattern.search(positive)}
+    named = _source_mentions(positive)
     if not named:
-        return set() if excluded else None
+        return set() if excluded or MAIL.search(positive) else None
     if "mail" in named and not mail_lookup(positive):
         return set()
     if GENERAL_HELP.search(positive):
@@ -297,12 +372,24 @@ def jane_sources(text):
     return named - excluded
 
 
-def russian_mail_request(text):
-    return bool(re.search(rf"\b(?:{RU_MAIL})\b", phrase(text)) and mail_allowed(text))
+def parse_jane(text):
+    q = read_phrase(text)
+    sources = _grants(q)
+    search = mail_filters(text) if sources and "mail" in sources else None
+    day = ""
+    if sources and "calendar" in sources:
+        dates = re.findall(r"\b[0-9]{4}-[0-9]{2}-[0-9]{2}\b", q)
+        if len(dates) == 1 and not set(q.split()).intersection({"from", "since", "until", "after", "before", "through"}):
+            day = dates[0]
+    return JaneRequest(frozenset(sources) if sources is not None else None, search, day)
+
+
+def jane_sources(text):
+    return parse_jane(address(text)[1]).sources
 
 
 def mail_allowed(text):
-    return "mail" in (jane_sources(text) or set())
+    return "mail" in (jane_sources(text) or ())
 
 
 def consultation_scope(text):

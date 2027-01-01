@@ -7,6 +7,7 @@ from calendar import monthrange, month_name, month_abbr
 from collections import Counter, defaultdict
 from contextlib import closing
 from decimal import Decimal
+from dataclasses import dataclass
 from datetime import date, timedelta
 from hashlib import sha256
 from statistics import median_low
@@ -825,26 +826,111 @@ def payment_report(con, name, cents, currency, due=None):
     return "\n".join(lines)
 
 
-def category_request(text):
-    q = " ".join(text.casefold().replace("’", "'").split()).rstrip(".!?")
-    q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
-    match = re.fullmatch(
-        r"(?:(?:what are|what is|what's|show(?: me)?) (?:my )?(?:average (?:monthly )?)?"
-        r"(public transport|[a-z]+) (?:costs?|expenses?|spending|payments?|charges?)|"
-        r"how much (?:did i spend|have i spent|do i spend) on (public transport|[a-z]+))"
-        r"(.*)", q)
-    if not match:
+CATEGORY_ALIASES = {"rent": "housing", "petrol": "gas", "fuel": "gas", "restaurants": "dining"}
+MONTH_NUMBER = {name.casefold(): n for n in range(1, 13) for name in (month_name[n], month_abbr[n])}
+CURRENCY_CODES = frozenset("rub usd eur gbp cad aud jpy cny chf inr kzt gel aed".split())
+
+
+@dataclass(frozen=True)
+class Spending:
+    """A complete, literal read. Unconsumed words go back to the specialist."""
+    category: str = ""
+    merchants: tuple = ()
+    month: str = ""
+    year: str = ""
+    currency: str = ""
+    group_by: str = ""
+
+    @property
+    def category_read(self):
+        if self.category and not (self.group_by or self.year or self.merchants):
+            return self.category, self.month or None, self.currency or None
+
+    @property
+    def total_read(self):
+        if not (self.category or self.group_by or self.year) and len(self.merchants) <= 1:
+            return self.month or None, self.currency or None, next(iter(self.merchants), None)
+
+
+def parse_spending(text):
+    """Recognize exact totals and series using the same suffix grammar."""
+    q = routing.phrase(text).removeprefix("check ")
+    category, merchants = "", ()
+    for stem in ("show me my spending", "show my spending", "how much did i spend",
+                 "how much have i spent", "how much do i spend", "what did i spend",
+                 "what have i spent", "how did i do"):
+        if q.startswith(stem + " "):
+            words = q[len(stem):].split()
+            break
+    else:
+        match = re.fullmatch(
+            r"(?:what are|what is|what's|show(?: me)?) (?:my )?(?:average (?:monthly )?)?"
+            r"(public transport|[a-z]+) (?:costs?|expenses?|spending|payments?|charges?)(?: (.+))?", q)
+        if not match or match[1] not in CATEGORIES:
+            return None
+        category, words = match[1], (match[2] or "").split()
+
+    currency = month = year = group = ""
+    # Consume complete fields from the right. A three-letter merchant word
+    # alone never establishes a currency. Quoted names are a single value.
+    while words:
+        if not currency and words[-1] in CURRENCY_CODES and words[-2:-1] != ["at"]:
+            currency = words.pop().upper()
+        elif not month and not year and words[-2:] in (["this", "month"], ["last", "month"]):
+            first = date.today().replace(day=1)
+            month = (first - timedelta(days=int(words[-2] == "last"))).isoformat()[:7]
+            del words[-2:]
+        elif not month and not year and re.fullmatch(r"\d{4}-(?:0[1-9]|1[0-2])", words[-1]):
+            month = words.pop()
+        elif not month and not year and re.fullmatch(r"[1-9]\d{3}", words[-1]):
+            if len(words) > 1 and words[-2] in MONTH_NUMBER:
+                month = f"{words[-1]}-{MONTH_NUMBER[words[-2]]:02d}"
+                del words[-2:]
+            elif len(words) > 1 and words[-2] in {"in", "for", "during"}:
+                year = words.pop()
+            else:
+                break
+        elif (not group and len(words) >= 2 and words[-2] in {"each", "every", "per", "by"}
+              and words[-1] in {"week", "month", "year"}):
+            group = words[-1]
+            del words[-2:]
+            continue
+        else:
+            break
+        if words and words[-1] in {"in", "for", "during"}:
+            words.pop()
+
+    if words[:1] == ["on"] and not category:
+        category = " ".join(words[1:])
+        category = CATEGORY_ALIASES.get(category, category)
+        if category not in CATEGORIES:
+            return None
+    elif words[:1] == ["at"]:
+        labels = []
+        names = " ".join(words[1:])
+        if not names:
+            return None
+        # Preserve quoted names containing conjunctions. For an unquoted
+        # multi-word name, require a literal proper name in the original.
+        parts = [names] if names.count('"') == 2 and names.startswith('"') and names.endswith('"') else names.split(" and ")
+        original = " ".join(text.split())
+        for part in parts:
+            name = part.removeprefix("at ")
+            if name.startswith('"') and name.endswith('"') and len(name) > 2:
+                name = name[1:-1]
+            elif not re.fullmatch(r"[\w.&+-]+", name) and name.title() not in original:
+                return None
+            labels.append(name)
+        merchants = tuple(dict.fromkeys(labels))
+    elif words:
         return None
-    category = match[1] or match[2]
-    if category not in CATEGORIES:
-        return None
-    suffix = match[3]
-    if not suffix:
-        return category, None, None
-    suffix = re.sub(r"^ ((?:this|last) month)", r" in \1", suffix)
-    filters = spending_request("what did i spend" + suffix)
-    if filters and not filters[2]:
-        return category, filters[0], filters[1]
+    if category or merchants or month or currency or group or year:
+        return Spending(category, merchants, month, year, currency, group)
+
+
+def spending_request(text):
+    request = parse_spending(text)
+    return request and request.total_read
 
 
 def category_brief(con, category, currency, target, months, totals, counts, previous):
@@ -932,31 +1018,6 @@ def category_report(con, category, period, currency, now, *, concise=False):
     return "\n".join(lines + (["Recent matching charges"] + recent if recent else ["No matching charges."]))
 
 
-def spending_request(text):
-    """Return a requested month, currency and merchant without guessing missing filters."""
-    q = " ".join(text.casefold().split()).rstrip(".!?")
-    q = re.sub(r"^(?:(?:can|could|would) you )?(?:please )?", "", q)
-    match = re.fullmatch(
-        r"(?:show(?: me)? my spending|(?:how much|what) (?:did i spend|have i spent)|how did i do)"
-        r'(?: at ("[^"]+"|[\w.&+-]+))?(?: (?:in|for) (\d{4}-\d\d|[a-z]+ \d{4}|(?:this|last) month))?'
-        r"(?: (?:in )?([a-z]{3}))?", q)
-    if not match or not any(match.groups()):
-        return None
-    merchant_name, period, currency = match.groups()
-    if merchant_name:
-        merchant_name = merchant_name.strip('"')
-    if period in ("this month", "last month"):
-        today = date.today()
-        period = (today.replace(day=1) - timedelta(days=int(period == "last month"))).isoformat()[:7]
-    elif period and " " in period:
-        name, year = period.split()
-        months = {label.lower(): n for n in range(1, 13) for label in (month_name[n], month_abbr[n])}
-        if name not in months:
-            return None
-        period = f"{year}-{months[name]:02}"
-    return period, currency.upper() if currency else None, merchant_name
-
-
 def spending_total(con, request):
     period, currency, merchant_name = request
     available = [r[0] for r in con.execute("SELECT DISTINCT currency FROM entries ORDER BY currency")]
@@ -1033,10 +1094,11 @@ def analyse(con, question, q, job, ask, history, prefs):
     if not currencies:
         return "Send Lorry, then upload a statement so I can calculate your budget."
     selected = set(re.findall(r"\b[A-Z]{3}\b", question.upper())) & set(currencies)
-    if request := category_request(question):
-        return category_report(con, *request, now)
-    if request := spending_request(question):
-        return spending_total(con, request)
+    if request := parse_spending(question):
+        if request.category_read:
+            return category_report(con, *request.category_read, now)
+        if request.total_read:
+            return spending_total(con, request.total_read)
     explicit = re.search(r"\b(?:budget|forecast|spending|in) ([A-Z]{3})$", question.rstrip(".!?"))
     if explicit:
         selected.add(explicit[1])

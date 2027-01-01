@@ -806,11 +806,14 @@ class Turn:
                 ids.add(self.context.get("previous_job"))
                 if args["job_id"] not in ids:
                     raise InvalidArguments("Use an ID from the owner or a checked job list.", "invalid", "job_id")
-            if key in ("aggregate", "category_summary", "trace"):
+            # A literal series already has a closed schema. Reinterpreting
+            # merchant words here could turn "Gas Station" into a category.
+            exact_series = key == "aggregate" and "operation" in self.context.get("constraints", {})
+            if not exact_series and key in ("aggregate", "category_summary", "trace"):
                 named = set(investigation.categories(self.question)) - {"other"}
                 if len(named) == 1 and args["category"] not in named:
                     raise InvalidArguments("Use the requested spending category.", "invalid", "category")
-            if key == "aggregate":
+            if key == "aggregate" and not exact_series:
                 currencies = comparison_currencies(self.question, self.context.get("available_currencies", []))
                 if len(currencies) == 1 and args.get("currency") not in currencies:
                     raise InvalidArguments("Respect the requested currency.", "invalid", "currency")
@@ -997,6 +1000,10 @@ class Turn:
             self.start_review(ask, think)
         self.validation_stage = "response"
         if key in ("finish", "clarify", "chat"):
+            if key == "clarify" and self.department and not self.actions:
+                # Only the missing input is relevant. Never publish a selector's
+                # unverified preamble, including before the first observation.
+                text = self.clarification()
             if key == "clarify" and not text.endswith(("?", "？")):
                 raise InvalidDecision("Supply a response or a complete clarification question.")
             if text and not visible(text):
@@ -1610,8 +1617,6 @@ class Turn:
                         continue
                     return answer
                 if key in ("finish", "clarify", "chat"):
-                    if key == "clarify" and self.department and not self.actions and (self.review or self.observations):
-                        return self.clarification(), "clarify"
                     if self.actions and not self.receipt and key == "finish":
                         text += "\nNo changes made."
                     if self.failures:
