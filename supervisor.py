@@ -18,7 +18,8 @@ PLAN = (
     "references only. Do not invent objectives, answer, issue commands or authorize changes. "
     "If context includes a prior investigation, resolve the follow-up against its original request. "
     "Recheck unresolved goals using fresh reads. Prior reports cannot prove current facts. "
-    "Return a JSON list under goals, in the owner's language."
+    "Return goals in the owner's language. For causal investigations include up to three "
+    "competing, testable hypotheses. Leave hypotheses empty for simple lookups or comparisons."
 )
 VERIFY = (
     "Independently judge the named specialist's evidence against the original request and goals. "
@@ -29,7 +30,10 @@ VERIFY = (
     "Choose continue for a useful additional lookup, contradiction for conflicting facts, "
     "clarify for missing owner input, blocked for inaccessible evidence, partial for other gaps. "
     "Give a short reason identifying the gap or one clarification question in the owner's language. "
-    "Do not produce an answer, commands, tool arguments or action claims."
+    "Cite at least one ID from each required_citations group across the goals. "
+    "If hypotheses are supplied, test each independently. Cite separate read IDs for and against "
+    "each, using empty lists for absent evidence. Seek disconfirming evidence. A hypothesis is "
+    "never evidence. Do not produce an answer, commands, tool arguments or action claims."
 )
 VERDICTS = ("complete", "continue", "contradiction", "clarify", "blocked", "partial")
 
@@ -46,7 +50,8 @@ def request(ask, prompt, data, schema, think, stage):
         result = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
         return None
-    if isinstance(result, dict) and result.keys() == schema["properties"].keys():
+    if (isinstance(result, dict) and set(schema["required"]) <= result.keys()
+            and result.keys() <= schema["properties"].keys()):
         return result
 
 
@@ -66,6 +71,33 @@ class Supervisor:
     verdict: str = "pending"
     coverage: dict = field(default_factory=dict)
     sources: dict = field(default_factory=dict)
+    hypotheses: dict = field(default_factory=dict)
+    assessments: dict = field(default_factory=dict)
+    conflicts: list = field(default_factory=list)
+    required_sources: list = field(default_factory=list)
+
+    def state(self):
+        """Only validated citations from this turn can change a hypothesis's status."""
+        return {key: dict(claim=claim, **self.assessments.get(key, {"status": "untested"}))
+                for key, claim in self.hypotheses.items()}
+
+    def assess(self, tests, evidence):
+        if not isinstance(tests, dict) or tests.keys() != self.hypotheses.keys():
+            return False
+        checked = {}
+        for key, test in tests.items():
+            if not isinstance(test, dict) or test.keys() != {"supports", "opposes"}:
+                return False
+            if not all(isinstance(ids, list) and len(ids) <= len(evidence)
+                       and all(isinstance(ref, str) and ref in evidence for ref in ids)
+                       and len(set(ids)) == len(ids) for ids in test.values()):
+                return False
+            yes, no = test["supports"], test["opposes"]
+            status = ("conflicting" if yes and no else "supported" if yes else
+                      "challenged" if no else "untested")
+            checked[key] = dict(status=status, supports=yes, opposes=no)
+        self.assessments = checked
+        return True
 
     @classmethod
     def plan(cls, ask, think, role, question, context, sources):
@@ -73,13 +105,21 @@ class Supervisor:
                     sources=sources, observations={})
         schema = record(goals={"type": "array", "minItems": 1, "maxItems": 5,
                                "items": {"type": "string", "maxLength": 300}})
+        schema["properties"]["hypotheses"] = {
+            "type": "array", "maxItems": 3, "items": {"type": "string", "maxLength": 160}}
         reply = request(ask, PLAN, data, schema, think, "goal")
         goals = reply and reply["goals"]
         if (not isinstance(goals, list) or not 1 <= len(goals) <= 5
                 or not all(map(short, goals)) or len(set(goals)) != len(goals)):
             diagnostics.issue("invalid_goal")
             return None
-        return cls(role, question, context, {f"G{i}": g for i, g in enumerate(goals, 1)})
+        proposals = reply.get("hypotheses", [])
+        if (not isinstance(proposals, list) or len(proposals) > 3
+                or not all(short(h) and len(h) <= 160 for h in proposals)):
+            diagnostics.issue("invalid_goal")
+            return None
+        return cls(role, question, context, {f"G{i}": g for i, g in enumerate(goals, 1)},
+                   hypotheses={f"H{i}": h for i, h in enumerate(dict.fromkeys(proposals), 1)})
 
     def verify(self, ask, think, observations, usable, failures):
         self.verdict = "unavailable"
@@ -98,6 +138,16 @@ class Supervisor:
                         reason={"type": "string", "maxLength": 300})
         data = dict(specialist=self.role, question=self.question, context=current_context(self.context),
                     goals=self.goals, sources=sources, observations=evidence, failed_checks=failures)
+        if self.hypotheses:
+            data["hypotheses"] = self.hypotheses
+            schema["properties"]["tests"] = record(**{
+                key: record(supports=refs, opposes=refs) for key in self.hypotheses})
+            schema["required"].append("tests")
+        if self.required_sources:
+            data["required_citations"] = [[ref for ref, label in sources.items() if label in group]
+                                          for group in self.required_sources]
+        if self.conflicts:
+            data["conflicts"] = self.conflicts
         reply = request(ask, VERIFY, data, schema, think, "verify")
         if reply:
             verdict, coverage, reason = reply["verdict"], reply["coverage"], reply["reason"]
@@ -106,7 +156,17 @@ class Supervisor:
                     and all(isinstance(ids, list) and len(ids) <= len(evidence)
                             and all(isinstance(i, str) and i in evidence for i in ids)
                             for ids in coverage.values())
-                    and (verdict != "complete" or all(coverage.values()))):
+                    and (verdict != "complete" or all(coverage.values()))
+                    and self.assess(reply.get("tests", {}), evidence)):
+                cited = {sources[ref] for ids in coverage.values() for ref in ids}
+                if self.conflicts or any(h["status"] == "conflicting" for h in self.assessments.values()):
+                    verdict = "contradiction"
+                    reason = "Evidence conflicts. Check independent sources and explain unresolved differences."
+                elif verdict == "complete" and any(not group & cited for group in self.required_sources):
+                    verdict, reason = "partial", "Citations do not cover every required source, month or page."
+                elif verdict == "complete" and self.hypotheses and not any(
+                        h["status"] == "supported" for h in self.assessments.values()):
+                    verdict, reason = "continue", "No proposed cause has supporting evidence."
                 self.verdict = verdict
                 self.coverage = coverage
                 diagnostics.review(verdict)

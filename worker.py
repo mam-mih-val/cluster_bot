@@ -66,6 +66,7 @@ PERSONAL_THINKING = os.getenv("PERSONAL_THINKING", "true").lower() == "true"
 AGENT_SUPERVISION = os.getenv("AGENT_SUPERVISION", "true").lower() == "true"
 AGENT_CONTEXT_SIZE = int(os.getenv("AGENT_CONTEXT_SIZE", "16384"))
 AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "3072"))
+AGENT_TURN_SECONDS = max(1, int(os.getenv("AGENT_TURN_SECONDS", "360")))
 STREAM = os.getenv("STREAMING", "true").lower() == "true"
 KEEP = os.getenv("KEEP_ALIVE", "30m")
 OPTIONS = {
@@ -924,14 +925,30 @@ def run_specialist(turn, *, think):
     turn.review_capacity = AGENT_CONTEXT_SIZE - AGENT_MAX_TOKENS
 
     def ask(system, data, schema, *, think, stage):
+        left = reasoning.seconds_left()
+        use_thinking = think and stage not in fast_stages and left > 60
         try:
-            return personal_model(system, data, schema, think=think and stage not in fast_stages, stage=stage)
+            result = personal_model(system, data, schema, think=use_thinking, stage=stage)
         except ThinkingLimit:
+            reasoning.seconds_left()
             fast_stages.add(stage)
             diagnostics.context_count("fallback_" + stage)
-        return personal_model(system, data, schema, think=False, stage=stage)
+            result = personal_model(system, data, schema, think=False, stage=stage)
+        reasoning.seconds_left()
+        return result
 
-    return turn.run(ask, think=think)
+    if turn.actions or turn.receipt:
+        return turn.run(ask, think=think)
+    end = reasoning.time.monotonic() + AGENT_TURN_SECONDS
+    token = reasoning.deadline.set(min(end, reasoning.deadline.get() or end))
+    try:
+        return turn.run(ask, think=think)
+    except reasoning.BudgetExpired:
+        diagnostics.issue("investigation_deadline")
+        result, status = turn.incomplete("partial", allow_reads=False)
+        return ("Time limit reached. " + result).strip(), status
+    finally:
+        reasoning.deadline.reset(token)
 
 
 def personal_model(system, data, structured, *, think=None, strict=False, stage=None):
@@ -982,10 +999,13 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
                                          {"Content-Type": "application/json"})
         client = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
         timeout = 30 if stage == "brief" else 90 if think else 60
-        deadline = time.monotonic() + (30 if stage == "brief" else 360)
+        left = reasoning.seconds_left()
+        timeout = min(timeout, left)
+        deadline = time.monotonic() + min(30 if stage == "brief" else 360, left)
         with client.open(request, timeout=timeout) as response:
             if stream:
                 for line in response:
+                    reasoning.seconds_left()
                     now = time.monotonic()
                     if now >= deadline:
                         raise TimeoutError

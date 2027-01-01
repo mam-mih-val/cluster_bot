@@ -6,7 +6,9 @@ Keep Qwen3.5 at 16K for a baseline. The first experiment should measure whether 
 
 The items below describe the baseline at b8f0692. The worker now packs a shared selection for verification and composition. When rows or text are removed from successful sources it returns partial status, including for totals. This conservative rule can flag a correct aggregate. Raw results remain available for the turn. Opaque verification references map back to tool labels in the answer.
 
-Thinking fallback now applies to the affected stage. Ordinary selection stays fast and reviewed selection retains the configured thinking preference. Read-only reviews can earn extra reads through page or month progress, up to 12. Chat keeps contiguous history and excerpts oversized recent answers. Long replies keep both ends around a marker in one Telegram message. Multipart delivery and a turn-wide deadline remain future work.
+Thinking fallback now applies to the affected stage. Ordinary selection stays fast and reviewed selection retains the configured thinking preference. Read-only reviews can earn extra reads through page or month progress, up to 12. Chat keeps contiguous history and excerpts oversized recent answers. Long replies keep both ends around a marker in one Telegram message. Multipart delivery remains future work.
+
+Phase 2 adds a cooperative deadline per read-only specialist loop, reviewed hypotheses, citation coverage checks, financial reconciliation and relevance-based excerpts. See the README for configuration and limitations. The row counts below describe the first revision. Prompt size changes with each version.
 
 Run `python3 -m unittest test_supervisor.SharedEvidence` to exercise the revised review path with a scripted model, including actual stage metadata and a final-row exception. Both stages saw 110 of 120 rows at 16K and 120 at 32K. The exception survived in both runs. Only the 16K case returned partial status. This measures prompt packing. Model accuracy requires a live evaluation.
 

@@ -99,3 +99,64 @@ def verified(facts):
 def report(turn, status, answer):
     facts = snapshot(turn, status)
     return dict(answer=answer[:3200], verified=bool(answer) and verified(facts), evidence=facts)
+
+
+def _cents(value):
+    """Parse the exact decimal format produced by lorry.fmt."""
+    if not isinstance(value, str) or not re.fullmatch(r"-?\d{1,3}(?:,\d{3})*\.\d{2}", value):
+        raise ValueError("Invalid monetary total")
+    return int(value.replace(",", "").replace(".", ""))
+
+
+def validate_report(value, arguments):
+    """Cross-check structured facts before marking a read usable."""
+    if not isinstance(value, dict):
+        return True
+    try:
+        if value.get("source") == "monthly spending":
+            if arguments.get("month", value["month"]) != value["month"]:
+                return False
+            categories = value["categories"].values()
+            total = sum(_cents(row["amount"]) for row in categories)
+            needs = sum(_cents(row["amount"]) for row in categories if row["essential"])
+            if total != _cents(value["total"]) or needs != _cents(value["essentials"]):
+                return False
+        elif value.get("source") == "imported ledger":
+            rows = value["rows"]
+            if any(arguments.get(k) and arguments[k] != value[k] for k in ("start", "end")):
+                return False
+            if value["matched"] < len(rows) or len({r["id"] for r in rows}) != len(rows):
+                return False
+            if value["page"] == 1 and not value.get("next_page"):
+                if (len(rows) != value["matched"] or
+                        sum(_cents(r["signed_amount"]) for r in rows) != _cents(value["signed_total"])):
+                    return False
+        else:
+            return True
+        return not arguments.get("currency") or arguments["currency"] == value["currency"]
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+
+
+def page_conflicts(pages):
+    """Compare only pages of the same filtered read. Never expose filter contents."""
+    for group in pages.values():
+        if len(group) < 2:
+            continue
+        first = group[0]
+        for name in ("matched", "signed_total", "currency", "start", "end", "scope"):
+            if any(page.get(name) != first.get(name) for page in group):
+                return ["Page totals or scope changed during the lookup."]
+        if first.get("source") == "imported ledger":
+            rows = [row for page in group for row in page["rows"]]
+            if len({row["id"] for row in rows}) != len(rows):
+                return ["Duplicate ledger records across pages."]
+            numbers = {p["page"] for p in group}
+            if numbers == set(range(1, len(group) + 1)) and any(not p.get("next_page") for p in group):
+                try:
+                    if (len(rows) != first["matched"] or
+                            sum(_cents(row["signed_amount"]) for row in rows) != _cents(first["signed_total"])):
+                        return ["Ledger pages do not reconcile with the reported total."]
+                except (KeyError, TypeError, ValueError):
+                    return ["Ledger totals could not be validated."]
+    return []

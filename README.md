@@ -477,6 +477,21 @@ answer writer receives the mapping from each goal to its supporting
 observations and any unresolved gap. The model still judges whether the
 cited evidence actually supports the claim.
 
+For causal questions the planner may propose up to three explanations.
+The verifier cites successful reads for and against each. Python tracks each
+explanation as untested, supported, challenged or conflicting. If the model
+proposes causes but cannot support any of them, the worker requests another
+check when possible or returns a partial answer. The next selection sees
+the assessments. A fresh review gets the hypotheses and observations
+without the earlier verdict. These assessments stay within the turn.
+
+Python also checks that citations collectively cover required tools, explicit
+comparison months and every read page of an exhaustive listing. It checks
+monthly spending and essential totals against categories and reconciles
+complete ledger results in cents. Pages with identical filters must agree on
+scope and totals. Duplicate ledger IDs across those pages or changing totals
+prevent completion. Matching numbers alone cannot establish causality.
+
 For example, Austin may know a job failed from its queue entry. If the
 owner asked why, the reviewer can flag the missing cause. Austin selects
 the next read. A `continue` or `contradiction` verdict permits up to two
@@ -509,6 +524,17 @@ at least two prior months and a possible match within 10% elsewhere in
 the same currency. These leads never change a total or a classification.
 Questions about discrepancies and combined requests can still use the
 full investigation loop.
+
+The read-only specialist loop has a shared time budget of 360 seconds by
+default. Set `AGENT_TURN_SECONDS` in the worker environment to adjust it.
+This clock starts when the specialist reasoning loop begins. Routing,
+preparation and other specialists have separate timing. In the final 60
+seconds new calls use fast mode. In the final 30 seconds the reviewer skips
+optional corrective rounds. At expiry the worker discards late model output,
+stops new reads and returns available reports marked incomplete. Checks
+happen between operations and at stream boundaries. An in-flight tool or
+blocking socket read can still take longer. Pre-authorized actions retain
+their existing execution and receipt handling.
 
 The worker watches for long stretches of thinking before the first visible
 token. It allows 45 seconds from the first thinking chunk for goal planning,
@@ -1341,8 +1367,11 @@ the previous reply before trimming current rows. It preserves totals and
 marks omitted rows. Verification and composition use the same bounded
 evidence. If packing drops any reviewed detail, the worker marks the answer
 partial. Long specialist replies preserve both ends around a visible omission
-marker. Text reports stay intact when they fit. Oversized reports retain their beginning and
-end with a marker for the omitted section.
+marker. Text reports stay intact when they fit. For oversized reports the
+worker preserves the beginning and ending and looks for a relevant passage
+in the middle. It favors diagnostic terms and words or IDs from the question.
+The same signals help prioritize rows without reordering them. These
+heuristics can miss relevant details.
 
 Named specialist chat also uses `AGENT_CONTEXT_SIZE` and reserves its actual
 generation allowance before adding conversation history. By default,
