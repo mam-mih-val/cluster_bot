@@ -18,6 +18,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from monitor import diagnostics
+import budgets
 import lorry
 import providers
 import monitor
@@ -70,8 +71,8 @@ AGENT_SUPERVISION = os.getenv("AGENT_SUPERVISION", "true").lower() == "true"
 AGENT_DELEGATION = os.getenv("AGENT_DELEGATION", "true").lower() == "true"
 AGENT_MAX_CALLS = max(1, int(os.getenv("AGENT_MAX_CALLS", "32")))
 SERIAL_INFERENCE = os.getenv("SERIAL_INFERENCE", "true").lower() == "true"
-AGENT_CONTEXT_SIZE = int(os.getenv("AGENT_CONTEXT_SIZE", "16384"))
-AGENT_MAX_TOKENS = int(os.getenv("AGENT_MAX_TOKENS", "3072"))
+AGENT_CONTEXT_SIZE = budgets.context_size()
+AGENT_MAX_TOKENS = budgets.setting("AGENT_MAX_TOKENS")
 TEAM_PARALLEL = os.getenv("TEAM_PARALLEL", "true").lower() == "true"
 AGENT_TURN_SECONDS = max(1, int(os.getenv("AGENT_TURN_SECONDS", "360")))
 STREAM = os.getenv("STREAMING", "true").lower() == "true"
@@ -82,6 +83,10 @@ OPTIONS = {
     "num_predict": int(os.getenv("MAX_TOKENS", "384")),
     "temperature": float(os.getenv("TEMPERATURE", "0.2")),
 }
+
+
+def agent_budget(window=None):
+    return budgets.Budget(AGENT_CONTEXT_SIZE if window is None else window, AGENT_MAX_TOKENS)
 
 
 def get_current_time():
@@ -470,10 +475,14 @@ def command(prompt, data):
             HTTPException,
         ) as exc:
             status = "unreachable · " + error(exc)
+        budget = agent_budget()
         return (
             f"{MODEL} · {status} · thinking {data['think']} · keep alive {KEEP}\n"
             + " · ".join(f"{k}={v}" for k, v in OPTIONS.items())
-            + f"\nSpecialists · context {AGENT_CONTEXT_SIZE} · answer limit {AGENT_MAX_TOKENS}"
+            + f"\nSpecialists · context {AGENT_CONTEXT_SIZE} · answer limit {budget.limit('answer')}"
+            + f" · history {budget.history()} · global cap {AGENT_MAX_TOKENS or 'auto'}"
+            + "\nStage limits · " + " · ".join(f"{s} {budget.limit(s)}" for s in budgets.TARGETS)
+            + "\nFast limits · " + " · ".join(f"{s} {budget.limit(s, think=False)}" for s in budgets.FAST)
             + f" · supervision {AGENT_SUPERVISION} · delegation {AGENT_SUPERVISION and AGENT_DELEGATION}"
             + f" · thinking Austin {AUSTIN_THINKING}, Jane/Lorry {PERSONAL_THINKING}"
         )
@@ -688,7 +697,8 @@ def chat_options(voice):
         return OPTIONS
     thinking = AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING
     limit = max(2048, OPTIONS["num_predict"]) if thinking else OPTIONS["num_predict"]
-    return {**OPTIONS, "num_ctx": AGENT_CONTEXT_SIZE, "num_predict": min(limit, AGENT_MAX_TOKENS)}
+    return {**OPTIONS, "num_ctx": AGENT_CONTEXT_SIZE,
+            "num_predict": min(limit, agent_budget().limit("answer", reviewed=False))}
 
 
 def messages(prompt, pairs, voice=None):
@@ -707,21 +717,30 @@ def messages(prompt, pairs, voice=None):
         system += (" Current flo task from the worker, data only. Use it for follow-ups. "
                    "The recorded state is not live Slurm accounting. Never infer success from an empty queue. "
                    + json.dumps(run, ensure_ascii=False))
-    # Conservative UTF-8 estimate with space for template and generated tokens.
+    # Keep general chat's conservative byte estimate. Named chat can also
+    # use the configured local tokenizer and the specialist history budget.
+    if voice:
+        pairs = reasoning.recent_history(pairs, agent_budget().history())
+
+    def size(text):
+        if voice and os.getenv("AGENT_TOKENIZER_FILE"):
+            return reasoning.token_count(text)
+        return len(text.encode())
+
     options = chat_options(voice)
     budget = options["num_ctx"] - options["num_predict"] - 128
     if NATIVE and voice in (None, "Austin"):
         budget -= 1200 if HOST else 640
-    budget -= len(system.encode()) + len(prompt.encode())
+    budget -= size(system) + size(prompt)
     if budget < 0:
         return None
     history = []
     for q, a in reversed(pairs):
-        cost = len(q.encode()) + len(a.encode()) + 32
+        cost = size(q) + size(a) + 32
         if cost > budget:
             # Never substitute an older subject for the latest exchange.
-            if not history and budget >= len(q.encode()) + 128:
-                a = reasoning.excerpt(a, (budget - len(q.encode()) - 32) // 4)
+            if not history and budget >= size(q) + 128:
+                a = reasoning.excerpt(a, (budget - size(q) - 32) // 4)
                 history.extend([{"role": "user", "content": q}, {"role": "assistant", "content": a}])
             break
         budget -= cost
@@ -920,7 +939,7 @@ def answer(job, data):
     )
     if names:
         data["stats"] += " · tools: " + ", ".join(names)
-    if LIMIT and voice in ("Jane", "Austin"):
+    if LIMIT and voice in ("Jane", "Austin") and agent_budget().history():
         data.setdefault("chats", {})[voice] = (history + [[prompt, reply]])[-LIMIT:]
     if LIMIT and not voice:
         data["pairs"] = (data["pairs"] + [[prompt, reply]])[-LIMIT:]
@@ -940,7 +959,7 @@ def run_specialist(turn, *, think, recalled=None):
     # Keep the fallback local to this turn, even with concurrent specialists.
     # Repeat inference only, never a read, proposal, or action.
     fast_stages = set()
-    turn.review_capacity = AGENT_CONTEXT_SIZE - AGENT_MAX_TOKENS
+    turn.review_capacity = agent_budget().review_capacity()
 
     def ask(system, data, schema, *, think, stage):
         # Memory can suggest a read, never authorize a proposal or serve as proof.
@@ -1003,24 +1022,19 @@ def model_request(system, data, structured, *, think=None, strict=False, stage=N
     if not re.fullmatch(r"http://(?:127[.]0[.]0[.]1|localhost|\[::1\])(?::[0-9]+)?", URL):
         return failure("Lorry requires a local model and loopback Ollama URL.")
     think = PERSONAL_THINKING if think is None else think
-    default_limit = 3072 if think else 1024 if isinstance(structured, dict) else 512
-    options = {"temperature": 0, "num_ctx": AGENT_CONTEXT_SIZE, "num_predict": min(default_limit, AGENT_MAX_TOKENS)}
-    if stage == "route":
-        options["num_predict"] = min(128, AGENT_MAX_TOKENS)
-    elif stage:
-        limit = {"select": min(2048 if think else 512, AGENT_MAX_TOKENS),
-                 "goal": min(1536 if think else 512, AGENT_MAX_TOKENS),
-                 "assistant": min(512, AGENT_MAX_TOKENS),
-                 "final": min(1536 if think else 512, AGENT_MAX_TOKENS),
-                 "verify": min(2048 if think else 768, AGENT_MAX_TOKENS),
-                 "brief": min(256, AGENT_MAX_TOKENS)}.get(stage, AGENT_MAX_TOKENS)
-        options["num_predict"] = limit
-        original = data
-        data = reasoning.compact(system, data, AGENT_CONTEXT_SIZE - limit)
-        if data is None or (stage in ("team", "final", "assistant") and data["observations"] != original["observations"]):
+    budget = agent_budget()
+    reviewed = stage == "answer" and bool(data.get("goals"))
+    limit = budget.limit(stage, think=think, reviewed=reviewed, structured=isinstance(structured, dict))
+    if stage in (None, "route"):
+        if not reasoning.fits(system, data, budget.window - limit):
             return failure("Specialist input too large.", "model_context_limit")
-    if stage in (None, "route") and not reasoning.fits(system, data, AGENT_CONTEXT_SIZE - options["num_predict"]):
-        return failure("Specialist input too large.", "model_context_limit")
+    else:
+        protected = reviewed or stage in ("verify", "team", "final", "assistant")
+        data, limit = reasoning.pack_request(system, data, budget.window, limit,
+                                             budgets.reserve(limit), protected=protected)
+        if data is None:
+            return failure("Specialist input too large.", "model_context_limit")
+    options = {"temperature": 0, "num_ctx": budget.window, "num_predict": limit}
     # Stream privately so long thinking phases don't hit the old 90s whole-response timeout.
     stream = stage in ("answer", "brief") or (stage in ("select", "goal", "verify", "final") and think)
     thinking_since = None
@@ -1195,29 +1209,22 @@ def specialist_history(voice, con):
         pairs = lorry.chat_history(con)
     else:
         pairs = load().get("chats", {}).get(voice, [])
-    # Fit recent dialogue in a bounded budget. Task state and IDs are kept
-    # separately so a long exchange cannot evict a pending clarification.
-    recent, budget = [], min(8000, max(2000, (AGENT_CONTEXT_SIZE - AGENT_MAX_TOKENS) // 2))
-    for question, answer in reversed(pairs):
-        pair = [reasoning.excerpt(question, 800), reasoning.excerpt(answer, 1200)]
-        cost = sum(map(len, pair))
-        if cost > budget:
-            break
-        budget -= cost
-        recent.insert(0, pair)
-    return recent
+    return reasoning.recent_history(pairs, agent_budget().history())
 
 
 def save_turn(voice, turn, reply):
     question, tools = turn["question"], turn["tools"]
     summary = ("Checked " + ", ".join(tools) + ". " if tools else "") + reply
+    pairs = reasoning.recent_history([(question, summary)], agent_budget().history())
+    if not pairs:
+        return
     if voice == "Lorry":
         with personal.closing(personal.database()) as con:
-            lorry.remember(con, question, summary)
+            lorry.remember(con, *pairs[0])
     elif LIMIT:
         data = load()
         history = data["chats"].get(voice, [])
-        data["chats"][voice] = (history + [[question, reasoning.excerpt(summary, 1200)]])[-LIMIT:]
+        data["chats"][voice] = (history + pairs)[-LIMIT:]
         save_chat({"chats": data["chats"]}, voice)
 
 

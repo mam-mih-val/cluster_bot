@@ -14,6 +14,7 @@ from time import perf_counter
 from unittest.mock import patch
 import urllib.request
 
+import budgets
 import eval_ollama
 import reasoning
 import worker
@@ -73,13 +74,16 @@ def offline(window):
     cases = {"small": {"0": page(10)}, "review": {"0": page(120)},
              "pages": {str(i): page(10) for i in range(12)}, "large": {"0": page(240)},
              "unicode_log": {"log": log}}
+    target = worker.agent_budget(window).limit("answer")
     for case, observations in cases.items():
         data = dict(question="Find Kalinka", context={}, observations=observations)
         start = perf_counter()
-        packed = reasoning.compact("s"*1000, data, window - worker.AGENT_MAX_TOKENS)
+        packed, limit = reasoning.pack_request("s"*1000, data, window, target, budgets.reserve(target),
+                                               protected=False)
         ms = (perf_counter() - start) * 1000
         kept = packed["observations"] if packed else {}
-        checks = dict(fits=bool(packed), sources=kept.keys() == observations.keys())
+        checks = dict(fits=bool(packed) and reasoning.fits("s"*1000, packed, window-limit),
+                      sources=kept.keys() == observations.keys())
         omitted = 0
         if case == "unicode_log":
             checks["signal"] = "Ошибка Kalinka 789" in kept.get("log", "")
@@ -89,8 +93,8 @@ def offline(window):
                                    len(observations[k]["rows"]) for k, v in kept.items())
             if case in ("review", "large"):
                 checks["signal"] = any(r["id"] == 73 for r in kept.get("0", {}).get("rows", []))
-        yield dict(case=case, checks=checks, elapsed_ms=round(ms, 4),
-                   context_counts=dict(omitted_rows=omitted))
+        yield dict(case=case, checks=checks, elapsed_ms=round(ms, 4), output_limit=limit,
+                   context_counts=dict(omitted_rows=omitted, reduced_output_budgets=int(limit < target)))
 
 
 def loaded_model():
@@ -151,7 +155,7 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     parser.add_argument("--baseline", type=Path)
     args = parser.parse_args(argv)
-    if args.repeat < 1 or any(c <= worker.AGENT_MAX_TOKENS + 256 for c in args.contexts):
+    if args.repeat < 1 or any(c <= worker.agent_budget(c).limit("answer") + 256 for c in args.contexts):
         parser.error("Use positive repeats and contexts larger than the output reserve plus 256.")
     if args.offline and (args.models or args.thinking != "configured"):
         parser.error("Offline mode does not run a model.")
@@ -166,8 +170,11 @@ def main(argv=None):
     models = [None] if args.offline else args.models or [worker.MODEL]
     failed = False
     for model, window, mode in product(models, args.contexts, modes):
+        budget = worker.agent_budget(window)
         config = dict(mode="offline" if args.offline else "live", model=model, context=window,
-                      output_limit=worker.AGENT_MAX_TOKENS, tokenizer="local" if tokenizer else "estimate",
+                      output_limit=budget.limit("answer"), history_limit=budget.history(),
+                      stage_limits={s: budget.limit(s) for s in budgets.TARGETS},
+                      tokenizer="local" if tokenizer else "estimate",
                       personal_thinking=worker.PERSONAL_THINKING if mode == "configured" else mode == "on",
                       austin_thinking=worker.AUSTIN_THINKING if mode == "configured" else mode == "on",
                       parallel=worker.TEAM_PARALLEL, supervision=worker.AGENT_SUPERVISION,

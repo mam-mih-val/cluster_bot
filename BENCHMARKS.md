@@ -1,36 +1,41 @@
 # Specialist benchmarks
 
-Run from a checkout with Python 3.12. Keep the worker's usual 16K setting
-until the larger window improves the cases you care about on the model host.
-The benchmark changes settings only in its own process.
+Run from a checkout with Python 3.12. The benchmark changes settings only
+in its own process. Use the worker's configured model and environment for
+live comparisons.
 
 ## Packing measurements
 
-The offline benchmark uses five synthetic fixtures, the default byte estimate,
-a 1,000-byte system prompt and a 3,072-token output reserve. On the development
-machine, all five fixtures passed 20 repetitions at each size. The checks
-measure input fit, row accounting, source retention and selected diagnostic
-signals. A pass allows explicitly marked omissions.
+The offline benchmark uses five synthetic fixtures, the default byte estimate
+and a 1,000-byte system prompt. It starts with the reviewed answer target
+and lets the worker reduce it to preserve source material. With automatic
+budgets, each configuration passed 100 checks across 20 repetitions of the
+five fixtures. These checks measure fit, row accounting, source retention
+and selected diagnostic signals. A pass allows explicitly marked omissions.
+The production verifier withholds approval if required evidence is missing.
 
-| Fixture | 16K median ms | 16K p95 ms | 16K rows omitted | 32K median ms | 32K p95 ms | 32K rows omitted |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Ten rows | 0.023 | 0.050 | 0 | 0.012 | 0.029 | 0 |
-| 120 rows | 1.911 | 2.381 | 6 | 0.072 | 0.133 | 0 |
-| Twelve ten-row pages | 0.992 | 1.731 | 7 | 0.077 | 0.167 | 0 |
-| 240 rows | 5.797 | 8.008 | 126 | 0.140 | 0.200 | 0 |
-| Multilingual log | 2.787 | 3.830 | — | 0.058 | 0.083 | — |
+| Fixture | 16K output allowance | 16K rows omitted | 32K output allowance | 32K rows omitted |
+| --- | ---: | ---: | ---: | ---: |
+| Ten rows | 3,072 | 0 | 4,096 | 0 |
+| 120 rows | 2,477 | 0 | 4,096 | 0 |
+| Twelve ten-row pages | 2,368 | 0 | 4,096 | 0 |
+| 240 rows | 1,031 | 107 | 4,096 | 0 |
+| Multilingual log | 1,177 | — | 4,096 | — |
 
-In a separate paired test of the 240-row fixture at 16K, the median of
-five timed runs after one warm-up fell from 191.1 ms at commit 7a1800c to
-4.6 ms with cached row scores and byte counts. The selection matched the
-earlier implementation on 500 randomized inputs. The 32K fixtures fit
-without compaction. These are CPU measurements of prompt preparation only.
-Ollama was unavailable on this machine, so no Qwen accuracy, GPU or
-end-to-end latency results are claimed.
+In this run, median CPU time for prompt preparation across fixtures was
+0.574 ms at 16K and 0.122 ms at 32K. The 32K fixtures all fit on the first
+attempt. Ollama was unavailable in the development environment, so these
+measurements cannot establish model accuracy or end-to-end latency.
 
 ```bash
-python3 benchmark_agents.py --offline --contexts 16384 32768 --repeat 20 --output packing.json
+AGENT_MAX_TOKENS=auto python3 benchmark_agents.py --offline --contexts 16384 32768 --repeat 20 --output packing.json
 ```
+
+Each run records the stage targets and history allowance in its configuration.
+Each offline sample includes its actual output allowance. To isolate the
+effect of context alone, pin each stage target and the history allowance
+to the same values for both windows. See the [worker settings](README.md#specialist-token-budgets).
+Create a new baseline after changing budget settings.
 
 ## Investigation regressions
 
@@ -43,7 +48,7 @@ approval with all six pages accounted for. A separate test keeps titles
 for requests that require them.
 
 ```bash
-python3 -m unittest test_review_contract test_records test_checked_facts test_jane_mail
+python3 -m unittest test_budgets test_review_contract test_records test_checked_facts test_jane_mail
 ```
 
 These tests check worker behavior when the model makes specific choices.

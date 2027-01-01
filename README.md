@@ -577,10 +577,9 @@ hint, status and scope. Raw log text and arbitrary paths stay outside
 inference. Other job queries still depend on Slurm and recorded run data.
 
 Ordinary lookups, greetings and pre-authorized actions skip delegation.
-The `assistant` stage uses up to 512 tokens with thinking off. With thinking
-on, the goal, evidence check and final review use up to 1,536, 2,048 and
-1,536 tokens respectively, each capped by `AGENT_MAX_TOKENS`. These calls
-add latency. Check `/health jane` in split mode for timings and verdicts.
+Assistants work with thinking off. The [specialist token budgets](#specialist-token-budgets)
+allow more space for analysis on larger windows. Check `/health jane` in
+split mode for timings, verdicts and reductions in output limits.
 Set `AGENT_DELEGATION=false` for the previous goal and evidence review,
 or `AGENT_SUPERVISION=false` to disable both review layers. Restart the
 worker or specialist services after changing the environment.
@@ -1529,35 +1528,77 @@ Austin and Jane. The histories are separate and stored in plain text in
 bytes and fits the most recent exchanges that have room. Direct command results do not
 automatically enter these histories. To stop saving them, send `/clear` and
 then set `HISTORY_MESSAGES=0`. Lorry keeps up to eight finance exchanges
-separately in the local ledger database. Each specialist budgets half its remaining token count
-as characters for recent dialogue, bounded to 2,000–8,000 characters.
-With the settings below that allows up to 6,656 characters, with at most
-800 per question and 1,200 per answer. Current evidence takes priority. After the relay accepts a reply, the specialist
-stores the question, the names of checks and a reply excerpt. This may
-include sensitive details from your calendar, finances or cluster. The
-worker does not store hidden model reasoning in conversation memory. Clearing general chat leaves finance history, saved rules,
-tasks, calendar entries and project settings intact.
+separately in the local ledger database.
 
-For a 16K Qwen worker, check these specialist settings in
-`~/.config/ornith/worker.env`. Updates preserve existing values, including
-an older explicit 8192-token limit.
+Specialists keep the most recent consecutive exchanges that fit. If the
+latest exchange alone exceeds its budget, the worker preserves excerpts
+from both ends. Older saved exchanges cannot regain text that was cut
+before the upgrade. Longer excerpts may contain more private calendar,
+financial or cluster information. Mail reviews stay out of specialist
+history. Hidden reasoning is never saved. Clearing general chat leaves
+finance history, saved rules, tasks, calendar entries and project settings
+intact.
+
+#### Specialist token budgets
+
+For a 32K Ollama deployment, update the worker code first. Then edit
+`~/.config/ornith/worker.env` on the worker machine. The updater preserves
+this file, so replace any older numeric caps that you want to remove.
 
 ```dotenv
-AGENT_CONTEXT_SIZE=16384
-AGENT_MAX_TOKENS=3072
+AGENT_CONTEXT_SIZE=32768
+AGENT_MAX_TOKENS=auto
+AGENT_HISTORY_TOKENS=auto
 AGENT_SUPERVISION=true
 AGENT_DELEGATION=true
 AGENT_MAX_CALLS=32
+AGENT_TURN_SECONDS=360
 SERIAL_INFERENCE=true
 PERSONAL_THINKING=true
 AUSTIN_THINKING=true
 ```
 
-Restart with `systemctl --user restart ornith.service` after editing.
-Check `/model` for the requested settings and `/ollama` for loaded context
-when the server provides it. AGENT_MAX_TOKENS covers thinking and the
-visible answer together. Nested helpers also request the specialist context
-size. A helper request that cannot fit intact fails before inference.
+Restart with `systemctl --user restart ornith.service`. The split specialist
+units share the environment and restart with that service. Check `/model`
+for requested settings and `/ollama` for loaded context when the server
+provides it. The worker sends `num_ctx` on each call. An explicit
+`AGENT_CONTEXT_SIZE` wins. With `auto` or no setting, specialists use
+the larger of 16,384 and the general chat setting `CONTEXT_SIZE`. Changing
+only the Ollama image does not configure the worker.
+
+| Stage | 16K target | 32K target | Override in worker.env |
+| --- | ---: | ---: | --- |
+| Plan goals | 1,536 | 2,048 | `AGENT_GOAL_TOKENS` |
+| Select a tool during review | 2,048 | 2,048 | `AGENT_SELECT_TOKENS` |
+| Assistant finding | 512 | 1,024 | `AGENT_ASSISTANT_TOKENS` |
+| Lead evidence review | 2,048 | 4,096 | `AGENT_VERIFY_TOKENS` |
+| Reviewed answer | 3,072 | 4,096 | `AGENT_ANSWER_TOKENS` |
+| Final verifier | 1,536 | 3,072 | `AGENT_FINAL_TOKENS` |
+| Route, brief answer, team synthesis | 128, 256, 3,072 | 128, 256, 3,072 | `AGENT_ROUTE_TOKENS`, `AGENT_BRIEF_TOKENS`, `AGENT_TEAM_TOKENS` |
+
+With automatic settings the targets scale linearly between 16K and 32K.
+Outside that range the nearest column applies. Positive integer overrides
+replace individual targets. A numeric `AGENT_MAX_TOKENS` caps every target,
+including thinking and the visible response together. Each generation
+can use at most half the window. Simple answers have a 3,072-token ceiling.
+With thinking off, goal planning, tool selection and final verification
+use at most 512 tokens each and lead review uses at most 768.
+
+The worker reserves 256 tokens for the chat template. Recent specialist
+dialogue gets a quarter of the remaining input space after reserving the
+reviewed answer target. That gives 3,264 tokens at 16K and 7,104 at 32K.
+Set `AGENT_HISTORY_TOKENS` to a token count up to half the usable input
+or to zero to omit recent specialist dialogue. This setting does not erase
+stored history or disable separately configured investigation memory.
+
+The worker drops older dialogue before reducing generation room for
+evidence. For example, a long 32K review can use some of its 4,096-token
+allowance for source rows while preserving at least 1,024 tokens for
+generation. Reviewed answers, verifiers and assistants cannot silently
+lose evidence in transport. If the required records still do not fit,
+the worker withholds approval. Nested helpers also request the specialist
+context size and reject input that cannot fit intact.
+
 By default the worker estimates input size before each
 specialist decision and explanation. To use a matching local tokenizer,
 see [token counting](BENCHMARKS.md#local-token-counting). It drops older exchanges and shortens

@@ -987,7 +987,7 @@ def chat_history(con):
 def remember(con, question, reply):
     with con:
         con.execute("CREATE TABLE IF NOT EXISTS finance_chat(id INTEGER PRIMARY KEY, question TEXT, reply TEXT)")
-        con.execute("INSERT INTO finance_chat(question,reply) VALUES(?,?)", (question[:800], reply[:1200]))
+        con.execute("INSERT INTO finance_chat(question,reply) VALUES(?,?)", (question, reply))
         con.execute("DELETE FROM finance_chat WHERE id NOT IN (SELECT id FROM finance_chat ORDER BY id DESC LIMIT 8)")
 
 
@@ -1003,7 +1003,12 @@ def answer(con, question, job, ask):
             if chat_history(con):
                 con.execute("DELETE FROM finance_chat")
         return "Cleared my conversation, merchant rules and category preferences. Entries and limits are unchanged."
-    history = chat_history(con)
+    # This legacy conversational path runs only on the worker. The relay
+    # imports the ledger helpers without any of the specialist modules.
+    import budgets
+    import reasoning
+    budget = budgets.Budget(budgets.context_size(), budgets.setting("AGENT_MAX_TOKENS")).history()
+    history = reasoning.recent_history(chat_history(con), budget)
     prefs = dict(con.execute("SELECT category,essential FROM needs"))
     match = re.fullmatch(r"(?:remember (?:that )?)?(public transport|\w+) (?:is|are) (essential|flexible|optional)", q)
     if match and match[1] in CATEGORIES:
@@ -1014,7 +1019,8 @@ def answer(con, question, job, ask):
             con.execute("INSERT OR REPLACE INTO needs VALUES(?,?)", (category, need))
         return f"I’ll remember {category} as {'essential' if need else 'flexible'}."
     reply = analyse(con, question, q, job, ask, history, prefs)
-    remember(con, question, reply)
+    if pairs := reasoning.recent_history([(question, reply)], budget):
+        remember(con, *pairs[0])
     return reply
 
 

@@ -212,23 +212,77 @@ def cost(value):
     return len(serialized(value).encode())
 
 
+def token_count(text):
+    """Use the configured local tokenizer or the worker's UTF-8 estimate."""
+    path = os.getenv("AGENT_TOKENIZER_FILE")
+    if path:
+        return len(load_tokenizer(path).encode(text, add_special_tokens=False).ids)
+    return (len(text.encode()) + 1) // 2
+
+
+def recent_history(pairs, budget):
+    """Keep a contiguous suffix and measure the JSON that will enter the request."""
+    if budget <= 0:
+        return []
+    recent = []
+    for question, answer in reversed(pairs):
+        candidate = [[question, answer], *recent]
+        if token_count(serialized(candidate)) <= budget:
+            recent = candidate
+            continue
+        if not recent:
+            # An unusually long latest exchange must not resurrect an older
+            # subject. Shorten the longer fields, retaining both ends.
+            low, high = 24, max(len(question), len(answer)) - 1
+            while low <= high:
+                size = (low + high) // 2
+                candidate = [[excerpt(question, size), excerpt(answer, size)]]
+                if token_count(serialized(candidate)) <= budget:
+                    recent = candidate
+                    low = size + 1
+                else:
+                    high = size - 1
+        break
+    return recent
+
+
+def prompt_tokens(system, data):
+    """Include the same chat-template allowance as compact()."""
+    if os.getenv("AGENT_TOKENIZER_FILE"):
+        return 256 + token_count(system) + token_count(serialized(data))
+    return 256 + (cost(data) + len(system.encode()) + 1) // 2
+
+
 def fits(system, data, capacity):
     """Unstructured helpers must fit intact. They have no safe row boundaries."""
-    available = capacity - 256
-    path = os.getenv("AGENT_TOKENIZER_FILE")
-    if not path:
-        return cost(data) + len(system.encode()) <= 2 * available
-    tokenizer = load_tokenizer(path)
-    return sum(len(tokenizer.encode(text, add_special_tokens=False).ids)
-               for text in (system, serialized(data))) <= available
+    return prompt_tokens(system, data) <= capacity
 
 
-def compact(system, data, capacity):
+def pack_request(system, data, window, target, minimum, *, protected):
+    """Drop old dialogue first, then trade generation space for intact evidence."""
+    # Avoid scoring or copying rows until all less costly options have failed.
+    packed = compact(system, data, window - target, trim_evidence=not protected and minimum == target)
+    if packed is not None:
+        return packed, target
+    if minimum == target:
+        return None, 0
+    packed = compact(system, data, window - minimum, trim_evidence=not protected)
+    if packed is None:
+        return None, 0
+    limit = min(target, window - prompt_tokens(system, packed))
+    if limit < minimum:
+        return None, 0
+    if limit < target:
+        diagnostics.context_count("reduced_output_budgets")
+    return packed, limit
+
+
+def compact(system, data, capacity, *, trim_evidence=True):
     """Allow for the chat template and fit specialist input to its remaining budget."""
     available = capacity - 256
     path = os.getenv("AGENT_TOKENIZER_FILE")
     if not path:
-        return _pack(data, 2 * available - len(system.encode()))
+        return _pack(data, 2 * available - len(system.encode()), trim_evidence=trim_evidence)
 
     tokenizer = load_tokenizer(path)
     def tokens(text):
@@ -246,13 +300,13 @@ def compact(system, data, capacity):
         if count <= available:
             return dict(candidate, observations=dict(candidate["observations"]))
         target = len(body.encode()) * available // count
-        candidate = _pack(candidate, target)
+        candidate = _pack(candidate, target, trim_evidence=trim_evidence)
         if candidate is None:
             break
     return None
 
 
-def _pack(data, budget):
+def _pack(data, budget, *, trim_evidence=True):
     """Keep source coverage. Drop historical hints and dialogue before current evidence."""
     if cost(data) <= budget:
         return dict(data, observations=dict(data["observations"]))
@@ -273,7 +327,15 @@ def _pack(data, budget):
     if recent and cost(data) > budget and isinstance(recent[0], list) and len(recent[0]) == 2:
         question, answer = recent[0]
         recent[0] = [question, excerpt(answer, 180)]
+        if cost(data) > budget:
+            recent[0] = [excerpt(question, 180), recent[0][1]]
+        # Discard the last reference only if doing so preserves all the
+        # evidence. Otherwise keep it with the partial result.
+        if cost(data) > budget >= cost(data) - cost(recent) + 2:
+            recent.clear()
     size = cost(data)
+    if size > budget and not trim_evidence:
+        return None
     if size > budget:
         sizes = {k: cost(v["rows"]) for k, v in evidence.items()
                  if isinstance(v, dict) and isinstance(v.get("rows"), list) and len(v["rows"]) > 1}
