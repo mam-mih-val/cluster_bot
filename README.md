@@ -445,14 +445,34 @@ name. The router receives no prior replies or records.
 Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
 sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next
-query. Exact requests can supply the first result immediately. The worker
-allows four reads for ordinary requests, six for comparisons and multi-source
+query. Exact requests can supply the first result immediately.
+
+For other read requests the first tool choice includes a structured plan.
+The local model interprets the wording in the owner's language and chooses
+a lookup, comparison, investigation or chat. It can name up to six distinct
+read sources, mark which lists need every page, specify comparison months
+and identify prerequisites. For example, “What made the latest submission
+crash?” can require looking up recent runs before reading a specific job.
+A failed prerequisite keeps the dependent tool unavailable. Each subsequent
+decision uses the actual results to choose arguments. The worker validates
+those arguments separately.
+
+The plan shares the first selection call. A newly identified investigation
+can still trigger goal and verification calls. Exact shortcuts and explicit
+coverage rules remain in effect. Only tools already available for this
+message can appear in a plan. It cannot grant Gmail access, change the
+specialist, propose a draft or authorize a write. Recognition quality
+depends on the local model. The worker can still handle older decisions
+without a plan using the existing coverage checks.
+
+The worker allows four reads for ordinary requests, six for comparisons and multi-source
 checks, and ten for investigations such as diagnosing a failure. Initial
 reads and extra pages count against these budgets. During read-only review,
 a new required month with more months outstanding or a validated next page
 in an exhaustive listing can extend the budget one read at a time up to 12.
-An error or a request for missing inputs does not satisfy a required check. For monthly comparisons
-using English month names or YYYY-MM, Lorry tracks the periods reported
+An error or a request for missing inputs does not satisfy a required check. For monthly comparisons,
+Lorry tracks periods from the plan and explicit English month names or
+YYYY-MM dates. It compares them against periods reported
 by structured tools and keeps missing months outstanding. It can return
 one invalid read decision for correction. If a tool was selected with
 invalid arguments, the retry shows only that tool's fields and allows
@@ -788,7 +808,10 @@ The model cannot save notes.
 
 A supervised lookup can use up to two relevant earlier investigations and
 four notes to plan fresh checks. Search uses a temporary SQLite FTS5 index
-with a word-matching fallback. Answers can use notes for preferences.
+with English stemming and a word-matching fallback. Recall favors the newest
+episode for an identical request. It skips hints naming a different explicit
+job ID for Austin or a different ISO month for Jane and Lorry. Answers can
+use notes for preferences.
 The verifier gets no archive entries. Historical matches cannot satisfy a
 required read. The worker drops saved hints before removing current evidence
 to fit the context window. Joint consultations, pre-authorized actions,

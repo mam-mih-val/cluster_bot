@@ -151,6 +151,24 @@ class AgentRequests(unittest.TestCase):
         self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list],
                          ["goal", "select", "verify", "answer"])
 
+    def test_indirect_queue_request_routes_and_expands_without_a_phrase_match(self):
+        worker.cluster_read.side_effect = [
+            "\n".join(f"{i}|PENDING|0:00|cpu|Priority" for i in range(100, 111)),
+            "110|PENDING|0:00|cpu|Priority"]
+        self.model.side_effect = [
+            '{"agent":"Austin"}',
+            '{"tool":"jobs","scope":{"intent":"lookup","months":[],"steps":'
+            '[{"source":"jobs","after":"none","all_pages":true}]},"final_read":true}',
+            '{"goals":["Read the whole queue"]}',
+            '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
+            "100 through 110 are pending."]
+        reply = self.process("Walk me through everything waiting to run from top to bottom.")["reply"]
+        self.assertIn("110", reply)
+        self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
+        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
+                         ["route", "select", "goal", "verify", "answer"])
+        self.chat.assert_not_called()
+
     def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):
         self.record_run()
         with closing(production.chain_db()) as db, db:

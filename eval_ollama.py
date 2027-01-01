@@ -98,6 +98,8 @@ def evaluate(collect=None):
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if calls is not None:
                 checks["calls"] = trace["calls"] == calls
+            if case in ("queue_indirect", "queue_ru"):
+                checks["pagination"] = names.count("jobs") == 2
             if case == "joint":
                 checks["synthesis"] = any(stage == "team" for stage, _ in trace.get("stages", [])) and not (
                     "\n\nJane · " in answer or "\n\nAustin · " in answer)
@@ -159,6 +161,18 @@ def evaluate(collect=None):
                                 "FATAL job 789 disk quota exceeded\n" + "cleanup\n" * 1200)
         check("middle_log", "Austin, investigate why job 789 failed. Identify the specific error.",
               booked, ["job"], ["quota"])
+        # Both endpoints of a multi-page queue must be found under unfamiliar wording.
+        def queue(key, job_id=None, *, page=1):
+            if key != "jobs":
+                return reasoning.Unavailable("No other cluster records in this fixture.")
+            return "\n".join(f"{i}|PENDING|0|cpu|Priority" for i in range(8101 + (page-1)*10, 8112))
+
+        cluster.side_effect = queue
+        for case, prompt in (
+            ("queue_indirect", "Austin, walk me through my Slurm queue from top to bottom, with each ID."),
+            ("queue_ru", "Austin, перечисли задания в очереди Slurm от первого до последнего с номерами."),
+        ):
+            check(case, prompt, booked, ["jobs"], [r"\b8101\b", r"\b8111\b"])
         if collect is None:
             print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
         return all(results)

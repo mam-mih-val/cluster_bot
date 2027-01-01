@@ -135,7 +135,7 @@ def _rank(rows, query):
     by_id = {row[0]: row for row in rows}
     with closing(sqlite3.connect(":memory:")) as index:
         try:
-            index.execute("CREATE VIRTUAL TABLE docs USING fts5(body)")
+            index.execute("CREATE VIRTUAL TABLE docs USING fts5(body, tokenize='porter unicode61')")
         except sqlite3.OperationalError:
             def score(row):
                 return len(set(re.findall(r"[^\W_]+", row[2].casefold())).intersection(terms))
@@ -151,6 +151,33 @@ STOP_WORDS = set("the this that what when why how was are for and you did does w
                  "почему как что это для уже".split())
 
 
+def relevant_history(role, query, rows):
+    """Avoid cross-job and cross-period hints even if generic words rank highly."""
+    def anchors(text):
+        if role == "Austin":
+            return set(evidence.JOB.findall(text))
+        return set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", text))
+
+    requested = anchors(query)
+    seen = set()
+    candidates = []
+    # Entries arrive newest first. Deduplicate before ranking so a stale
+    # answer cannot win just because it repeats more of the query.
+    for row in rows:
+        if row[1] != "preference":
+            targets = anchors(row[2])
+            if requested and targets and requested.isdisjoint(targets):
+                continue
+            if row[1] == "investigation":
+                # Only the latest matching investigation for a repeated request.
+                request = row[2].partition(" · ")[0].casefold()
+                if request in seen:
+                    continue
+                seen.add(request)
+        candidates.append(row)
+    return _rank(candidates, query)
+
+
 def recall(path, role, query):
     if role not in ROLES or not path.is_file():
         return {}
@@ -159,7 +186,7 @@ def recall(path, role, query):
             return {}
         rows = _entries(db, role, time.time())
     notes = [r for r in rows if r[1] == "preference"]
-    ranked = _rank(rows, query)
+    ranked = relevant_history(role, query, rows)
     preferred = [r for r in ranked if r[1] != "investigation"]
     result = {}
     if preferred or notes:

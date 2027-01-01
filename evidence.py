@@ -71,6 +71,8 @@ def checkpoint(turn, status, answer):
     prior = turn.context.get("investigation", {})
     result = snapshot(turn, status)
     result["answer_checked"] = bool(answer and turn.checked_answer == answer)
+    if "read_scope" in turn.context:
+        result["read_scope"] = turn.context["read_scope"]
     result["request"] = prior.get("request", turn.question[:1200])
     result["required_sources"] = {goal: sorted(keys) for goal, keys in turn.requirements.items()
                                   if goal != "fresh evidence"}
