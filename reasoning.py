@@ -457,7 +457,30 @@ def scope_schema(sources):
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
 
 
-def parse_scope(scope, sources, parameters):
+@dataclass(frozen=True)
+class ReadStep:
+    source: str
+    after: str
+    all_pages: bool
+
+
+@dataclass(frozen=True)
+class ReadPlan:
+    """A checked interpretation from either the selector or the specialist lead."""
+    intent: str
+    steps: tuple[ReadStep, ...]
+    months: tuple[str, ...]
+
+    @property
+    def dependencies(self):
+        return {step.source: step.after for step in self.steps}
+
+    def as_dict(self):
+        return dict(intent=self.intent, months=list(self.months),
+                    steps=[dict(source=s.source, after=s.after, all_pages=s.all_pages) for s in self.steps])
+
+
+def parse_scope(scope, sources, parameters) -> ReadPlan:
     """Validate the complete graph before changing requirements or running any reads."""
     if (not isinstance(scope, dict) or scope.keys() != {"intent", "steps", "months"}
             or scope["intent"] not in ("lookup", "investigate", "compare", "count", "chat")
@@ -469,19 +492,17 @@ def parse_scope(scope, sources, parameters):
             or months and (scope["intent"] != "compare" or len(set(months)) < 2 or len(set(months)) != len(months)
                            or not any("month" in p for p in parameters.values()))):
         raise InvalidDecision("Use distinct YYYY-MM months for a monthly comparison or [].")
-    dependencies, exhaustive = {}, set()
+    steps = {}
     for step in scope["steps"]:
         if (not isinstance(step, dict) or step.keys() != {"source", "after", "all_pages"}
-                or step["source"] not in sources or step["source"] in dependencies
-                or step["after"] not in ["none", *dependencies] or type(step["all_pages"]) is not bool):
+                or not isinstance(step["source"], str) or step["source"] not in sources or step["source"] in steps
+                or step["after"] not in ["none", *steps] or type(step["all_pages"]) is not bool):
             raise InvalidDecision("Use each listed read once. Dependencies must precede their dependents.")
         name = step["source"]
-        dependencies[name] = step["after"]
-        if step["all_pages"]:
-            if "page" not in parameters.get(name, {}):
-                raise InvalidDecision("Only paginated reads can request all pages.")
-            exhaustive.add(name)
-    return dependencies, exhaustive
+        if step["all_pages"] and "page" not in parameters.get(name, {}):
+            raise InvalidDecision("Only paginated reads can request all pages.")
+        steps[name] = ReadStep(**step)
+    return ReadPlan(scope["intent"], tuple(steps.values()), tuple(months))
 
 
 @dataclass
@@ -499,6 +520,7 @@ class Turn:
     actions: dict[str, tuple[str, Callable]] = field(default_factory=dict)
     receipt: str = ""
     parameters: dict = field(default_factory=dict)
+    restricted_tools: set = field(default_factory=set)
     requirements: dict[str, set[str]] = field(default_factory=dict)
     stops: set = field(default_factory=set)
     successful: set = field(default_factory=set)
@@ -560,6 +582,7 @@ class Turn:
         allowed = [v for v in values if "enum" not in spec or v in spec["enum"]]
         if not allowed:
             raise ValueError("Empty field restriction")
+        self.restricted_tools.add(tool)
         self.parameters[tool][field] = dict(spec, enum=allowed, required=required or spec.get("required", False))
 
     def comparison_groups(self):
@@ -612,11 +635,11 @@ class Turn:
                     labels.add(label)
         return groups
 
-    def require_comparisons(self, scope):
+    def require_comparisons(self, plan):
         if not self.department or self.supervisor_role != "Lorry":
             return
         original = self.context.get("investigation", {}).get("request", self.question)
-        if scope["intent"] != "compare" and not COMPARISON.search(original):
+        if plan.intent != "compare" and not COMPARISON.search(original):
             return
         currencies = comparison_currencies(original, self.context.get("available_currencies", []))
         months = self.required_months | comparison_months(original, include_single=True)
@@ -670,6 +693,8 @@ class Turn:
         if not self.resolved_read:
             if "group_by" in filters:
                 self.requirements["aggregate"] = {"aggregate"}
+            elif filters.get("merchants") or filters.get("year"):
+                self.requirements["filtered spending"] = {"aggregate", "transactions"}
             for merchant in filters.get("merchants", []):
                 self.merchant_reads.setdefault(merchant, set())
             if len(self.merchant_reads) > 1:
@@ -696,25 +721,24 @@ class Turn:
 
     def check_scope(self, scope, sources, key):
         """Check the proposed graph without committing it before argument validation."""
-        dependencies, exhaustive = parse_scope(scope, sources, self.parameters)
-        intent = scope["intent"]
+        plan = parse_scope(scope, sources, self.parameters)
+        dependencies = plan.dependencies
+        intent = plan.intent
         if key in self.stops or key in ("clarify", "chat"):
-            if dependencies or scope["months"] or (key == "chat") != (intent == "chat"):
+            if dependencies or plan.months or (key == "chat") != (intent == "chat"):
                 raise InvalidDecision("A clarification, chat or proposal cannot schedule reads.")
-            return dependencies, exhaustive
+            return plan
         if intent == "count":
             if any(name not in records.SOURCES or "page" not in self.parameters.get(name, {})
                    for name in dependencies):
                 raise InvalidDecision("Count only paginated tasks, calendar events or jobs.")
-            exhaustive.update(dependencies)
         if intent == "chat" or key != "finish" and key not in dependencies:
             raise InvalidDecision("Include the selected read in the scope.")
-        filters = self.context.get("constraints", {})
-        if not self.resolved_read:
-            if "group_by" in filters and "aggregate" not in dependencies:
-                raise InvalidDecision("Use aggregate for the requested series.")
-            if filters.get("merchants") and not {"aggregate", "transactions"}.intersection(dependencies):
-                raise InvalidDecision("Include a read with the requested merchant filter.")
+        # A model may decide how to satisfy an owner requirement, but cannot
+        # omit a source or substitute a tool unable to preserve its filters.
+        for goal, allowed in self.requirements.items():
+            if allowed and not allowed.intersection(dependencies) and not allowed.intersection(self.successful):
+                raise InvalidDecision(f"Include the required read for {goal}.")
         for name, parent in dependencies.items():
             if parent != "none" and name in self.attempted and parent not in self.successful:
                 raise InvalidDecision("A completed lookup cannot depend on a future read.")
@@ -722,30 +746,31 @@ class Turn:
             raise InvalidDecision("Include the evidence sources used for this answer.")
         if key in dependencies and dependencies[key] not in {"none", *self.successful}:
             raise InvalidDecision("Read the prerequisite first.")
-        return dependencies, exhaustive
+        return plan
 
     def apply_scope(self, scope, sources, key, *, checked=None):
-        dependencies, exhaustive = checked or self.check_scope(scope, sources, key)
+        plan = checked or self.check_scope(scope, sources, key)
         if key in self.stops or key in ("clarify", "chat"):
             return
-        intent = scope["intent"]
-        self.dependencies = dependencies
+        intent = plan.intent
+        self.dependencies = dependencies = plan.dependencies
+        exhaustive = {s.source for s in plan.steps if s.all_pages or intent == "count"}
         if self.department:
             goals = self.supervisor.goals if self.supervisor else None
             counts = records.count_tools(self.question, goals)
             exhaustive.update(name for name in counts if name in dependencies and
                               "page" in self.parameters.get(name, {}))
         self.exhaustive_tools = exhaustive
-        self.context["read_scope"] = scope
+        self.context["read_scope"] = plan.as_dict()
         for name in dependencies:
             self.requirements.setdefault(name, {name})
         if intent == "compare":
-            self.required_months.update(scope["months"])
+            self.required_months.update(plan.months)
             if any("month" in p for p in self.parameters.values()):
                 self.required_months.update(comparison_months(self.question))
         if intent in ("investigate", "compare") or len(dependencies) > 1 or exhaustive or "aggregate" in dependencies:
             self.enable_review(10 if intent == "investigate" or len(self.required_months) > 6 else 6)
-        self.require_comparisons(scope)
+        self.require_comparisons(plan)
         # A shortcut may have loaded page one before the model interpreted the scope.
         for label, value in self.observations.items():
             name, _, raw = label.partition(" ")
@@ -1228,6 +1253,11 @@ class Turn:
         if not self.ready(key):
             raise InvalidDecision("Read the prerequisite first.")
         args = args or {}
+        # Recheck the same contract at dispatch, including preloads, retries
+        # and assistant follow-ups that bypass the model argument binder.
+        if key in self.restricted_tools:
+            validate(args, self.parameters[key])
+            validate_dates(key, args)
         label = self.label(key, args)
         if len(self.observations) >= self.limit:
             raise InvalidDecision("Read limit reached. Report remaining uncertainty.")

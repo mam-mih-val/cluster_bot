@@ -553,12 +553,7 @@ def route_voice(prompt, *, request=None):
             reads = [routing.read(None, routing.phrase(clause)) for clause in clauses]
             if all(reads) and len({item[0] for item in reads}) == 1:
                 return reads[0][0], prompt
-        if re.search(r"\b(slurm|sbatch|squeue|cluster jobs?|job array|flo_env)\b", phrase):
-            voice = "Austin"
-        elif re.search(r"\b(?:my (?:calendar|inbox|agenda|tasks|meetings)|am i free|my deadlines)\b", phrase):
-            voice = "Jane"
-        elif re.search(r"\b(?:my (?:budget|spending|bank accounts)|did i spend|have i spent)\b", phrase):
-            voice = "Lorry"
+    # Leave unrecognized natural language intact for choose_agent.
     return voice, prompt
 
 
@@ -587,9 +582,7 @@ def _austin_route(request):
     if job := re.fullmatch(rf"why (?:did|is|was) (?:my )?(?:slurm )?job #?({JOB_ID}) "
                            r"(?:fail|failed|stuck|pending|time out|cancelled|canceled)", phrase):
         return "Austin", "/job " + job[1]
-    if request.flo or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
-                                       and re.search(r"\b(status|done|progress|finished)\b", phrase)
-                                       and not routing.NEGATIVE.search(phrase)):
+    if request.flo:
         if len(request.parts) == 1:
             return "Austin", "/flo status"
         return "Austin", prompt
@@ -632,8 +625,7 @@ def _jane_route(request):
                     r" (?:for )?(today|tomorrow|this week)", phrase):
         return "Jane", "/agenda " + phrase.split()[-1]
     search = request.jane.search
-    if search and (voice == "Jane" or search.sender or routing.RU_MAIL_PATTERN.search(phrase)
-                   or phrase.startswith(("any ", "did i miss ", "check ", "find ", "show ", "search "))):
+    if search and (voice == "Jane" or search.sender or search.topic or routing.RU_MAIL_PATTERN.search(phrase)):
         return "Jane", "/mail " + prompt
 
 
@@ -1231,9 +1223,13 @@ def austin_tools(turn, targets, reference, request=None):
         reference["job"] = job_id
         return cluster_read("job", job_id)
 
+    target = targets.get("flo_status")
+    if not isinstance(target, routing.FloRead):
+        target = routing.flo_reference(routing.phrase(turn.question if target is None else target))
+
     def read(key, cmd):
         if cmd == "/flo status":
-            return flo_status(targets.get(key, turn.question), reference)
+            return flo_status(target, reference)
         if cmd == "/projects":
             return production.handle(cmd, HOST, [*ssh_args(), HOST])[0]
         if cmd in SHORTCUTS:
@@ -1268,7 +1264,7 @@ def austin_tools(turn, targets, reference, request=None):
         return
 
     # An explicit historical target must not compete with an unrelated active run.
-    if "flo_status" not in targets or not routing.flo_targets(targets["flo_status"]):
+    if "flo_status" not in targets or not (target.targets or target.candidates or target.ambiguous):
         turn.context["current_flo"] = production.austin_context()
     turn.register("job", "Read a specific owner Slurm job or array task by job_id",
                   detail, job_id={"type": "string", "pattern": JOB_ID, "required": True})
@@ -1488,7 +1484,7 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
             if request.phrase in DIAGNOSIS_FOLLOWUP and "flo" in prior:
                 targets["flo_status"] = "/".join(prior["flo"])
             else:
-                targets["flo_status"] = request.flo or text
+                targets["flo_status"] = request.flo or routing.FloRead()
     elif 1 < len(parts) <= 3:
         for part in parts:
             clause = intake.Request(voice, part)
@@ -1516,7 +1512,8 @@ def prepare_turn(voice, text, routed, job_id, reference, resources, *, addressed
         con.execute("PRAGMA query_only=ON")
         if voice == "Jane":
             jane_tools(turn, con, job_id, reference, request)
-            if mail_hint and "mail_review" in turn.tools:
+            # Mixed requests need a validated plan before opening Gmail.
+            if mail_hint and "mail_review" in turn.tools and (not turn.department or len(turn.requirements) == 1):
                 turn.initial.append("mail_review")
         else:
             lorry_tools(turn, con, job_id, reference, request)

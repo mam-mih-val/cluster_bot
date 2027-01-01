@@ -461,6 +461,20 @@ from Sam about invoices”, Jane applies the sender, unread and topic
 filters in Gmail before reading messages. If a sender restriction is
 ambiguous, she asks for clarification.
 
+A short list of exact commands and read shortcuts works without model
+routing. For other requests, the worker validates the local model’s
+structured selection or investigation plan as a `ReadPlan` before using
+it. The plan can choose only available tools and must cover required
+sources. The worker checks restricted arguments again before each read,
+including follow-ups from assistants.
+
+With delegation enabled, Jane plans a combined calendar and mail check
+before opening Gmail. Each source keeps its own filters. A reminder to
+check your inbox gives Jane no permission to open it. For Austin, a
+project/run pair or a run identifier can appear on either side of “FLO”.
+If a bare name cannot be matched to one saved run, specify the project
+and run with `/flo PROJECT RUN status`.
+
 Austin, Jane and Lorry share the decision loop in `reasoning.py`. The model
 sees its own recent exchanges, available tools, checked sources and outstanding
 work. It can choose several checks, inspect one result, then refine the next

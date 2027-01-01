@@ -831,6 +831,16 @@ MONTH_NUMBER = {name.casefold(): n for n in range(1, 13) for name in (month_name
 CURRENCY_CODES = frozenset("rub usd eur gbp cad aud jpy cny chf inr kzt gel aed".split())
 
 
+def period_text(text):
+    """Normalize date references for read and draft parsing only."""
+    words = text.casefold().split()
+    # The English modal introduces a question. Keep an actual month in the
+    # same request ("May I check my budget for May?").
+    if len(words) > 1 and words[0] == "may" and words[1] in {"i", "we", "you"}:
+        words = words[2:]
+    return " ".join(words)
+
+
 @dataclass(frozen=True)
 class Spending:
     """A complete, literal read. Unconsumed words go back to the specialist."""
@@ -852,14 +862,30 @@ class Spending:
             return self.month or None, self.currency or None, next(iter(self.merchants), None)
 
 
+# The same grouping field applies to exact and model-interpreted requests.
+INTERVAL = re.compile(r"\b(?:(?:each|every|per|by) (week|month|year)|(week|month|year)ly)\b")
+
+
+def intervals(text):
+    # Quoted merchant names are literal values, never grouping instructions.
+    for match in INTERVAL.finditer(routing.unquoted(text)):
+        yield match[1] or match[2], match.span()
+
+
 def parse_spending(text):
     """Recognize exact totals and series using the same suffix grammar."""
     q = routing.phrase(text).removeprefix("check ")
     category, merchants = "", ()
+    group = ""
+    # A grouping is independent of its position relative to the date.
+    units = list(intervals(q))
+    if len(units) == 1 and "average" not in q:
+        group, (start, end) = units[0]
+        q = " ".join((q[:start] + q[end:]).split())
     for stem in ("show me my spending", "show my spending", "how much did i spend",
                  "how much have i spent", "how much do i spend", "what did i spend",
                  "what have i spent", "how did i do"):
-        if q.startswith(stem + " "):
+        if q.startswith(stem + " ") or group and q == stem:
             words = q[len(stem):].split()
             break
     else:
@@ -870,7 +896,7 @@ def parse_spending(text):
             return None
         category, words = match[1], (match[2] or "").split()
 
-    currency = month = year = group = ""
+    currency = month = year = ""
     # Consume complete fields from the right. A three-letter merchant word
     # alone never establishes a currency. Quoted names are a single value.
     while words:
@@ -890,11 +916,6 @@ def parse_spending(text):
                 year = words.pop()
             else:
                 break
-        elif (not group and len(words) >= 2 and words[-2] in {"each", "every", "per", "by"}
-              and words[-1] in {"week", "month", "year"}):
-            group = words[-1]
-            del words[-2:]
-            continue
         else:
             break
         if words and words[-1] in {"in", "for", "during"}:

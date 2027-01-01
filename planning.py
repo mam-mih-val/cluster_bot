@@ -102,7 +102,7 @@ def month_request(text, today=None, *, literal=...):
     """Bind unambiguous month, money and category slots for reads and drafts only."""
     # Keep the literal write grammar separate. In particular, normalizing a
     # conversational prefix must never turn the resulting text into a write.
-    q = " ".join(text.casefold().replace("’", "'").split()).strip(" .!?")
+    q = lorry.period_text(text.replace("’", "'")).strip(" .!?")
     tokens = q.replace(",", " ").split()
     if not {"budget", "plan", "allocate", "reserve"}.intersection(tokens):
         return None
@@ -111,7 +111,7 @@ def month_request(text, today=None, *, literal=...):
     if literal and literal.action in ("set", "remove"):
         return None
     today = today or date.today()
-    names = {label.lower(): n for n in range(1, 13) for label in (month_name[n], month_abbr[n])}
+    names = lorry.MONTH_NUMBER
     periods = []
     words = q.replace("public transport", "public_transport").split()
     rest = []

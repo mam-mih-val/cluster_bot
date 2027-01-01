@@ -2359,7 +2359,23 @@ def flo_status(text, reference, host, auth, ssh_args):
     row = focused_run()
     if not row:
         return "No automation recorded on this worker. For a standalone job use /jobs ID."
-    targets = routing.flo_targets(text)
+    request = text if isinstance(text, routing.FloRead) else routing.flo_reference(routing.phrase(text))
+    if request.ambiguous:
+        return "Which project and run? Use /flo PROJECT RUN status."
+    targets = request.targets
+    if request.candidates:
+        # A bare name must occur in the owner's message and identify a saved
+        # run. Unrecognized prose or multiple matches cannot select focus.
+        words = tuple(dict.fromkeys(request.candidates))
+        if len(words) > 64:
+            return "Which project and run? Use /flo PROJECT RUN status."
+        with closing(chain_db()) as con:
+            placeholders = ",".join("?" for _ in words)
+            matches = con.execute(f"SELECT DISTINCT lower(run) FROM chains WHERE lower(run) IN ({placeholders}) LIMIT 2",
+                                  words).fetchall()
+        if len(matches) != 1:
+            return "Which project and run? Use /flo PROJECT RUN status."
+        targets = (matches[0][0],)
     if targets:
         if len(targets) > 2:
             return "Which project and run? Use /flo PROJECT RUN status."

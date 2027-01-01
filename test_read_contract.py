@@ -1,12 +1,15 @@
 """Exercise the owner-facing route with synthetic records and adversarial model responses."""
 from contextlib import ExitStack, closing
+from datetime import datetime
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import intake
 import lorry
+import reasoning
 import personal
 import production
 import routing
@@ -160,7 +163,10 @@ class ReadContract(unittest.TestCase):
 
     def test_email_delivery_is_not_a_mailbox_read(self):
         for text in ("check my tasks and email me the list", "check my calendar, then email me a summary",
-                     "check my tasks and please email the results"):
+                     "check my tasks and please email the results",
+                     "check my tasks and leave my inbox alone",
+                     "check my tasks and remind me to check my inbox",
+                     'check my tasks titled "review and check my inbox"'):
             with self.subTest(text=text), patch.object(secretary, "recent") as search:
                 self.request("Jane, " + text, "", "")
                 search.assert_not_called()
@@ -174,6 +180,10 @@ class ReadContract(unittest.TestCase):
                 self.assertEqual(self.model.call_args.kwargs["stage"], "final")
                 self.assertIn('from:"Sam"', search.call_args.args[0])
                 self.assertFalse(routing.mail_allowed(f"Don't {verb.lower()} my emails from Sam."))
+        for text in ("find messages in Gmail from Sam", "find messages from Sam in my Gmail"):
+            with self.subTest(text=text), patch.object(secretary, "recent", return_value=[]) as search:
+                self.request("Jane, " + text, "", "")
+                search.assert_called_once_with(secretary.INCOMING + ' from:"Sam"')
         for suffix in (" from Sam about invoices", " from Sam today", " today from Sam",
                        " from Sam since Monday", " from about invoices"):
             with self.subTest(suffix=suffix), patch.object(secretary, "recent", return_value=[]) as search, \
@@ -188,3 +198,58 @@ class ReadContract(unittest.TestCase):
                 self.assertIn('from:"Sam"', query)
                 self.assertIn("is:unread", query)
                 self.assertIn("after:" if "today" in suffix else '"invoices"', query)
+
+    def test_mixed_sources_need_a_complete_plan_and_keep_separate_filters(self):
+        requests = ("check my calendar for 2030-01-01 and check my emails from Sam",
+                    "check my emails from Sam and my calendar for 2030-01-01")
+        for text in requests:
+            with self.subTest(text=text), ExitStack() as stack:
+                turn = worker.prepare_turn("Jane", text, "/mail " + text, 1, {}, stack, addressed=True)
+                self.assertNotIn("today", turn.tools)
+                self.assertFalse(turn.initial)
+                self.assertEqual(turn.parameters["calendar"]["start"]["enum"], ["2030-01-01"])
+                self.assertEqual(routing.parse_jane(text).search.sender, "Sam")
+                with self.assertRaises(reasoning.InvalidDecision):
+                    turn.check_scope(json.loads(plan("Only email", "mail_review"))["scope"], list(turn.tools), "finish")
+                with self.assertRaises(reasoning.InvalidArguments):
+                    turn.read("calendar", {"start": "2030-02-02"})
+                self.assertFalse(turn.attempted)
+        with patch.object(secretary, "recent", return_value=[]) as mail, \
+                patch.object(secretary, "meetings", return_value=[]) as events:
+            reply = self.request("Jane, " + requests[1], plan("Check both", "mail_review", "calendar"),
+                                 '{"tool":"mail_review"}',
+                                 '{"tool":"calendar","arguments":{"start":"2030-01-01"},"final_read":true}',
+                                 finding(), finding("R2"), judge("R1", "R2"), "No matches.", ruling("R1", "R2"))
+            self.assertIn("No matches.", reply)
+            mail.assert_called_once_with(secretary.INCOMING + ' from:"Sam"')
+            start = datetime.fromtimestamp(events.call_args.args[0], secretary.zone())
+            self.assertEqual(start.date().isoformat(), "2030-01-01")
+            self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+
+    def test_run_name_is_independent_of_word_order_and_modifiers(self):
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('demo','run99','{}','complete','finished')")
+            db.execute("INSERT INTO chains VALUES('demo','foreground','{}','failed','unrelated')")
+        for text in ("is FLO run99 still running?", "is run99 running on FLO?"):
+            self.assertIn("demo/run99", self.request("Austin, " + text))
+        self.assertIn("Which project", self.request("Austin, is FLO run99 or run100 running?"))
+
+    def test_spending_period_survives_model_interpretation(self):
+        for text in ("How much did I spend on gas monthly in 2023?",
+                     "Could you break down gas spending by month during 2023, roughly?",
+                     "May I see my spending by month in 2023?"):
+            with self.subTest(text=text), ExitStack() as stack:
+                req = intake.Request("Lorry", text)
+                self.assertEqual(req.filters["year"], "2023")
+                turn = worker.prepare_turn("Lorry", text, text, 1, {}, stack, addressed=True, request=req)
+                with self.assertRaises(reasoning.InvalidArguments):
+                    turn.read("aggregate", dict(group_by="month", category="gas"))
+                self.assertFalse(turn.attempted)
+                self.assertEqual(turn.parameters["aggregate"]["end"]["enum"], ["2023-12-31"])
+        reply = self.request("Lorry, May I see my spending by month in 2022?", lookup("aggregate"),
+                             json.dumps(dict(group_by="month", category="all", start="2022-01-01", end="2022-12-31")),
+                             '{"goals":["Totals"]}', finding(), judge(), "Recorded totals.", ruling())
+        self.assertIn("2022-02 · 29.00 RUB", reply)
+        self.assertNotIn("year", intake.Request("Lorry", "Find charges for 1500 RUB").filters)
+        store = intake.Request("Lorry", 'What did I spend at "Monthly Market" each month?')
+        self.assertEqual(store.filters["merchants"], ("monthly market",))

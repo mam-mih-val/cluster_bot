@@ -6,10 +6,10 @@ import re
 import capabilities
 from evidence import MONTH_NAMES, NAMED_MONTH
 import lorry
+import routing
 
 
 CATEGORY = re.compile(r"\b(?:" + "|".join(sorted(lorry.CATEGORIES | lorry.CATEGORY_ALIASES.keys(), key=len, reverse=True)) + r")\b")
-INTERVAL = re.compile(r"\b(?:(?:each|every|per|by) (week|month|year)|(?:(week|month|year)ly))\b")
 MERCHANT = re.compile(r'\bat (?:"([^"]+)"|([\w.&+-]+)(?= (?:each|every|per|by|and at|in|for|last|this)\b|[?!.,]*$))', re.I)
 
 
@@ -19,6 +19,7 @@ def categories(text):
 
 def comparison_months(question, *, include_single=False):
     """Explicit monthly comparisons only. Keep the year when specified."""
+    question = lorry.period_text(routing.unquoted(question))
     periods = set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", question))
     for name, year in NAMED_MONTH.findall(question.casefold()):
         periods.add((year or "*") + f"-{MONTH_NAMES[name.casefold()]:02d}")
@@ -27,6 +28,22 @@ def comparison_months(question, *, include_single=False):
         year = years.pop()
         periods = {m.replace("*", year) for m in periods}
     return periods if include_single or len(periods) > 1 else set()
+
+
+def spending_year(text):
+    """Recognize a standalone reporting year, excluding ranges and monetary amounts."""
+    words = [word.strip(",.?!") for word in routing.unquoted(text).split()]
+    if set(words).intersection({"since", "until", "after", "before", "from", "through", "between"}):
+        return None
+    positions = [i for i, word in enumerate(words) if re.fullmatch(r"[12]\d{3}", word)]
+    if len(positions) != 1:
+        return None
+    i = positions[0]
+    if not i or words[i-1] not in {"in", "during", "for"}:
+        return None
+    if words[i-1] == "for" and i+1 < len(words) and words[i+1] in lorry.CURRENCY_CODES:
+        return None
+    return words[i]
 
 
 def constraints(question, purchase=None):
@@ -46,10 +63,12 @@ def constraints(question, purchase=None):
             r"\b(?:since|until|after|before|from|through)\b|\d{4}-\d\d-\d\d", q):
         result["month"] = next(iter(months))
     if re.search(r"\b(?:spend|spent|spending|costs?|expenses?|charges?)\b", q):
+        if not months and (year := spending_year(q)):
+            result["year"] = year
         merchants = list(dict.fromkeys(a or b for a, b in MERCHANT.findall(q)))
         if merchants:
             result["merchants"] = merchants
-        units = {a or b for a, b in INTERVAL.findall(q)}
+        units = {unit for unit, _ in lorry.intervals(q)}
         if len(units) == 1 and "month" not in result and not re.search(r"\b(?:average|typical|budget|target|limit|plan)\b", q):
             result["group_by"] = units.pop()
     return result

@@ -40,7 +40,7 @@ class Request:
 
     @cached_property
     def flo(self):
-        return routing.parse_flo(self.phrase)
+        return routing.parse_flo(self.phrase, addressed=self.role == "Austin")
 
     @cached_property
     def plan(self):

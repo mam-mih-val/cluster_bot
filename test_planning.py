@@ -24,6 +24,8 @@ class Planning(unittest.TestCase):
         return planning.handle(self.db, planning.parse(text), self.today)
 
     def test_month_slots_are_not_write_instructions(self):
+        self.assertIsNone(planning.month_request("May I check my budget?", self.today))
+        self.assertEqual(planning.month_request("Check my budget for May", self.today).period, "2027-05")
         for text in ("Show me the budget for January", "January budget?", "What's my plan in Jan 2027?"):
             self.assertEqual(planning.month_request(text, self.today), planning.Request("show", period="2027-01"))
         for text in ("Please allocate 45k RUB to housing in Jan", "January, reserve 45,000 RUB for housing"):
