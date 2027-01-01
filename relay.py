@@ -114,18 +114,18 @@ def statement_message(con, owner, prompt, document, count):
     # Require uppercase currency in free text so ordinary chat cannot select a ledger.
     details = r"([A-Z]{3})\s+([A-Za-z0-9_-]{1,32})"
     undo = re.fullmatch(r"/undostatement\s+" + details, prompt)
-    start = undo or re.fullmatch(r"(?i:(?:hey[, ]+)?/?lorry|/statement)[,!]?(?:\s+" + details + ")?", prompt)
+    start = undo or re.fullmatch(r"(?i:/lorry|/statement)(?:\s+" + details + ")?", prompt)
     if not document and start:
         ledger = " ".join(start.groups()) if start[1] else None
         if undo:
             ledger = "/undostatement " + ledger
         con.execute("INSERT OR REPLACE INTO statement_wait VALUES(?,?,NULL,?)", (owner, ledger, now+600))
         if undo:
-            return (f"Lorry · Send the exact original file for {undo[1]} {undo[2]} without a caption "
+            return (f"Send the exact original file for {undo[1]} {undo[2]} without a caption "
                     "within 10 minutes. I’ll preview the removal first. /cancel to stop."), "", None
         hint = (f"I’ll use {ledger} for this file only." if ledger else
                 "I’ll check for an account match and ask where to import it.")
-        return ("Lorry · Books open. Send one PDF or Excel (.xlsx) without a caption within 10 minutes. "
+        return ("Books open. Send one PDF or Excel (.xlsx) without a caption within 10 minutes. "
                 + hint + " /cancel to stop."), "", None
 
     if document:
@@ -135,17 +135,17 @@ def statement_message(con, owner, prompt, document, count):
             ledger = f"{explicit[1].upper()} {explicit[2]}"
         elif waiting and not caption:
             if waiting[1]:
-                return "Lorry · Finish the previous import first. Reply RUB checking or /cancel.", "", None
+                return "Finish the previous import first. Reply RUB checking or /cancel.", "", None
             ledger = waiting[0]
         else:
-            return "Lorry · Send Lorry first, then attach the file without a caption.", "", None
+            return "Send /lorry first, then attach the file without a caption.", "", None
         file_id = document.get("file_id")
         if (not file_id or not document.get("file_name", "").lower().endswith((".xlsx", ".pdf"))
                 or document.get("file_size", 0) > 5242880):
-            return "Lorry · Attach an .xlsx or .pdf up to 5 MiB.", "", None
+            return "Attach an .xlsx or .pdf up to 5 MiB.", "", None
         if not ledger:
             if count >= 25:
-                return "Lorry · Queue full. Try again shortly.", "", None
+                return "Queue full. Try again shortly.", "", None
             con.execute("UPDATE statement_wait SET file=?,expires=? WHERE owner=?", (file_id, now+600, owner))
             return None, "/statement", file_id
     elif waiting and waiting[1] and not prompt.startswith("/"):
@@ -158,12 +158,12 @@ def statement_message(con, owner, prompt, document, count):
         words = prompt.split()[1:] if choice == "new" else prompt.split()
         ledger = words[0] + " " + "-".join(words[1:])
         if not re.fullmatch(details, ledger):
-            return "Lorry · Reply RUB checking for an existing account or new RUB savings. Or /cancel.", "", None
+            return "Reply RUB checking for an existing account or new RUB savings. Or /cancel.", "", None
         ledger, file_id = ledger + " " + choice, waiting[1]
     else:
         return None
     if count >= 25:
-        return "Lorry · Queue full. Try again shortly.", "", None
+        return "Queue full. Try again shortly.", "", None
     con.execute("DELETE FROM statement_wait WHERE owner=?", (owner,))
     return None, ledger if ledger.startswith("/undostatement ") else "/statement " + ledger, file_id
 
@@ -183,14 +183,14 @@ HELP_TOPICS = {
 
 /status · worker and pending requests
 /cancel · clear pending requests""",
-    "luv": """Luv · I coordinate Austin, Jane and Lorry. Ask in plain English or use /luv QUESTION.
+    "luv": """I coordinate Austin, Jane and Lorry. Ask in plain English or use /luv QUESTION.
 I can review checks, inspect agent health and count saved memories.
 /scores [name] · owner ratings and review results
-/trace [request ID] · checks and review decisions
+/trace [request ID] · routing, checks and review decisions
 /health luv · coordinator timing in split mode
 React to an answer with 👍 good, ❤️ excellent, 👎 poor or 🤡 missed the point.
-You can also reply with /rate 👍 or /rate clear. Changes apply on the next request. Use /scores clear to erase local scores.""",
-    "austin": """Austin · Cluster
+Send one of these emoji alone to rate the latest answer, or reply with /rate 👍 or /rate clear. Changes apply on the next request. Use /scores clear to erase local scores.""",
+    "austin": """Austin’s cluster commands
 /cluster · connection and Slurm version
 /jobs · active jobs
 /jobs ID · details for a job or array task
@@ -210,7 +210,7 @@ You can also reply with /rate 👍 or /rate clear. Changes apply on the next req
 /monitor list · show watches
 /monitor stop ID|all · stop watching
 /help flo · production and merging""",
-    "flo": """Austin · Production
+    "flo": """Austin’s production commands
 /flo status · active or recent production
 /flo PROJECT RUN auto · full run
 /flo PROJECT RUN auto from SOURCE_RUN · reuse calibration
@@ -391,6 +391,36 @@ def reaction(con, owner, event, change):
                 (event, vote, owner, change["message_id"], time.time(), event))
 
 
+def rating_message(con, owner, event, msg, prompt):
+    """A reply always targets that exact message, even if it is no longer rateable."""
+    parts = prompt.split()
+    vote = prompt.replace("\ufe0f", "")
+    single = vote in routing.RATINGS
+    if not single and parts[:1] != ["/rate"]:
+        return None
+    usage = "Reply to a recent answer with /rate 👍, ❤️, 👎, 🤡 or clear."
+    if not single:
+        if len(parts) != 2 or (vote := parts[1].replace("\ufe0f", "")) not in (*routing.RATINGS, "clear"):
+            return usage
+    now = time.time()
+    if single and "reply_to_message" not in msg:
+        row = con.execute("""SELECT mid FROM ratings WHERE owner=? AND expires>? AND job<?
+                             ORDER BY expires DESC, rowid DESC LIMIT 1""", (owner, now, event)).fetchone()
+        if not row:
+            return "No recent answer to rate."
+        mid, = row
+    else:
+        mid = (msg.get("reply_to_message") or {}).get("message_id")
+        if type(mid) is not int:
+            return usage
+    row = con.execute("""UPDATE ratings SET event=?,emoji=? WHERE owner=? AND mid=? AND expires>?
+                         AND job<? AND (event IS NULL OR event<?) RETURNING job""",
+                      (event, "" if vote == "clear" else vote, owner, mid, now, event, event)).fetchone()
+    if not row:
+        return usage
+    return f"Feedback {'cleared' if vote == 'clear' else 'saved'} for request #{row[0]}."
+
+
 def ingest(update, owner):
     uid = update["update_id"]
     msg = update.get("message", {})
@@ -430,16 +460,19 @@ def ingest(update, owner):
             and msg.get("from", {}).get("id") == owner
             and (prompt or document)
         ):
-            if prompt.partition(" ")[0] != "/rate":
+            answer = None if callback or document else rating_message(con, owner, uid, msg, prompt)
+            if answer is None:
                 con.execute("INSERT OR REPLACE INTO last_request VALUES(?,?)", (owner, uid))
             count = con.execute(
                 "SELECT count(*) FROM jobs WHERE reply IS NULL"
             ).fetchone()[0]
-            answer = approval = None
-            if not callback:
+            approval = None
+            if not callback and answer is None:
                 prompt = follow_up(con, owner, msg, prompt, hints)
-            upload = None if callback else statement_message(con, owner, prompt, document, count)
-            if upload:
+            upload = None if callback or answer else statement_message(con, owner, prompt, document, count)
+            if answer:
+                prompt = ""
+            elif upload:
                 answer, prompt, attachment = upload
             elif callback or prompt.split()[0] == "/updatebot":
                 answer, approval = update_command(con, prompt, callback)
@@ -471,17 +504,6 @@ def ingest(update, owner):
             elif prompt.startswith("/memory "):
                 if count >= 25:
                     answer = "Queue full. Try later."
-            elif prompt.split()[0] == "/rate":
-                parts = prompt.split()
-                mid = msg.get("reply_to_message", {}).get("message_id")
-                vote = parts[-1].replace("\ufe0f", "")
-                answer = "Reply to a recent answer with /rate 👍, ❤️, 👎, 🤡 or clear."
-                if len(parts) == 2 and vote in (*routing.RATINGS, "clear") and type(mid) is int:
-                    changed = con.execute("""UPDATE ratings SET event=?,emoji=?
-                                             WHERE owner=? AND mid=? AND expires>?""",
-                                          (uid, "" if vote == "clear" else vote, owner, mid, time.time()))
-                    if changed.rowcount:
-                        answer = "Feedback cleared." if vote == "clear" else "Feedback saved."
             elif routing.SLASH.match(prompt) or prompt.split()[0] in personal.COMMANDS or prompt.split()[0] in {
                 "/scores",
                 "/trace",
@@ -531,6 +553,8 @@ def ingest(update, owner):
                 answer = "Unknown command. Try /help."
             elif count >= 25:
                 answer = "Queue full. Try later or use /cancel."
+            if answer:
+                answer = routing.owner_reply(answer)
             con.execute(
                 "INSERT OR IGNORE INTO jobs(id,prompt,reply,approval,attachment,chat_hint,queued) VALUES(?,?,?,?,?,?,?)",
                 (uid, prompt if answer is None else "", answer, approval, attachment, hints.get("chat"), int(time.time())),
@@ -913,7 +937,7 @@ async def document(token: str, filename: str, request: Request, job_id: int | No
             if not data.startswith(b"PK\x03\x04") or b"xl/workbook.xml" not in data:
                 raise HTTPException(400, "Invalid ledger workbook")
             mime = personal.XLSX_MIME
-        caption = "Lorry · " + filename
+        caption = routing.owner_reply(filename)
     elif log:
         try:
             if not data.decode("utf-8").strip() or b"\0" in data:
@@ -921,14 +945,14 @@ async def document(token: str, filename: str, request: Request, job_id: int | No
         except ValueError:
             raise HTTPException(400, "Invalid text log") from None
         mime = "text/plain"
-        caption = ("Austin · Slurm submission log" if filename.startswith("ornith-submit.")
-                   else "Austin · CMake build log")
+        caption = routing.owner_reply("Slurm submission log" if filename.startswith("ornith-submit.")
+                                      else "CMake build log")
     else:
         if not data.startswith(b"%PDF-") or b"%%EOF" not in data[-1024:]:
             raise HTTPException(400, "Invalid PDF")
         mime = "application/pdf"
-        caption = ("Lorry · Your monthly spending breakdown." if filename.startswith("lorry-")
-                   else "Austin · Report ready. That’s the paperwork sorted.")
+        caption = routing.owner_reply("Your monthly spending breakdown." if filename.startswith("lorry-")
+                                      else "Your report is ready.")
     async with document_lock:
         with closing(db()) as con:
             if export:

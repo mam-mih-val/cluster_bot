@@ -13,7 +13,7 @@ import production
 import relay
 import secretary
 import worker
-from test_delegation import finding, scripted, lead, plan as investigation_plan, ruling
+from test_delegation import named_routes, finding, scripted, lead, plan as investigation_plan, ruling
 
 
 FLO = "What’s the status of flo task?"
@@ -21,6 +21,7 @@ FLO = "What’s the status of flo task?"
 
 class AgentRequests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.dict(os.environ, QUEUE_DB=str(root / "relay.db"),
                                     PERSONAL_TZ="UTC", WORKER_TOKEN="probe", BOT_TOKEN="123:probe"))
@@ -161,7 +162,7 @@ class AgentRequests(unittest.TestCase):
             "\n".join(f"{i}|PENDING|0:00|cpu|Priority" for i in range(100, 111)),
             "110|PENDING|0:00|cpu|Priority"]
         self.model.side_effect = [
-            '{"agent":"Austin"}',
+            '{"source":"cluster_projects"}',
             investigation_plan("Read the whole queue", "jobs", pages=True), "{}",
             finding("R1", "R2"),
             '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
@@ -184,11 +185,12 @@ class AgentRequests(unittest.TestCase):
                 db.execute("UPDATE chains SET detail=? WHERE run='older'", (stage + " · SSH timeout",))
             self.model.reset_mock()
             self.model.side_effect = [
+                *(['{"source":"cluster_projects"}'] if stage == "calibrate" else []),
                 investigation_plan("Identify failed stage", "flo_status"), finding(),
                 '{"verdict":"complete","reason":"Stage recorded.","coverage":{"G1":["R1"]}}',
                 f"The {stage} step timed out.", ruling()]
             self.assertIn(stage, self.process(question)["reply"])
-            selector = self.model.call_args_list[1].args[1]
+            selector = self.model.call_args_list[-4].args[1]
             self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["R1"])
             self.assertNotIn("current_flo", selector["context"])
             self.assertEqual(self.model.call_args_list[-2].args[1]["support"], {"G1": ["flo_status"]})
@@ -268,13 +270,14 @@ class AgentRequests(unittest.TestCase):
             read.assert_not_called()
 
     def test_team_is_known_to_all_agents(self):
-        for name in worker.VOICES:
+        self.model.return_value = '{"source":"directory"}'
+        for name in worker.routing.ROLES:
             self.assertIn(name, self.process(f"Who is {name}?")["reply"])
             self.assertIn(name, self.process("Who are your assistants?")["reply"])
-            for agent in [None, *worker.VOICES]:
+            for agent in [None, *worker.routing.ROLES]:
                 self.assertIn(name, worker.messages("hello", [], agent)[0]["content"])
         self.assertIn("cluster", self.process("Jane, who is Austin?")["reply"])
-        self.model.assert_not_called()
+        self.assertTrue(all(c.kwargs["stage"] == "route" for c in self.model.call_args_list))
         self.chat.assert_not_called()
 
     def test_failed_selection_distinct_from_unsupported(self):

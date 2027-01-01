@@ -24,6 +24,7 @@ import zipfile
 import lorry
 import planning
 import providers
+import routing
 from lorry import RULES, fmt
 
 DB = Path.home() / ".local/share/ornith/personal.db"
@@ -1454,7 +1455,7 @@ def scan_vendors(job, con, scope, relay, ask, on_issue=None):
     def progress(status):
         try:
             return relay("/progress", {"id": job["id"], "lease": job["lease"],
-                                      "reply": "Lorry · " + status})["accepted"]
+                                      "reply": routing.owner_reply(status)})["accepted"]
         except (OSError, ValueError, KeyError, HTTPException):
             return False
     def classify(prompt, items, schema):

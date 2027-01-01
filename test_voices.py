@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import worker
+from test_delegation import named_routes
 import production
 from test_delegation import lookup, scripted
 
@@ -15,6 +16,7 @@ def decision(tool, summary=""):
 
 class IsolatedWorker(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(worker, "FILE", root / "history.json"))
         self.enterContext(patch.object(worker.personal, "DB", root / "personal.db"))
@@ -41,12 +43,12 @@ class Voices(IsolatedWorker):
             worker.process({"id":1, "lease":"x", "prompt":prompt})
             self.assertEqual(production.normalize(handle.call_args.args[0]), "/pull ncx-flo")
             result = relay.call_args.args[1]
-            self.assertEqual(result["reply"], "Austin · HEAD abc123\nApprove?")
+            self.assertEqual(result["reply"], "Luv · HEAD abc123\nApprove?")
             self.assertEqual(result["approval"], "token")
-        self.assertEqual(worker.signed("Austin", "x"*4000), "x"*4000)
+        self.assertEqual(worker.routing.owner_reply("x"*4000), "x"*4000)
 
     def test_named_chat(self):
-        for name in worker.VOICES:
+        for name in worker.routing.ROLES:
             data = {"pairs":[["private","history"]], "think":False}
             with (patch.object(worker,"load",return_value=data),
                   patch.object(worker,"save"), patch.object(worker,"generate",
@@ -59,7 +61,7 @@ class Voices(IsolatedWorker):
                 self.assertEqual(data["pairs"], [["private","history"]])
                 if name != "Austin":
                     self.assertNotIn("tools",payload)
-                self.assertEqual(relay.call_args.args[1]["reply"], name + " · Hi")
+                self.assertEqual(relay.call_args.args[1]["reply"], "Luv · Hi")
 
     def test_plain_english_preserves_the_request_for_planning(self):
         for prompt, expected in {
@@ -88,7 +90,7 @@ class Voices(IsolatedWorker):
             read.assert_called_once_with("n_jobs")
             self.assertEqual(model.call_args_list[0].args[1]["observations"], {})
             self.assertEqual(model.call_args.args[1]["observations"]["R1"], "2 running")
-            self.assertEqual(send.call_args.args[1]["reply"], "Austin · Two running.")
+            self.assertEqual(send.call_args.args[1]["reply"], "Luv · Two running.")
 
     def test_jane_agenda_scope(self):
         with (patch.dict(worker.os.environ, PERSONAL_TZ="UTC"),
@@ -141,7 +143,7 @@ class Voices(IsolatedWorker):
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Lorry, which ledgers are on file?"})
             self.assertEqual(handle.call_args.args[1], ["/accounts"])
-            self.assertEqual(send.call_args.args[1]["reply"], "Lorry · ledger accounts")
+            self.assertEqual(send.call_args.args[1]["reply"], "Luv · ledger accounts")
 
     def test_named_chat_budgets_the_actual_generation_limit(self):
         with (patch.object(worker, "AGENT_CONTEXT_SIZE", 16384),
@@ -225,9 +227,9 @@ class AgentRouting(IsolatedWorker):
                 self.assertEqual(send.call_args.args[1]["reply"], "Luv · data")
 
     def test_selector_cannot_emit_commands(self):
-        for raw in ["", "[]", '{"agent":"Jane","command":"/schedule 1"}', '{"agent":"/approve"}']:
+        for raw in ["", "[]", '{"source":"mail_calendar_tasks","command":"/schedule 1"}', '{"source":"/approve"}']:
             with patch.object(worker, "personal_model", return_value=raw):
-                self.assertIsNone(worker.choose_agent("anything due?"))
+                self.assertIsNone(worker.choose_source("anything due?")[1])
 
     def test_remerge_flo_preview(self):
         text = "merger one more time and resume from the correlation step"

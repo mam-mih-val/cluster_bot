@@ -15,7 +15,7 @@ import production
 import reasoning
 import secretary
 import worker
-from test_delegation import lead, reviewed, finding, judge, lookup, plan as investigation_plan, ruling
+from test_delegation import named_routes, lead, reviewed, finding, judge, lookup, plan as investigation_plan, ruling
 
 
 def decision(tool, summary="", **fields):
@@ -24,6 +24,7 @@ def decision(tool, summary="", **fields):
 
 class Runtime(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=5))
         self.enterContext(patch.object(production, "DB", root / "projects.db"))
@@ -78,7 +79,7 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("tools", calls[1].args[1])
         self.assertEqual(calls[1].args[2]["required"], ["group_by", "category"])
         self.assertNotIn("amount", calls[1].args[2]["properties"])
-        self.assertEqual(reply, "Lorry · " + calls[-1].args[1]["draft"])
+        self.assertEqual(reply, "Luv · " + calls[-1].args[1]["draft"])
         self.assertEqual(reply.splitlines()[2:-1], [
             "2026-04 · 390.10 RUB", "2026-02 · 0.00 RUB", "2026-01 · 609.55 RUB",
             "2026-01 · 10.10 USD", "2025-01 · 220.00 RUB"])
@@ -153,7 +154,7 @@ class Runtime(unittest.TestCase):
                 self.assertIn("2027-01", text)
                 self.assertIn("92,000.00", text)
                 self.assertNotIn("70,000", text)
-            preview = self.request("Okay, please plan 45000 as a housing for January", '{"agent":"Lorry"}')
+            preview = self.request("Okay, please plan 45000 as a housing for January", '{"source":"financial_records"}')
             self.assertIn("No change made", preview)
             self.assertIn("Lorry, plan 45,000.00 RUB for housing 2027-01", preview)
             self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
@@ -165,7 +166,7 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
         prompt = "Okay, please plan 45000 as a housing for January"
-        self.assertIn("Which currency", self.request(prompt, '{"agent":"Lorry"}'))
+        self.assertIn("Which currency", self.request(prompt, '{"source":"financial_records"}'))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
         answer = self.request("RUB", chat_hint="Lorry")
         self.assertIn("No change made", answer)
@@ -245,7 +246,7 @@ class Runtime(unittest.TestCase):
         self.assertNotIn("pending_rent", worker.previous_read("Lorry"))
         self.request("Lorry, show my plan", *reviewed("plan", "Housing."))
         self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
-        self.request("Did I pay it last month?", '{"agent":"Lorry"}', *reviewed("rent_history", "One transfer, payee uncertain."))
+        self.request("Did I pay it last month?", '{"source":"financial_records"}', *reviewed("rent_history", "One transfer, payee uncertain."))
         self.assertIn("transfer · Oak", self.model.call_args_list[-2].args[1]["observations"]["rent_history"])
         # A delayed redelivery cannot overwrite a new plan or create another receipt.
         planning.handle(self.db, planning.Request("set", "RUB", "housing", 5000000))
@@ -277,14 +278,14 @@ class Runtime(unittest.TestCase):
             clock.today.return_value = date(2026, 12, 31)
             proposal = decision("propose_target", final_read=True, arguments=dict(
                 amount=47000, category="housing", period="January"))
-            reply = self.request("Okay, put aside 47000 for my place in January", '{"agent":"Lorry"}',
+            reply = self.request("Okay, put aside 47000 for my place in January", '{"source":"financial_records"}',
                                  lead(intent="propose_target"), json.dumps(json.loads(proposal)["arguments"]))
             self.assertIn("2027-01 only", reply)
             self.assertIn("47,000.00 RUB", reply)
             self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
             self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
             again = self.request("Lorry, please plan 47000 rub as a housing expence", lead(intent="propose_target"), json.dumps(json.loads(proposal)["arguments"]))
-            self.assertEqual(again.removeprefix("Lorry · "), reply.removeprefix("Luv · "))
+            self.assertEqual(again, reply)
             request = self.model.call_args_list[0].args[1]
             self.assertIn("January", str(request["context"]["recent_exchanges"]))
             self.assertEqual(set(request["proposals"]), {"propose_target"})
@@ -440,7 +441,7 @@ class Runtime(unittest.TestCase):
     @patch.object(worker, "TEAM_PARALLEL", False)
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
         review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))
-        self.request("Jane and Lorry, check my tasks and my spending", '{"agent":"team"}',
+        self.request("Jane and Lorry, check my tasks and my spending", '{"source":"team"}',
                      investigation_plan("Check tasks", "tasks"), "{}",
                      finding(), review, "No tasks.", ruling(),
                      investigation_plan("Check spending", "spending_overview"), "{}", finding(), review, "One debit.", ruling(), json.dumps(dict(decision="combine", follow_up="none",

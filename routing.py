@@ -19,6 +19,12 @@ LUV_ADDRESS = re.compile(
 RATINGS = {"👍": 80, "❤": 100, "👎": 20, "🤡": 0}
 
 
+def owner_reply(text, limit=4000):
+    """One public speaker. Never truncate an exact approval preview to fit a label."""
+    prefix = "Luv · "
+    return text if text.startswith(prefix) or len(text) + len(prefix) > limit else prefix + text
+
+
 def luv_text(text):
     text = text.strip()
     match = LUV_ADDRESS.match(text)

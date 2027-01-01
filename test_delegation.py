@@ -25,11 +25,26 @@ def reviewed(tool, answer, *bindings):
     return [lead(tool), *bindings, finding(), judge(), answer, ruling()]
 
 
+SOURCES = {"Lorry": "financial_records", "Jane": "mail_calendar_tasks", "Austin": "cluster_projects"}
+
+
+def named_routes():
+    """Supply Luv's decision in tests scripting only the downstream specialist calls."""
+    select = worker.luv.select
+
+    def decide(ask, data, choices, scope):
+        if data.get("addressed") and not scope:
+            ask = Mock(return_value=json.dumps(dict(source=SOURCES[data["addressed"]])))
+        return select(ask, data, choices, scope)
+
+    return patch.object(worker.luv, "select", decide)
+
+
 def scripted(*sources, role="Austin", arguments=None, answer=None):
     """Fixture with an explicit plan. Echo only fresh data in adapter tests."""
     def respond(system, data, schema, *, stage, think):
         if stage == "route":
-            return json.dumps(dict(agent=role))
+            return json.dumps(dict(source=SOURCES[role]))
         if stage == "goal":
             return lead(*sources)
         if stage == "bind":

@@ -232,6 +232,22 @@ def request_review(data, think):
     return ""  # A missing coordinator cannot authorize publication of the draft.
 
 
+# Only the coordinator holds this registry. A specialist must return its
+# report while the corresponding dispatch is active, under the same lease.
+delegated = {}
+
+
+def request_publication(result):
+    with closing(LocalConnection("luv", timeout=20)) as conn:
+        conn.request("POST", "/v1/result", json.dumps(result).encode())
+        response = conn.getresponse()
+        if response.status == 200:
+            return json.load(response)
+        if response.status == 403:
+            return {"accepted": False}
+        raise RuntimeError("Coordinator delivery failed")
+
+
 class LocalHandler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -245,13 +261,25 @@ class LocalHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-class ReviewHandler(LocalHandler):
+class CoordinatorHandler(LocalHandler):
     """Only Luv serves this socket. Callers cannot supply prompts, schemas or tools."""
     def do_POST(self):
         try:
-            if self.path != "/v1/review" or not 0 < int(self.headers["Content-Length"]) <= 1048576:
+            limit = {"/v1/review": 1048576, "/v1/result": 65536}.get(self.path, 0)
+            if not 0 < int(self.headers["Content-Length"]) <= limit:
                 return self.send_error(400)
             packet = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/v1/result":
+                active = delegated.get(packet["id"])
+                if (not active or active["lease"] != packet["lease"]
+                        or active.get("read_only") and packet.get("approval")
+                        or set(packet) - {"id", "lease", "reply", "rateable", "approval", "follow", "charge_id"}
+                        or not isinstance(packet["reply"], str) or not 0 < len(packet["reply"]) <= 4000):
+                    return self.send_error(403)
+                try:
+                    return self.respond(worker.publish_result(packet))
+                except (OSError, ValueError, http.client.HTTPException):
+                    return self.send_error(502)
             data, end, think = packet["data"], packet["deadline"], packet["think"]
             role, required = data["specialist"], data["required"]
             if (role not in routing.ROLES or type(think) is not bool or type(end) not in (int, float)
@@ -351,12 +379,13 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.lock = threading.Lock()
         path = RUN / (role.lower() + ".sock")
         path.unlink(missing_ok=True)
-        super().__init__(str(path), ReviewHandler if role == "Luv" else Handler)
+        super().__init__(str(path), CoordinatorHandler if role == "Luv" else Handler)
         path.chmod(0o600)
 
 
 def serve(role):
     worker.REVIEWER = request_review
+    worker.PUBLISHER = request_publication
     if role in ("Jane", "Lorry"):
         personal.DATABASE_ROLE = role
         personal.DB = ROOT / "agents" / (role.lower() + ".db")
@@ -381,7 +410,7 @@ def serve(role):
 
 
 def status():
-    lines = ["Luv · online"]
+    lines = ["online"]
     for role in routing.ROLES:
         try:
             state = "busy" if request(role)["busy"] else "ready"
@@ -395,12 +424,15 @@ def run(job, busy):
     def dispatch(prepared, original):
         role = prepared["voice"]
         busy[job["id"]] = role
+        delegated[job["id"]] = prepared
         try:
             with diagnostics.specialist():
                 return request(role, {"job": prepared, "original": original})["reference"]
         except (OSError, http.client.HTTPException, RuntimeError, ValueError) as exc:
             diagnostics.issue("specialist_unavailable")
             raise personal.InputError(f"{role} unavailable or interrupted. Check the result before retrying.") from exc
+        finally:
+            delegated.pop(job["id"], None)
 
     def read_specialist(role, text, uid, *, focus=""):
         with diagnostics.specialist():
@@ -409,10 +441,11 @@ def run(job, busy):
 
     prompt = routing.phrase(job["prompt"])
     if query := routing.diagnostics_request(job["prompt"]):
-        worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=report(*query)))
+        text = report(*query)
+        worker.publish_result(dict(id=job["id"], lease=job["lease"], reply=text))
     elif prompt in ("/agents", "/briefing", "give me a morning briefing", "morning briefing"):
         reply = status() if prompt == "/agents" else briefing()
-        worker.relay("/result", dict(id=job["id"], lease=job["lease"], reply=reply))
+        worker.publish_result(dict(id=job["id"], lease=job["lease"], reply=reply))
     else:
         with diagnostics.trace("Luv", job["id"], job.get("queue_seconds", 0)):
             worker.process(job, dispatch=dispatch, read_specialist=read_specialist,

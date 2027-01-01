@@ -12,7 +12,7 @@ import conversation
 import production
 import reasoning
 import worker
-from test_delegation import finding, plan as investigation_plan, ruling
+from test_delegation import named_routes, finding, plan as investigation_plan, ruling
 
 
 def checkpoint(question="Investigate Kalinka merge"):
@@ -23,6 +23,7 @@ def checkpoint(question="Investigate Kalinka merge"):
 
 class Memory(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.path = root / "history.state.db"
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5, AGENT_SUPERVISION=True))

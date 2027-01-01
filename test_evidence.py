@@ -13,11 +13,12 @@ import personal
 import production
 import reasoning
 import worker
-from test_delegation import finding, scripted, plan as investigation_plan, ruling
+from test_delegation import named_routes, finding, scripted, plan as investigation_plan, ruling
 
 
 class InvestigationMemory(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5, AGENT_SUPERVISION=True))
         self.enterContext(patch.object(production, "DB", root / "runs.db"))
@@ -27,16 +28,16 @@ class InvestigationMemory(unittest.TestCase):
         self.read = self.enterContext(patch.object(worker, "cluster_read", return_value="private queue data"))
         self.path = worker.FILE.with_suffix(".state.db")
 
-    def run_turn(self, uid, question, verdict="partial"):
+    def run_turn(self, uid, question, verdict="partial", *, route=False):
         self.model.reset_mock()
-        self.model.side_effect = [
+        self.model.side_effect = (['{"source":"cluster_projects"}'] if route else []) + [
             investigation_plan("Explain delay", "jobs"), '{}', finding(),
             json.dumps(dict(verdict=verdict, coverage={"G1": ["R1"] if verdict == "complete" else []},
                             reason="Missing accounting records." if verdict == "partial" else "Checked.")),
         ] + (["The queue was checked.", ruling()] if verdict == "complete" else [])
         worker.process(dict(id=uid, prompt=question, lease="test"))
-        self.assertEqual(self.model.call_count, 6 if verdict == "complete" else 4)
-        return self.model.call_args_list[0].args[1]
+        self.assertEqual(self.model.call_count, int(route) + (6 if verdict == "complete" else 4))
+        return self.model.call_args_list[int(route)].args[1]
 
     def test_restart_and_fresh_evidence_on_follow_up(self):
         self.run_turn(1, "Austin, investigate the delay")
@@ -49,10 +50,10 @@ class InvestigationMemory(unittest.TestCase):
                   "print(json.dumps(conversation.investigation(Path(sys.argv[1]),'Austin')))")
         self.assertEqual(json.loads(subprocess.check_output([sys.executable, "-c", script, str(self.path)])), state)
         self.read.return_value = "fresh queue"
-        plan = self.run_turn(2, "What about the other jobs?", "complete")
+        plan = self.run_turn(2, "What about the other jobs?", "complete", route=True)
         self.assertEqual(plan["context"]["investigation"], state)
         self.assertEqual(plan["observations"], {})
-        self.assertEqual(self.model.call_args_list[3].args[1]["observations"], {"R1": "fresh queue"})
+        self.assertEqual(self.model.call_args_list[-3].args[1]["observations"], {"R1": "fresh queue"})
         for call in self.model.call_args_list[-2:]:
             saved = call.args[1]["context"]["investigation"]
             self.assertEqual(saved["request"], state["request"])

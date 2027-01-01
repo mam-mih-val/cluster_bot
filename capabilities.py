@@ -285,11 +285,13 @@ def matches_summary(data):
 
 
 def finance(turn, con, *, proposals=True):
+    prior_month_end = date.today().replace(day=1) - timedelta(days=1)
     turn.register("aggregate",
                   "Spending series across recorded periods, each currency separately. Choose group_by and "
                   "category (fuel/petrol = gas, restaurants = dining, all = all spending excluding transfers). "
                   "Default sum per period, change for trends, peak for highest periods. Optional inclusive ISO "
-                  "start/end, currency, exact account and merchant substring. Omit dates for all history.",
+                  "start/end, currency, exact account and merchant substring. Omit dates for all history. "
+                  f"For previous calendar months use end={prior_month_end} and omit start unless specified.",
                   lambda **args: aggregate(con, **args),
                   group_by=dict(type="string", enum=list(PERIODS), required=True),
                   category=dict(type="string", enum=sorted(lorry.CATEGORIES | {"all"}), required=True),

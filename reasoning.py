@@ -546,6 +546,8 @@ class Turn:
     summaries: dict = field(default_factory=dict)
     resolved_read: str = ""
     selection_guidance: str = ""
+    planner: str = ""
+    writer: str = ""
     supervisor_role: str = ""
     supervisor: Supervisor | None = None
     department: delegation.Department | None = None
@@ -957,7 +959,7 @@ class Turn:
                                               if v.get("required")]
         if self.failures:
             data["failed_checks"] = self.failures
-        guidance = [self.instructions, self.selection_guidance, POLICY]
+        guidance = [self.planner + self.instructions, self.selection_guidance, POLICY]
         if len(available) > 1:
             guidance.append("Choose the capability and scope only. The worker requests inputs separately.")
         if "scope" in properties:
@@ -1094,7 +1096,7 @@ class Turn:
         return ""
 
     def writer_prompt(self, brief=False):
-        prompt = self.instructions + " " + (BRIEF if brief else ANSWER)
+        prompt = self.writer + self.instructions + " " + (BRIEF if brief else ANSWER)
         if self.department and self.supervisor:
             prompt += delegation.WRITE
         if self.series_table():
@@ -1428,7 +1430,7 @@ class Turn:
         for attempt in range(2):
             lead = Supervisor.plan(request_plan, think, self.supervisor_role, self.question, self.context, sources,
                                    scope_schema=schema, hints=hints,
-                                   guidance=" ".join((self.instructions, self.selection_guidance, LEAD)))
+                                   guidance=" ".join((self.planner + self.instructions, self.selection_guidance, LEAD)))
             if not lead:
                 return None
             self.planning_failed = False

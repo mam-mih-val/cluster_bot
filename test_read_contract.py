@@ -15,11 +15,12 @@ import production
 import routing
 import secretary
 import worker
-from test_delegation import lead, finding, judge, plan, reviewed, ruling
+from test_delegation import named_routes, lead, finding, judge, plan, reviewed, ruling
 
 
 class ReadContract(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", AGENT_SUPERVISION=True,
                                          AGENT_DELEGATION=True, HOST="", LIMIT=0))
@@ -329,5 +330,5 @@ class ReadContract(unittest.TestCase):
                 reply = self.request("Lorry, " + text, *reviewed("aggregate", "Recorded totals.", json.dumps(fields)))
                 self.assertIn(total, reply)
                 self.assertEqual(self.model.call_args.kwargs["stage"], "final")
-                self.assertEqual(self.model.call_args.args[1]["draft"], reply.removeprefix("Lorry · "))
+                self.assertEqual(self.model.call_args.args[1]["draft"], reply.removeprefix("Luv · "))
         self.assertEqual(routing.consultation_scope("Check my calendar and spending."), ("Jane", "Lorry"))

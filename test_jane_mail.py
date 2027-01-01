@@ -12,7 +12,7 @@ import reasoning
 import routing
 import secretary
 import worker
-from test_delegation import finding, judge, plan, ruling
+from test_delegation import named_routes, finding, judge, plan, ruling
 
 
 QUESTION = "Investigate my email about the session."
@@ -20,6 +20,7 @@ QUESTION = "Investigate my email about the session."
 
 class JaneMail(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "personal.db"))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", AGENT_SUPERVISION=True,

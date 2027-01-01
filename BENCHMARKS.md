@@ -60,12 +60,12 @@ Use the live comparison below to evaluate the model's own choices.
 AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py --intents
 ```
 
-The worker routes each addressed question in a fresh synthetic context.
+Luv receives each question in a fresh synthetic context without a specialist name.
 The check captures the first planned lookup before
 execution, correction or review. It scores the source, any proposed read
 plan and validated arguments. Equivalent defaults such as page one are
-accepted. The expected answers stay outside model prompts. The prompts
-name the specialist, so this measures routing within an addressed request.
+accepted. The expected specialist, tool and arguments stay outside the
+model prompts. A wrong destination fails the case before any lookup.
 Use the full evaluation to assess answer quality. An unavailable endpoint stops the evaluation. To measure
 generalization after tuning, rotate in fresh phrasings in `INTENTS` and
 keep the expected operations fixed.

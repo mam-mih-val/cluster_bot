@@ -8,11 +8,12 @@ from unittest.mock import patch
 import personal
 import reasoning
 import worker
-from test_delegation import finding, judge, plan, ruling
+from test_delegation import named_routes, finding, judge, plan, ruling
 
 
 class Investigation(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(personal, "DB", Path(root) / "test.db"))
         self.enterContext(patch.object(worker, "FILE", Path(root) / "history.json"))
@@ -45,7 +46,7 @@ class Investigation(unittest.TestCase):
                           '{"category":"housing"}',
                           '{"category":"housing"}',
                           judge("R1", "R2"), "Check transfer #2.", ruling("R1", "R2")])
-        self.assertEqual(self.query(inspect), "Lorry · Check transfer #2.")
+        self.assertEqual(self.query(inspect), "Luv · Check transfer #2.")
 
     def test_unavailable_and_unsupported(self):
         for raw in ("", '{"tool":"/lorry reset","summary":""}', '{"tool":"monthly_housing","summary":""}'):
@@ -63,13 +64,14 @@ class Investigation(unittest.TestCase):
             def run(text):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
-            model.side_effect = ['{"agent":"Lorry"}', plan("Find candidates", "trace"),
+            model.side_effect = ['{"source":"financial_records"}', plan("Find candidates", "trace"),
                                  '{"category":"housing"}',
                                  finding(), judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
             self.assertIn("#4030", model.call_args_list[3].args[1]["observations"]["R1"])
             model.reset_mock(side_effect=True)
+            model.side_effect = ['{"source":"financial_records"}', '{"source":"financial_records"}', ""]
             self.assertIn("Nothing changed", run("4030 is a housing payment?"))
             correction = "4030 is a housing payment"
             worker.process({"id": 404, "lease": "fake", "voice": "Lorry", "prompt": correction},
@@ -84,7 +86,7 @@ class Investigation(unittest.TestCase):
             self.assertIn("transfer", report)
             self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
             self.assertFalse(self.db.execute("SELECT * FROM merchant_rules").fetchall())
-            model.assert_called_once()
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["route", "route", "select"])
             self.assertIn("record_rent", model.call_args.args[1]["tools"])
 
     def test_bound(self):

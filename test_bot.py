@@ -94,6 +94,7 @@ class TestBot(unittest.TestCase):
         )
         with (
             patch.object(worker, "relay", fake_relay),
+            patch.object(worker, "personal_model", return_value='{"source":"conversation_only"}'),
             patch.object(worker.opener, "open", return_value=stream) as mock,
         ):
             worker.process(job)
@@ -103,7 +104,7 @@ class TestBot(unittest.TestCase):
         self.assertEqual(worker.load()["pairs"], [["hello", "hi"]])
         with relay.closing(relay.db()) as con:
             self.assertEqual(
-                con.execute("SELECT reply FROM jobs").fetchall(), [("hi",)]
+                con.execute("SELECT reply FROM jobs").fetchall(), [("Luv · hi",)]
             )
 
     def test_auth_cancel(self):
@@ -701,7 +702,7 @@ class TestBot(unittest.TestCase):
             send.assert_awaited_once()
             self.assertEqual(send.call_args.kwargs["data"]["chat_id"], "7")
             self.assertEqual(send.call_args.kwargs["files"]["document"], (filename, data, "text/plain"))
-            self.assertIn("Austin", send.call_args.kwargs["data"]["caption"])
+            self.assertIn("Luv", send.call_args.kwargs["data"]["caption"])
             path = "/document/" + "a"*32 + "/ornith-submit.Abcde123.log"
             self.assertTrue(self.client.post(path, content=b"sbatch: error\n").json()["accepted"])
             self.assertIn("Slurm", send.call_args.kwargs["data"]["caption"])

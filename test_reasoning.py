@@ -13,7 +13,7 @@ import planning
 import production
 import reasoning
 import worker
-from test_delegation import finding, judge, lead, reviewed, ruling
+from test_delegation import named_routes, finding, judge, lead, reviewed, ruling
 
 
 def choose(tool, summary=""):
@@ -22,6 +22,7 @@ def choose(tool, summary=""):
 
 class Conversations(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
         self.enterContext(patch.object(production, "DB", root / "runs.db"))
@@ -59,7 +60,7 @@ class Conversations(unittest.TestCase):
         self.assertIn("still reserved 34,000.00", lorry.monthly(self.db, "RUB"))
         with self.db as db:
             db.execute("UPDATE entries SET category='transfer' WHERE day=?", (self.last.isoformat(),))
-        answer = self.process("Did I pay it last month?", '{"agent":"Lorry"}',
+        answer = self.process("Did I pay it last month?", '{"source":"financial_records"}',
                               *reviewed("rent_history", "I found a transfer. Check #1."))
         self.assertIn("transfer", answer)
         router, lookup, _, _, result, audit = [call.args[1] for call in self.model.call_args_list]

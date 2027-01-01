@@ -324,11 +324,13 @@ from its matching backup. There is no automatic merge back into personal.db.
 
 ### Routing and isolation
 
-Luv resolves explicit commands, addresses and follow-ups before consulting
-local Ollama for ambiguous requests. Agent selection cannot invent commands.
+Luv asks local Ollama to select an evidence source for ordinary messages,
+including those addressed to a specialist. The model cannot supply commands.
 The coordinator passes the original text and routed job over a private HTTP
 Unix socket under `$XDG_RUNTIME_DIR/ornith`. Specialists use the original
-relay lease for progress, attachments and results. A specialist sends
+lease for attachments and return their result to Luv on the private socket.
+Luv checks the active request and lease before publishing. Specialists save
+memory and scores only after the relay accepts the reply. A specialist sends
 the draft, question, execution summary and relevant evidence to Luv’s
 private `luv.sock` for final review. The reviewer has no tool access.
 If the socket is unavailable, the draft stays private. The relay allows an
@@ -452,11 +454,13 @@ It retries at the next check. Service may stop briefly during an update.
 
 ## Meet the team
 
-Luv coordinates the team. Ask in plain English, start with “Luv, …” or
+Luv is your point of contact. Ask in plain English, start with “Luv, …” or
 send `/luv QUESTION`. Try “Luv, how much did I spend on gas each month?”
 or “Luv, check my tasks and my spending.” The local model can choose a
 laptop reading, an inspection, a specialist, an authorized joint check
-or general chat. Explicit Luv requests support lookups and previews.
+or general chat. A name tells Luv whom you want to involve. Luv still
+decides what to check and answers in her own voice. Progress updates show
+who is working. Explicit Luv requests support lookups and previews.
 Use the existing owner commands for changes and confirmations.
 
 ### Review history and feedback
@@ -464,14 +468,15 @@ Use the existing owner commands for changes and confirmations.
 | Request | What you get |
 | --- | --- |
 | `/scores` or `/scores Lorry` | Owner rating with sample count, mean model score and approval count |
-| `/trace` or `/trace 123` | Latest or specified request ID, tools, review decisions and outcome |
+| `/trace` or `/trace 123` | Request ID, selected source, delegation, tools, review decisions and outcome |
 | “Luv, how is Jane doing?” | Service health or recent performance |
 | “Luv, how many memories does Austin have?” | Memory setting and entry count |
 | `/scores clear` | Erase PC review history and the relay’s feedback mappings |
 
 React with ❤️ excellent (100), 👍 good (80), 👎 poor (20) or 🤡 missed the
-point (0). If Telegram doesn't send reaction updates in your chat, **reply
-to the answer** with `/rate 👍`, another listed emoji or `/rate clear`.
+point (0). You can also send one of these emoji as a separate message to
+rate the latest published, rateable answer. Reply to a specific answer
+with the emoji, `/rate 👍` or `/rate clear` to target that answer.
 Changing or removing a rating replaces the earlier result. The worker
 receives changes on the next queued request, including `/scores`.
 Unrated answers do not change the owner average. A single delegated
@@ -488,7 +493,7 @@ Planning can use recent role-specific ratings and short reminders to
 check intent, evidence or units. These hints never authorize additional
 reads or writes. They do not retrain the local model.
 
-### Direct access
+### Naming a specialist
 
 Ask “Who are your assistants?” or “Who is Austin?” for the built-in directory.
 Each agent knows the team’s public roles. Their private records stay separate.
@@ -509,9 +514,16 @@ lookups for one assistant in a message.
 
 ### How the specialists answer
 
-Luv passes your original message to the specialist. When routing is
-ambiguous, local Ollama sees the current message and the last specialist's
-name. The router receives no prior replies or records.
+Luv asks local Ollama which source the question needs. The model sees the
+message, the available sources, any addressed or recent specialist and
+optional performance guidance. It receives no previous replies or personal
+records. Each valid choice has a single destination. For example,
+`financial_records` sends the original question to Lorry. Only an explicit
+`conversation_only` decision opens general chat. If routing fails, Luv
+reports the failure and `/trace` shows whether the model was unavailable
+or the decision was invalid. A failed route opens no personal records.
+Slash commands and literal replies to pending currency questions keep
+their existing authorization checks.
 
 Each worker keeps one request object in `intake.py` for the current message.
 Routing and tool setup share its parsed fields. For example, “Lorry, how
@@ -522,8 +534,6 @@ from Sam about invoices”, Jane applies the sender, unread and topic
 filters in Gmail before reading messages. If a sender restriction is
 ambiguous, she asks for clarification.
 
-With the default settings, a named specialist receives the original
-question. For unaddressed requests, Luv asks Ollama to choose a role.
 A question naming several personal data sources can go to a team. “Check
 my calendar and spending” and “check my calendar and my spending” both
 offer Jane and Lorry. The relay still recognizes some common questions to
@@ -807,9 +817,10 @@ For a quick check of the worker without Ollama, run
 Use `python3 -m unittest discover` for the full regression suite.
 
 To measure how well the local model selects tools and fills their inputs
-on the first attempt, run `python3 eval_ollama.py --intents`. The nine
-English and Russian prompts cover all three specialists. This mode runs
-the addressed request through worker routing and stops before tool execution. It prints the expected and selected inputs.
+on the first attempt, run `python3 eval_ollama.py --intents`. These
+English and Russian prompts cover all three specialists. The evaluation
+gives Luv each question without a specialist name, then checks the
+destination, first selected tool and arguments before tool execution.
 See [the benchmark guide](BENCHMARKS.md) for interpretation.
 
 From the checkout with the worker environment loaded, run
@@ -861,19 +872,18 @@ name, Austin can suggest the matching project. Check the name in the preview
 before approving.
 
 Austin also recognizes “what failed” and “show my projects”. Jane recognizes
-“show my agenda” and “check my mail”. The agent name appears on
-replies and alerts. The worker formats financial totals, reminders and
-approval previews directly.
+“show my agenda” and “check my mail”. Luv sends the replies and alerts. The worker
+formats financial totals, reminders and approval previews directly.
 
 For general advice, try `/jane Help me break a big project into three steps`.
 Austin and Jane use local Ollama and keep separate chat histories on the worker.
 Ask “Jane, did I miss anything in Gmail?” for a mail review. Do not paste account details or private mail
-into chat. Unaddressed messages go to Ornith unless a shortcut or follow-up applies.
+into chat. You can omit the name and let Luv choose.
 
 ### Answer a follow-up
 
 A pending chat is a hint. For example, if Jane asks a question, you can
-still ask “What’s the status of flo task?” and get Austin’s answer.
+still ask “What’s the status of flo task?” and Luv can consult Austin.
 The worker also remembers recent job IDs, FLO targets, calendar event IDs
 and monthly summary currencies for up to 30 minutes. Try asking
 “Who organized that?” after viewing a calendar event or “And February
@@ -1020,7 +1030,7 @@ For a private import, run this on the worker PC with your own path and currency.
 Replace `statement.xlsx` with `statement.pdf` for a PDF.
 To import in Telegram without a caption, follow these steps.
 
-1. Send `Lorry` or `/lorry` in your private bot chat.
+1. Send `/lorry` in your private bot chat. A name alone goes to Luv.
 2. Send one PDF or Excel document within ten minutes. Leave the caption empty.
 3. Lorry checks for an account number and lists the accounts on the worker.
    Reply within ten minutes. Send `RUB checking` to use that existing account
@@ -1028,7 +1038,7 @@ To import in Telegram without a caption, follow these steps.
    Never type your bank account number into chat.
 
 Plain `/lorry` asks every time. To choose the destination in advance, send
-`Lorry RUB savings` before the file or use the caption `/statement USD checking`.
+`/lorry RUB savings` before the file or use the caption `/statement USD checking`.
 These shortcuts select or create that account for one file. Use `/cancel` to
 clear the pending upload and queue.
 
@@ -1773,9 +1783,9 @@ Try asking “How much RAM and disk space do I have free?” Then send `/stats`.
 The model can skip a check or give an incorrect summary. Verify results with
 the direct commands.
 
-In general chat the model can request up to five different checks at once. Only `slurm_job`
-accepts an argument, a `job_id` string. The worker checks all requests before
-it runs any of them. It sends the results to local Ollama once for a summary.
+Luv can request up to five laptop readings together. The worker checks all
+requests before running any of them and sends the results to local Ollama
+once for a summary. Cluster requests go to Austin.
 The model cannot run shell commands, choose file paths or submit jobs.
 Replies pass through the VPS and Telegram. Summaries can stay in chat history.
 

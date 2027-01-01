@@ -162,8 +162,8 @@ class Split(unittest.TestCase):
                         answer = dict(ruling="approve", score=90, citations=data["required"], reason="Checked.")
                     if "verdict" in properties:
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
-                    if "agent" in payload.get("format", {}).get("properties", {}):
-                        answer = dict(agent="team" if "team" in properties["agent"]["enum"] else "Lorry")
+                    if "source" in properties and "enum" in properties["source"]:
+                        answer = dict(source="team" if "team" in properties["source"]["enum"] else "financial_records")
                     if "decision" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
@@ -240,7 +240,11 @@ class Split(unittest.TestCase):
         resume.set()
         self.assertIn("1 purchases classified", reply(2))
         self.send(5, "Lorry, what are my housing costs?")
-        self.assertIn("100.00", reply(5))
+        named = reply(5)
+        self.assertTrue(named.startswith("Luv · "))
+        self.assertIn("100.00", named)
+        stale = dict(id=5, lease="expired", reply="Stale report")
+        self.assertEqual(agents.request_publication(stale), {"accepted": False})
         self.send(6, "/briefing")
         summary = reply(6)
         for text in ("Jane ·", "Dentist", "Lorry ·", "Austin ·"):
@@ -302,6 +306,8 @@ class Split(unittest.TestCase):
         self.assertEqual(telegram.await_args.kwargs["text"], final)
         self.send(16, "/scores Lorry")
         self.assertIn("model 90/100", reply(16))
+        self.send(17, "/trace 5")
+        self.assertIn("financial records → Lorry", reply(17))
         for turn in turns:
             if turn["context"].get("consultation"):
                 self.assertNotIn("propose_target", turn.get("proposals", {}))

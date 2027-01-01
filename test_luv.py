@@ -1,6 +1,7 @@
 """Exercise the owner-facing path through the actual queue, publication and feedback."""
 import asyncio
 from contextlib import closing
+from datetime import date, timedelta
 import json
 import os
 from pathlib import Path
@@ -46,6 +47,102 @@ class Luv(unittest.TestCase):
         reactions = [{"type": "emoji", "emoji": emoji}] if emoji else []
         relay.ingest(dict(update_id=uid, message_reaction=dict(chat=self.chat, user={"id": owner},
                      message_id=mid, new_reaction=reactions)), 7)
+
+    def test_owner_transcript_through_routing_ledger_feedback_and_trace(self):
+        self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
+        previous = date.today().replace(day=1) - timedelta(days=1)
+        older = previous.replace(day=1) - timedelta(days=1)
+        with closing(worker.personal.database()) as ledger, ledger:
+            ledger.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                                  VALUES(?,'RUB','main','Private station',?,'gas')""",
+                               [(older.isoformat(), -5000), (previous.isoformat(), -1200),
+                                (date.today().isoformat(), -99900)])
+        question = "What were my spendings on gas in the previous months?"
+        self.model.side_effect = ['{"source":"financial_records"}', lead("aggregate"),
+                                  json.dumps(dict(group_by="month", category="gas", end=previous.isoformat())),
+                                  finding(), judge(), "Here are your monthly totals.", ruling()]
+        with patch.object(worker, "generate", side_effect=AssertionError("Unexpected general chat")):
+            answer = self.ask(1, question)
+        calls = self.model.call_args_list
+        self.assertEqual([c.kwargs["stage"] for c in calls],
+                         ["route", "goal", "bind", "assistant", "verify", "answer", "final"])
+        self.assertEqual(calls[0].args[1]["request"], question)
+        self.assertEqual(list(calls[0].args[2]["properties"]), ["source"])
+        self.assertIn("financial_records", calls[0].args[2]["properties"]["source"]["enum"])
+        self.assertEqual(calls[1].args[1]["question"], question)
+        self.assertIn(previous.isoformat(), calls[2].args[1]["description"])
+        self.assertIn("You are Luv", calls[-2].args[0])
+        self.assertNotIn("You are Lorry", calls[-2].args[0])
+        self.assertNotIn("As lead specialist", calls[-2].args[0])
+        self.assertEqual(answer, "Luv · " + calls[-1].args[1]["draft"])
+        self.assertIn(f"{older:%Y-%m} · 50.00 RUB", answer)
+        self.assertIn(f"{previous:%Y-%m} · 12.00 RUB", answer)
+        self.assertNotIn("999.00 RUB", answer)
+        asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 100}), 7, 1, answer, "", None))
+        self.send(2, "🤡")
+        trace = self.ask(3, "/trace")
+        self.assertIn("Request #1", trace)
+        self.assertIn("financial records → Lorry", trace)
+        self.assertIn("Lorry · aggregate", trace)
+        self.assertEqual(trace.count("🤡"), 2)
+        self.assertNotIn("gas", trace)
+        self.assertEqual(self.model.call_count, 7)
+
+    def test_named_requests_are_decided_by_luv(self):
+        self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
+        text = "Lorry, which accounts are on file?"
+        self.model.side_effect = scripted("accounts", role="Lorry", answer="Checked the accounts.")
+        with patch.object(worker.personal, "accountant", return_value="Account list"):
+            self.assertEqual(self.ask(1, text), "Luv · Checked the accounts.")
+        route, goal = self.model.call_args_list[:2]
+        self.assertEqual(route.kwargs["stage"], "route")
+        self.assertEqual(route.args[1]["request"], text)
+        self.assertEqual(route.args[1]["addressed"], "Lorry")
+        self.assertEqual(goal.args[1]["specialist"], "Lorry")
+        self.assertIn("financial records → Lorry", self.ask(2, "/trace"))
+        self.model.side_effect = ['{"source":"health:Lorry"}', '{"source":"clarify"}']
+        self.assertIn("Single worker", self.ask(3, "How is Lorry doing?"))
+        self.assertIn("Which records", self.ask(4, "Jane, can you check that thing?"))
+        self.assertIn("clarification", self.ask(5, "/trace"))
+
+    def test_unavailable_or_malformed_route_never_becomes_chat(self):
+        self.model.side_effect = ["", '{"agent":"Lorry","target":"Lorry"}',
+                                  '{"source":"financial_records","command":"/lorry reset"}',
+                                  '{"source":"team"}', '{"source":"cluster_projects"}']
+        with patch.object(worker, "generate", side_effect=AssertionError), \
+             patch.object(worker, "agent_request", side_effect=AssertionError):
+            for i in range(5):
+                prompt = "Lorry, my last purchases?" if i == 4 else "What were my spendings on gas in the previous months?"
+                self.assertIn("No records checked", self.ask(2*i+1, prompt))
+                trace = self.ask(2*i+2, "/trace")
+                self.assertIn("routing invalid" if i else "routing unavailable", trace)
+                self.assertNotIn("direct", trace)
+                self.assertNotIn("gas", trace)
+
+    def test_conversation_is_an_explicit_choice_and_has_no_legacy_tools(self):
+        self.model.side_effect = ['{"source":"conversation_only"}']
+        with patch.object(worker, "generate", return_value=("An estimate.", {"calls": []})) as chat:
+            self.assertEqual(self.ask(1, "What does a budget mean?"), "Luv · An estimate.")
+        payload = chat.call_args.args[0]
+        self.assertNotIn("tools", payload)
+        self.assertIn("You are Luv", payload["messages"][0]["content"])
+        self.assertIn("conversation only", self.ask(2, "/trace"))
+
+    def test_name_alone_does_not_start_a_statement_upload(self):
+        self.model.side_effect = ['{"source":"financial_records"}']
+        self.assertIn("Luv · I can ask Lorry", self.ask(1, "Lorry"))
+        self.assertEqual(self.model.call_args.args[1]["request"], "Lorry")
+        with closing(relay.db()) as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM statement_wait").fetchone())
+
+    def test_laptop_check_is_scoped_to_device_readings(self):
+        self.model.side_effect = ['{"source":"laptop_checks"}']
+        calls = [{"function": {"name": "slurm_jobs", "arguments": {}}}]
+        with patch.multiple(worker, NATIVE=True, HOST="example"), \
+             patch.object(worker, "generate", return_value=("", {"calls": calls})) as chat:
+            self.assertIn("No tools ran", self.ask(1, "What is the time and battery level?"))
+        self.assertEqual({item["function"]["name"] for item in chat.call_args.args[0]["tools"]}, set(worker.TOOLS))
+        self.read.assert_not_called()
 
     def test_publication_replacement_removal_and_planning(self):
         self.model.side_effect = scripted("jobs", answer="Checked the queue.")
@@ -97,8 +194,21 @@ class Luv(unittest.TestCase):
         self.assertEqual(next_job["chat_hint"], "Jane")
         self.assertEqual(next_job["feedback"], [[1, 3, "👍"]])
 
+    def test_emoji_reply_never_falls_back_to_a_different_message(self):
+        self.send(1, "No meetings?")
+        job = self.client.post("/poll").json()
+        self.client.post("/result", json=dict(**job, reply="When?", follow="Jane chat", rateable=True))
+        asyncio.run(relay.publish(AsyncMock(return_value={"message_id": 300}), 7, 1, "When?", "", None))
+        self.send(2, "🤡", reply_to_message={"message_id": 301})
+        self.send(3, "❤️", reply_to_message={"message_id": 300})
+        self.send(4, "👎", reply_to_message={"message_id": 302})
+        self.send(5, "tomorrow")
+        next_job = self.client.post("/poll").json()
+        self.assertEqual(next_job["chat_hint"], "Jane")
+        self.assertEqual(next_job["feedback"], [[1, 3, "❤"]])
+
     def test_one_revision_and_no_unapproved_draft(self):
-        self.model.side_effect = ['{"agent":"Austin"}', lead("jobs"), "{}", finding(), judge(),
+        self.model.side_effect = ['{"source":"cluster_projects"}', lead("jobs"), "{}", finding(), judge(),
                                   "Rejected draft", ruling(score=25), "Better answer", ruling(score=90)]
         previews = []
         status = activity.Status(1)
@@ -119,14 +229,14 @@ class Luv(unittest.TestCase):
         self.assertEqual(self.read.call_count, 1)
         self.assertIn("revise → approve", self.ask(2, "/trace"))
         self.assertIn("model 90/100", self.ask(3, "/scores"))
-        self.model.side_effect = ['{"agent":"Austin"}', lead("jobs"), "{}", finding(), judge(),
+        self.model.side_effect = ['{"source":"cluster_projects"}', lead("jobs"), "{}", finding(), judge(),
                                   "Rejected draft", ruling(score=True)]
         self.assertNotIn("Rejected draft", self.ask(4, "Luv, check my queue"))
         self.assertIn("incomplete", self.ask(5, "/trace"))
 
     def test_management_and_nested_commands(self):
-        self.model.side_effect = ['{"agent":"health","target":"Jane"}',
-                                  '{"agent":"memory","target":"Jane"}', '{"agent":"Austin"}']
+        self.model.side_effect = ['{"source":"health:Jane"}',
+                                  '{"source":"memory:Jane"}', '{"source":"cluster_projects"}']
         health = Mock(return_value="Jane ready")
         self.send(1, "Luv, how is Jane doing?")
         worker.process(self.client.post("/poll").json(), health=health)
@@ -138,7 +248,7 @@ class Luv(unittest.TestCase):
             for uid, text in enumerate(("Luv, /lorry reset", "/luv /clear", "/luv /approve bad"), 4):
                 self.assertIn("I coordinate", self.ask(uid, text))
         self.assertEqual(self.model.call_count, 3)
-        self.model.side_effect = ['{"agent":"time"}']
+        self.model.side_effect = ['{"source":"time"}']
         with patch.object(worker, "read_tool", return_value="12:34") as tool:
             self.assertEqual(self.ask(7, "Luv, what time is it?"), "Luv · 12:34")
             tool.assert_called_once_with("get_current_time")

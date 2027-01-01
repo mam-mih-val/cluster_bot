@@ -691,7 +691,7 @@ def notify(con, relay, key, text):
         text += "\nNearly there! Time for a final check."
     elif key.startswith("meeting:") and key.endswith(":starting soon"):
         text += "\nA good moment to pull up your notes. 🌼"
-    if relay("/notify", {"token": token, "text": "Jane · " + text}).get("accepted"):
+    if relay("/notify", {"token": token, "text": routing.owner_reply(text, 3900)}).get("accepted"):
         with con:
             con.execute("INSERT OR IGNORE INTO reminders VALUES(?)", (key,))
 

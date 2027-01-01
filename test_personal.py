@@ -680,7 +680,7 @@ class Assistants(unittest.TestCase):
         with patch.object(secretary, "meetings", return_value=[(event, now+3600, None, "Draft")]):
             secretary.calendar_reminders(self.con, post, now)
         self.assertIn("11:00",post.call_args.args[1]["text"])
-        self.assertTrue(post.call_args.args[1]["text"].startswith("Jane · "))
+        self.assertTrue(post.call_args.args[1]["text"].startswith("Luv · "))
 
     def test_pdf_multiple_pages(self):
         raw = statement_pdf([
@@ -807,7 +807,7 @@ class CaptionlessStatements(unittest.TestCase):
             raw = workbook([["Date", "Description", "Amount"],
                             ["2026-01-02", "Example", -30], ["2026-02-02", "Example", -30]])
             personal.import_statement(con, raw, "RUB", "bank")
-            text = worker.signed("Lorry", personal.accountant(con, ["/classify"], None))
+            text = worker.routing.owner_reply(personal.accountant(con, ["/classify"], None))
             original = {"from": {"id": 123, "is_bot": True}, "text": text}
             self.assertIn("#2 ·", text)
             self.assertEqual(self.send("utilities bill", reply_to=original)[0], "/classify 2 utilities bill")
@@ -848,7 +848,7 @@ class CaptionlessStatements(unittest.TestCase):
                 chat.assert_not_called()
             with closing(relay.db()) as db:
                 reply = db.execute("SELECT reply FROM jobs WHERE id=?", (job["id"],)).fetchone()[0]
-            self.assertIn(f"Lorry · Books reset. Removed {count}", reply)
+            self.assertIn(f"Luv · Books reset. Removed {count}", reply)
 
     def test_selection_to_cleanup_through_worker(self):
         self.enterContext(patch.object(personal, "DB", Path(os.environ["QUEUE_DB"]).with_name("personal.db")))
@@ -889,7 +889,7 @@ class CaptionlessStatements(unittest.TestCase):
         self.assertIn("Account savings", process())
 
     def test_first_import_and_switch(self):
-        self.assertIn("without a caption", self.send("Lorry")[2])
+        self.assertIn("without a caption", self.send("/lorry")[2])
         self.assertEqual(self.send(file="one.pdf"), ("/statement","id2",None))
         self.assertEqual(self.send("new RUB bank1"), ("/statement RUB bank1 new","id2",None))
         self.assertIsNone(self.send(file="extra.pdf")[1])
@@ -897,12 +897,12 @@ class CaptionlessStatements(unittest.TestCase):
         self.assertIn("ask where", self.send("/lorry")[2])
         self.assertIsNone(self.send(file="bad.pdf", user=8))
         self.assertEqual(self.send(file="two.xlsx"), ("/statement","id7",None))
-        self.send("Lorry USD bank2")
+        self.send("/lorry USD bank2")
         self.assertEqual(self.send(file="three.pdf"), ("/statement USD bank2","id9",None))
 
     def test_expiry_cancel_and_bad_format(self):
         with patch.object(relay.time,"time",return_value=100):
-            self.send("Lorry RUB checking")
+            self.send("/lorry RUB checking")
         self.assertIsNone(self.send(file="expired.pdf")[1])
         self.send("/lorry")
         self.send("/cancel")

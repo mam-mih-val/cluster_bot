@@ -10,11 +10,12 @@ import lorry
 import personal
 import planning
 import worker
-from test_delegation import scripted
+from test_delegation import named_routes, scripted
 
 
 class Planning(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", self.root / "personal.db"))
         self.enterContext(patch.object(worker, "FILE", self.root / "history.json"))

@@ -42,6 +42,9 @@ def supported_result(case, answer, terms):
 
 # Expected operations stay outside production prompts and routing rules.
 INTENTS = [
+    ("Lorry", "What were my spendings on gas in the previous months?",
+     "aggregate", dict(category="gas", group_by="month",
+                       end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
     ("Lorry", "How much did I spend at Shell each month?",
      "aggregate", dict(category="all", merchant="shell", group_by="month")),
     ("Lorry", "What did filling up the car set me back, broken down into months?",
@@ -65,7 +68,7 @@ class FirstDecision(Exception):
     """Stop the synthetic worker at its first read, before dispatch or repair."""
 
 
-def first_decision(prompt, uid):
+def first_decision(prompt, uid, expected_role):
     decide = reasoning.Turn.decide
     model = worker.personal_model
     seen = set()
@@ -90,8 +93,17 @@ def first_decision(prompt, uid):
             capture(turn, "invalid")
         capture(turn, key, args)
 
+    # Stop at a non-specialist choice before any laptop, chat or other adapter runs.
+    choose = worker.choose_source
+
+    def route(*args, **kwargs):
+        source, selected = choose(*args, **kwargs)
+        if selected != expected_role:
+            raise FirstDecision(source, {}, [])
+        return source, selected
+
     # Capture the first validated assignment without executing any adapter.
-    with patch.object(reasoning.Turn, "read", capture), patch.object(reasoning.Turn, "decide", select), \
+    with patch.object(worker, "choose_source", route), patch.object(reasoning.Turn, "read", capture), patch.object(reasoning.Turn, "decide", select), \
             patch.object(reasoning.Turn, "start_review"), patch.object(worker, "personal_model", first_attempt):
         try:
             worker.process(dict(prompt=prompt, id=uid, lease="evaluation"))
@@ -113,7 +125,7 @@ def evaluate_intents():
                 resources.enter_context(patch.object(personal, "DB", root / "personal.db"))
                 resources.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
                 resources.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=0))
-                key, args, steps = first_decision(f"{role}, {question}", uid)
+                key, args, steps = first_decision(question, uid, role)
                 if key == "unavailable":
                     raise SystemExit("Evaluation unavailable. Check the local Ollama URL and model.")
                 if args.get("page") == 1:

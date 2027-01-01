@@ -8,12 +8,13 @@ import lorry
 import personal
 import production
 import worker
-from test_delegation import reviewed
+from test_delegation import named_routes, reviewed
 from test_personal import workbook
 
 
 class Lorry(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", tmp/"ledger"))
         self.enterContext(patch.object(production, "DB", tmp/"queue"))

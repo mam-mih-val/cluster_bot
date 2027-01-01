@@ -15,7 +15,7 @@ import personal
 import planning
 import reasoning
 import worker
-from test_delegation import lead, judge, finding, lookup, plan as investigation_plan, ruling
+from test_delegation import named_routes, lead, judge, finding, lookup, plan as investigation_plan, ruling
 from monitor import diagnostics
 
 
@@ -61,6 +61,7 @@ def final(text):
 
 class Answers(unittest.TestCase):
     def setUp(self):
+        self.enterContext(named_routes())
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.enterContext(patch.object(personal, "DB", root / "ledger.db"))
         self.enterContext(patch.multiple(worker, FILE=root / "history.json", LIMIT=5,
@@ -109,10 +110,10 @@ class Answers(unittest.TestCase):
         self.assertEqual(overview["largest"]["id"], 2)
         self.assertNotIn("hidden", str(lorry.chat_history(self.db)))
         self.assertEqual(diagnostics.snapshot()["last"]["generations"][-2], ("answer", 456, 23, 16384))
-        self.process("And what did housing cost?", response({"message": {"content": '{"agent":"Lorry"}'}}),
+        self.process("And what did housing cost?", response({"message": {"content": '{"source":"financial_records"}'}}),
                      *first_read("category_summary", category="housing"), *inspected(), final("Housing is 1,500 RUB."), approval())
         result = self.process("But I paid roughly 25000 RUB a month in rent",
-                              response({"message": {"content": '{"agent":"Lorry"}'}}),
+                              response({"message": {"content": '{"source":"financial_records"}'}}),
                               *first_read("payment_matches", amount=25000, currency="RUB"),
                               *inspected(), final("Check transfer #4. The amount alone cannot confirm rent."), approval())
         self.assertIn("transfer #4", result)
