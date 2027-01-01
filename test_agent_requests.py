@@ -58,6 +58,24 @@ class AgentRequests(unittest.TestCase):
         with closing(production.chain_db()) as db, db:
             db.execute("INSERT INTO chains VALUES('demo','run42','{}','ready','waiting to start')")
 
+    def test_resume_with_flo_reference(self):
+        text = "Austin, please resume the flo run on ncx-flo with /flo ncx-flo jam2.md2.2026.12.31"
+        with (patch.object(worker, "AUTH", "key"),
+              patch.object(production, "resume_chain", return_value=("Review?", "token")) as preview):
+            result = self.process(text)
+            self.assertEqual(result["approval"], "token")
+            preview.assert_called_once()
+            self.assertEqual(preview.call_args.args[1:], ("ncx-flo", "jam2.md2.2026.12.31"))
+            self.assertFalse(preview.call_args.kwargs)
+        with patch.object(production, "execute_action", side_effect=AssertionError):
+            for unsafe in (text.replace("on ncx-flo", "on other"), text + " stop",
+                           text.replace("please", "do not"), text + " and /approve abc"):
+                result = self.process(unsafe)
+                self.assertIn("No action taken", result["reply"])
+                self.assertFalse(result.get("approval"))
+        self.model.assert_not_called()
+        self.chat.assert_not_called()
+
     def test_mixed_flo_request_is_status_only(self):
         with closing(production.chain_db()) as db, db:
             db.execute("""INSERT INTO chains VALUES('ncx-flo','jam2.md2.2026.12.31','{}','failed',

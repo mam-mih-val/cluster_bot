@@ -532,9 +532,16 @@ def route_voice(prompt):
                 r",? (?:and |then |and then )?(?:resume|continue|restart) (?:from|at|with) "
                 r"(?:the )?correlations?(?: step| stage)?", prompt.rstrip(".!?"), re.I):
             return "Austin", "/flo remerge"
-        resume = re.fullmatch(rf"(?:please )?resume flo ({production.NAME}) ({production.NAME})", prompt, re.I)
+        # A bare /flo pair identifies the checkpoint. Only the owner's
+        # explicit resume verb can request a preview, never a trailing action.
+        resume = re.fullmatch(
+            r"(?:(?:can|could|would) you )?(?:please )?resume "
+            rf"(?:(?:the )?flo run (?:on|for) ({production.NAME}) (?:with|using) )?"
+            rf"/?flo ({production.NAME}) ({production.NAME})[!?]?", " ".join(prompt.split()), re.I)
         if resume:
-            return "Austin", f"/flo {resume[1]} {resume[2]} resume"
+            stated, project, run = resume.groups()
+            if stated is None or stated == project:
+                return "Austin", f"/flo {project} {run} resume"
         if routing.flo_request(phrase) or (voice == "Austin" and re.search(r"\brun[-_]?\d+\b", phrase)
                                            and re.search(r"\b(status|done|progress|finished)\b", phrase)
                                            and not routing.NEGATIVE.search(phrase)):

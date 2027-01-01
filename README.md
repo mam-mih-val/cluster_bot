@@ -1721,8 +1721,10 @@ Check `output/RUN/calibrate.*.log` and verify the output before proceeding.
 A nonempty file alone cannot establish that the ROOT data is valid. If
 the output is absent, confirm that the original merge has stopped before
 requesting a new calibration preview. Review any skipped fill tasks first.
-A manual stage runs only that stage. A message mixing prose with an
-embedded `/flo` command cannot restart the automation.
+A manual stage runs only that stage. “Austin, please resume the flo run
+on PROJECT with /flo PROJECT RUN” opens a resume preview when the two
+project names match. Austin treats the pair as a run reference and
+requires approval before continuing. Leave out any trailing action.
 
 ### Run the five stages manually
 
