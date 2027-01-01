@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import capabilities
 import conversation
@@ -15,7 +15,7 @@ import production
 import reasoning
 import secretary
 import worker
-from test_delegation import finding, lookup, plan as investigation_plan, ruling
+from test_delegation import finding, judge, lookup, plan as investigation_plan, ruling
 
 
 def decision(tool, summary="", **fields):
@@ -49,7 +49,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.model.call_count, len(choices))
         return self.send.call_args.args[1]["reply"]
 
-    def test_monthly_gas_transcript_reads_the_ledger_once_without_ollama(self):
+    def test_spending_series_is_bound_checked_and_approved(self):
         from monitor import diagnostics
         with self.db as db:
             db.execute("DELETE FROM entries")
@@ -64,53 +64,59 @@ class Runtime(unittest.TestCase):
                 ("2026-04-01", "RUB", "main", -39010, "gas"),
                 ("2025-01-01", "RUB", "old", -22000, "gas")])
         with diagnostics.trace("Lorry", 1):
-            reply = self.request("Lorry, please check how much did I spend on gas each month?")
+            reply = self.request("Lorry, please check how much did I spend on gas each month?",
+                                 lookup("aggregate"), '{"group_by":"month","category":"gas"}',
+                                 '{"goals":["Calculate gas per month"]}', finding(), judge(),
+                                 "Fuel costs varied.", ruling())
         record = diagnostics.snapshot()["last"]
-        self.assertEqual([t[0] for t in record["checks"]], ["monthly_category"])
+        self.assertEqual([t[0] for t in record["checks"]], ["aggregate"])
         self.assertFalse(record["issue"])
-        self.assertEqual(record["calls"], 0)
-        self.assertEqual(reply.splitlines()[1:-1], [
+        calls = self.model.call_args_list
+        self.assertEqual([c.kwargs["stage"] for c in calls],
+                         ["select", "bind", "goal", "assistant", "verify", "answer", "final"])
+        self.assertNotIn("arguments", calls[0].args[2]["properties"])
+        self.assertNotIn("tools", calls[1].args[1])
+        self.assertEqual(calls[1].args[2]["required"], ["group_by", "category"])
+        self.assertNotIn("amount", calls[1].args[2]["properties"])
+        self.assertEqual(reply, "Lorry · " + calls[-1].args[1]["draft"])
+        self.assertEqual(reply.splitlines()[2:-1], [
             "2026-04 · 390.10 RUB", "2026-02 · 0.00 RUB", "2026-01 · 609.55 RUB",
             "2026-01 · 10.10 USD", "2025-01 · 220.00 RUB"])
-        self.assertNotIn("Private station", reply)
+        self.assertNotIn("Private station", str(calls))
         self.assertIn("incomplete", reply)
         self.assertEqual(self.db.execute("SELECT count(*) FROM entries").fetchone()[0], 8)
-        limited = self.request("Lorry, show my fuel spending by month in 2026 in RUB")
-        self.assertIn("609.55 RUB", limited)
-        self.assertNotIn("USD", limited)
-        self.assertNotIn("2025", limited)
-        self.assertIn("No imported entries", self.request("Lorry, how much did I spend on gas each month in EUR?"))
 
-    def test_monthly_lookup_preserves_scope_and_supports_continuation(self):
-        import lorry
-        for text in ("Check how much I spent on public transport every month",
-                     "How much did I spend each month on public transport?",
-                     "Show my public transport expenses by month"):
-            self.assertEqual(lorry.monthly_category_request(text), ("public transport", None, None, 1))
-        for text in ("How much did I spend on gas each month at Shell?",
-                     "How much did I spend on gas each month and on food?",
-                     "What are my average monthly gas expenses?",
-                     "How much did I spend on gas last month?",
-                     "Set my gas budget to 2000 each month", "Don't show my gas spending by month",
-                     "Check how much I spent on gas each month for account Main"):
-            self.assertIsNone(lorry.monthly_category_request(text), text)
+    def test_aggregate_filters_paging_and_changes(self):
+        import evidence
         with self.db as db:
             db.execute("DELETE FROM entries")
-        self.assertIn("No statements", self.request("Lorry, show my gas spending by month"))
-        with self.db as db:
             db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
-                              VALUES(?,'RUB','test','private',-123,'groceries')""",
-                           [(f"2020-{i:02d}-02",) for i in range(1, 10)])
-        with patch.object(lorry, "MONTHLY_PAGE_SIZE", 8):
-            first = self.request("Lorry, show my groceries spending by month in 2020 in RUB")
-            self.assertIn("2020-09 · 1.23 RUB", first)
-            self.assertNotIn("2020-01 ·", first)
-            follow = first.split("More months · ")[1]
-            self.assertIn("in 2020 in RUB page 2", follow)
-            second = self.request(follow)
-            self.assertIn("2020-01 · 1.23 RUB", second)
-            self.assertNotIn("2020-02 ·", second)
-            self.assertNotIn("More months", second)
+                              VALUES(?,?,?,?,?,'groceries')""", [
+                ("2025-12-31", "RUB", "main", "Market", -230),
+                ("2026-01-01", "RUB", "main", "Market", -123),
+                ("2026-01-08", "RUB", "main", "Market", -350),
+                ("2026-01-08", "RUB", "main", "Bakery", -999),
+                ("2026-01-08", "RUB", "other", "Market", -999),
+                ("2026-01-08", "USD", "main", "Market", -999)])
+        args = dict(category="groceries", currency="RUB", account="main", merchant="market")
+        for group, operation, expected in [
+                ("week", "sum", [("2026-01-05", "3.50"), ("2025-12-29", "3.53")]),
+                ("month", "peak", [("2026-01", "4.73")]),
+                ("year", "change", [("2026", "4.73"), ("2025", "2.30")])]:
+            filters = dict(args, group_by=group, operation=operation)
+            with patch.object(capabilities, "SERIES_SIZE", 1):
+                pages = [capabilities.aggregate(self.db, page=i+1, **filters) for i in range(len(expected))]
+            self.assertEqual([(r["period"], r["amount"]) for p in pages for r in p["rows"]], expected)
+            self.assertTrue(all(evidence.validate_report(p, filters) for p in pages))
+            self.assertIsNone(pages[-1]["next_page"])
+        self.assertEqual(pages[0]["rows"][0]["change"], "2.43")
+        self.assertEqual(pages[0]["next_page"], 2)
+        self.assertTrue(evidence.claim_gap("2025 · 4.73 RUB", {"R1": pages[0], "R2": pages[1]}))
+        self.assertTrue(evidence.claim_gap("2026 · 4.73 USD", {"R1": pages[0], "R2": pages[1]}))
+        pages[0]["rows"][0]["change"] = "2.44"
+        self.assertFalse(evidence.validate_report(pages[0], filters))
+        empty = capabilities.aggregate(self.db, **args, group_by="month", end="2024-01-01")
+        self.assertEqual(empty["rows"], [])
 
     def test_category_retry_reports_only_registered_field_names(self):
         import agents
@@ -122,7 +128,7 @@ class Runtime(unittest.TestCase):
                             ({}, "category_summary.category missing")]:
             bad = lookup("category_summary", arguments=args)
             with diagnostics.trace("Lorry", 12):
-                reply = self.request(prompt, bad, bad)
+                reply = self.request(prompt, lookup("category_summary"), json.dumps(args), bad)
             self.assertIn("Which spending category", reply)
             self.assertNotIn("Local model invalid", reply)
             self.assertEqual(self.model.call_args.args[2]["properties"]["arguments"]["required"], ["category"])
@@ -169,7 +175,7 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
         self.request("Lorry, how much did I earmark for the third month of 2028?",
-                     lookup("plan", arguments=dict(month="2028-03", currency="RUB"), final_read=True),
+                     lookup("plan", final_read=True), '{"month":"2028-03","currency":"RUB"}',
                      "55,500 RUB.")
         report = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(report["month"], "2028-03")
@@ -188,7 +194,8 @@ class Runtime(unittest.TestCase):
         from monitor import diagnostics
         bad = decision("propose_target", arguments=dict(category="housing", amount=8900, day="2027-01-01"))
         with diagnostics.trace("Lorry", 12):
-            answer = self.request("Lorry, put aside 8900 for my place", bad, bad)
+            answer = self.request("Lorry, put aside 8900 for my place", lookup("propose_target"),
+                                  json.dumps(json.loads(bad)["arguments"]), bad)
         self.assertIn("No change made", answer)
         self.assertTrue(answer.endswith("?"))
         data, schema = self.model.call_args.args[1:3]
@@ -217,10 +224,10 @@ class Runtime(unittest.TestCase):
         reply = self.request(prompt, decision("finish", "One matching transfer."))
         self.assertIn("No changes made", reply)
         self.assertFalse(planning.saved(self.db, "RUB", self.month))
-        reply = self.request(prompt, decision("transactions", arguments={"include": "debits"}),
+        reply = self.request(prompt, decision("transactions"), '{"include":"debits"}',
                              decision("record_rent"), decision("finish", "One matching transfer."))
         self.assertIn("Saved 34,000.00 RUB", reply)
-        self.assertEqual(len(self.model.call_args_list[1].args[1]["observations"]), 2)
+        self.assertEqual(len(self.model.call_args_list[2].args[1]["observations"]), 2)
 
     def test_currency_continuation_and_receipt_replay(self):
         with self.db as db:
@@ -261,8 +268,7 @@ class Runtime(unittest.TestCase):
         reply = self.request("Lorry, put aside 55000 RUB for me.", claim, claim)
         self.assertNotIn("saved", reply)
         reply = self.request("Lorry, could we reserve 55k RUB for housing?",
-                             lookup("propose_target", arguments=dict(category="housing",
-                                                                       amount=55000, currency="RUB")))
+                             lookup("propose_target"), json.dumps(dict(category="housing", amount=55000, currency="RUB")))
         self.assertIn("No change made", reply)
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
 
@@ -272,7 +278,7 @@ class Runtime(unittest.TestCase):
             proposal = decision("propose_target", final_read=True, arguments=dict(
                 amount=47000, category="housing", period="January"))
             reply = self.request("Okay, put aside 47000 for my place in January", '{"agent":"Lorry"}',
-                                 lookup(**json.loads(proposal)))
+                                 lookup("propose_target", final_read=True), json.dumps(json.loads(proposal)["arguments"]))
             self.assertIn("2027-01 only", reply)
             self.assertIn("47,000.00 RUB", reply)
             self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
@@ -292,7 +298,7 @@ class Runtime(unittest.TestCase):
     def test_invalid_arguments_get_a_focused_repair(self):
         args = dict(category="utilities", amount=675.50)
         reply = self.request("Lorry, reserve 675.50 for the bills next month",
-                             decision("propose_target", arguments=dict(args, day="2027-01-01")),
+                             lookup("propose_target"), json.dumps(dict(args, day="2027-01-01")),
                              decision("propose_target", arguments=dict(args, period="next month")))
         repair = self.model.call_args.args[1]
         self.assertIn("correction", repair)
@@ -321,8 +327,8 @@ class Runtime(unittest.TestCase):
     def test_dated_lookup_keeps_exact_totals_and_separates_possible_transfers(self):
         day = self.last.isoformat()
         question = "Lorry, actually I paid 34000 on " + day
-        choice = lookup("transactions", arguments=dict(start=day, end=day, category="housing", amount=34000))
-        reply = self.request(question, choice, "")
+        choice = json.dumps(dict(start=day, end=day, category="housing", amount=34000))
+        reply = self.request(question, lookup("transactions"), choice, "")
         result = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(result["matched"], 0)
         self.assertEqual(result["signed_total"], "0.00")
@@ -337,7 +343,7 @@ class Runtime(unittest.TestCase):
     def test_empty_search_without_an_amount_discloses_its_scope(self):
         day = self.last.isoformat()
         reply = self.request("Lorry, did anything post on " + day + "?",
-                             lookup("transactions", arguments=dict(start=day, end=day)), "")
+                             lookup("transactions"), json.dumps(dict(start=day, end=day)), "")
         self.assertIn("No imported records matched those filters", reply)
         self.assertIn("excluding transfers", reply)
         self.assertIn(day, reply)
@@ -352,14 +358,14 @@ class Runtime(unittest.TestCase):
                 ((day - timedelta(days=4)).isoformat(), "RUB", -7181),
                 (self.last.isoformat(), "RUB", -7181)])
         args = dict(amount=71.81, day=day.isoformat(), currency="RUB")
-        reply = self.request("Lorry, I paid 71.81 RUB that day", lookup("payment_matches", arguments=args), "")
+        reply = self.request("Lorry, I paid 71.81 RUB that day", lookup("payment_matches"), json.dumps(args), "")
         self.assertIn("71.81 RUB", reply)
         self.assertIn("within three days", reply)
         self.assertIn("#5", reply)
         for text in ("#2", "#3", "#4", "Private", "incomplete"):
             self.assertNotIn(text, reply)
         reply = self.request("Lorry, I paid 72 RUB that day", lookup(
-            "payment_matches", arguments=dict(args, amount=72)), "")
+            "payment_matches"), json.dumps(dict(args, amount=72)), "")
         self.assertIn("no imported debit", reply)
         self.assertIn("including transfers", reply)
         self.assertIn("different date or account?", reply)
@@ -376,7 +382,7 @@ class Runtime(unittest.TestCase):
                            [("Ёлка",)] * 11 + [("Different",)])
         args = dict(merchant="ёлка", start="2020-01-01", end="2020-01-31", currency="RUB")
         self.request("Lorry, what was my January 2020 RUB total at Ёлка?",
-                     lookup("transactions", arguments=args), decision("transactions", arguments=dict(args, page=2)),
+                     lookup("transactions"), json.dumps(args), decision("transactions"), json.dumps(dict(args, page=2)),
                      decision("finish", "110 RUB."))
         first, second = self.model.call_args.args[1]["observations"].values()
         self.assertEqual(first["signed_total"], "-110.00")
@@ -407,7 +413,7 @@ class Runtime(unittest.TestCase):
                        end={"dateTime": "2030-03-04T11:00:00Z"}, summary="Review")]
         with patch.object(secretary, "pages", return_value=events), patch.dict("os.environ", PERSONAL_TZ="UTC"):
             self.request("Jane, check tomorrow's calendar without changing anything",
-                         lookup("calendar", arguments=dict(start="2030-03-04")), decision("finish", "Review."))
+                         lookup("calendar"), '{"start":"2030-03-04"}', decision("finish", "Review."))
         data = self.model.call_args.args[1]
         self.assertNotIn("mail_review", data["tools"])
         self.assertNotIn("private", str(data))
@@ -415,13 +421,13 @@ class Runtime(unittest.TestCase):
 
     @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_queued_read_can_follow_an_array_job_on_second_page(self):
-        rows = [f"{i}|PENDING|0|cpu|Priority" for i in range(1, 12)]
+        rows = [f"{i}|PENDING|0|cpu|Priority" for i in range(1, 11)] + ["11_9|PENDING|0|cpu|Priority"]
         with patch.object(worker, "cluster_read", side_effect=["\n".join(rows), "11_9|PENDING|0|cpu|Priority",
                                                                "11_9|RUNNING"]) as read:
-            self.request("Austin, anything still waiting?", decision("jobs"), decision("jobs", arguments={"page": 2}),
-                         decision("job", arguments={"job_id": "11_9"}), decision("finish", "11_9 started."))
+            self.request("Austin, anything still waiting?", decision("jobs"), "{}", decision("jobs"), '{"page":2}',
+                         decision("job"), '{"job_id":"11_9"}', decision("finish", "11_9 started."))
             read.assert_called_with("job", "11_9")
-            self.assertEqual(self.model.call_args_list[1].args[1]["observations"]["jobs"]["next_page"], 2)
+            self.assertEqual(self.model.call_args_list[2].args[1]["observations"]["jobs"]["next_page"], 2)
 
     @patch.object(worker, "TEAM_PARALLEL", False)
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
@@ -476,6 +482,28 @@ class Runtime(unittest.TestCase):
         self.assertEqual(turn.run(self.model, think=False), ("Covered", "finish"))
         self.assertEqual(self.model.call_args_list[1].args[1]["outstanding"], ["b"])
         with patch.object(worker, "cluster_read") as read:
-            self.request("Austin, inspect the delay", decision("job", arguments={"job_id": "4; command"}),
+            self.request("Austin, inspect the delay", lookup("job"), '{"job_id":"4; command"}',
                          decision("jobs", arguments={"page": True}))
             read.assert_not_called()
+
+        for voice, question, tool, args in [
+            ("Austin", "look into job 42", "job", {"job_id": "94"}),
+            ("Jane", "look at my calendar", "calendar", {"start": "2026-02-30"}),
+            ("Jane", "check meetings", "calendar", {"start": "2026-03-01", "end": "2026-01-01"}),
+            ("Lorry", "chart my gas costs in RUB", "aggregate",
+             {"group_by": "year", "currency": "USD", "category": "gas"}),
+        ]:
+            with self.subTest(tool=tool, args=args):
+                turn = reasoning.Turn(question, "")
+                handler = Mock()
+                turn.register("other", "Other", handler)
+                if voice == "Austin":
+                    turn.register(tool, "Job", handler, job_id=dict(type="string", pattern=worker.JOB_ID, required=True))
+                elif voice == "Jane":
+                    turn.register(tool, "Meetings", handler, start=capabilities.DAY, end=capabilities.DAY)
+                else:
+                    capabilities.finance(turn, self.db)
+                self.model.side_effect = [lookup(tool), json.dumps(args), lookup(tool, arguments=args)]
+                self.assertEqual(turn.run(self.model, think=False)[1], "clarify")
+                self.assertFalse(turn.attempted)
+                handler.assert_not_called()

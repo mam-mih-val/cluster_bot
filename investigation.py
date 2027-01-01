@@ -86,7 +86,7 @@ def add_tools(turn, con):
     def brief_category(value):
         return value["category_detail"] + "\n" + capabilities.overview_summary(value["whole_month"])
 
-    turn.register("category_summary", "One category's total and comparison with prior months alongside monthly spending",
+    turn.register("category_summary", "Current category vs prior average and current household total. For a time series use aggregate.",
                   breakdown, category=category)
     turn.short_reports["category_summary"] = brief_category
     turn.register("trace", "Compare labels and amounts across categories including transfers",

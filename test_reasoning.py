@@ -119,7 +119,7 @@ class Conversations(unittest.TestCase):
 
     def test_large_observation_and_invalid_repeat_are_bounded(self):
         with patch.object(worker, "cluster_read", return_value="PENDING " * 500) as read:
-            self.process("Austin, anything still waiting?", scoped("jobs"), choose("finish", "Partial queue."))
+            self.process("Austin, anything still waiting?", scoped("jobs"), "{}", choose("finish", "Partial queue."))
             read.assert_called_once()
             view = self.model.call_args.args[1]["observations"]["jobs"]
             self.assertEqual(view.strip(), ("PENDING " * 500).strip())
@@ -127,14 +127,14 @@ class Conversations(unittest.TestCase):
     def test_austin_can_follow_a_job_discovered_in_a_queue_read(self):
         with patch.object(worker, "cluster_read", side_effect=["123_4|PENDING|0|cpu|Priority",
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
-            reply = self.process("Austin, anything still waiting?", scoped("jobs"),
-                                 json.dumps(dict(tool="job", arguments={"job_id":"123_4"})),
+            reply = self.process("Austin, anything still waiting?", scoped("jobs"), "{}",
+                                 choose("job"), '{"job_id":"123_4"}',
                                  '{"goals":["Check updated job state"]}', choose("finish"), finding("R1"),
                                  finding("R2"), judge("R1", "R2"), "123_4 has now started.", ruling("R1", "R2"))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["tools"])
-            self.assertIn("123_4", str(self.model.call_args_list[1].args[1]["observations"]["jobs"]))
+            self.assertIn("123_4", str(self.model.call_args_list[3].args[1]["observations"]["jobs"]))
 
 
 class EvidenceCoverage(unittest.TestCase):

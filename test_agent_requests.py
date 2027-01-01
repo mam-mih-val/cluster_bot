@@ -132,12 +132,12 @@ class AgentRequests(unittest.TestCase):
         self.assertIn("1 pending", self.send.call_args.args[1]["reply"])
         self.model.assert_not_called()
         # The selector may still exhaust its generation limit during an investigation.
-        self.model.side_effect = ["", lookup("jobs"), ""]
+        self.model.side_effect = ["", lookup("jobs"), "{}", ""]
         reply = self.process("Austin, investigate the delay")["reply"]
         self.assertIn("42 · PENDING", reply)
         self.assertIn("Priority", reply)
         self.assertNotIn("comparison", reply)
-        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal", "select", "select"])
+        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal", "select", "bind", "select"])
         self.assertFalse(self.model.call_args_list[1].kwargs["think"])
 
     def test_all_jobs_reads_more_than_the_snapshot(self):
@@ -161,14 +161,14 @@ class AgentRequests(unittest.TestCase):
             '{"agent":"Austin"}',
             '{"tool":"jobs","scope":{"intent":"lookup","months":[],"steps":'
             '[{"source":"jobs","after":"none","all_pages":true}]},"final_read":true}',
-            '{"goals":["Read the whole queue"]}', finding("R1", "R2"),
+            "{}", '{"goals":["Read the whole queue"]}', finding("R1", "R2"),
             '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
             "100 through 110 are pending.", ruling("R1", "R2")]
         reply = self.process("Walk me through everything waiting to run from top to bottom.")["reply"]
         self.assertIn("110", reply)
         self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
-                         ["route", "select", "goal", "assistant", "verify", "answer", "final"])
+                         ["route", "select", "bind", "goal", "assistant", "verify", "answer", "final"])
         self.chat.assert_not_called()
 
     def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):

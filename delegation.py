@@ -26,7 +26,7 @@ DESKS = {
         "calendar": ("calendar", "today", "tomorrow", "week", "agenda"),
     },
     "Lorry": {
-        "transactions": ("transactions", "spending", "accounts", "classify"),
+        "transactions": ("transactions", "spending", "accounts", "classify", "aggregate"),
         "budget": ("plan", "budget", "spending_overview", "category", "category_summary"),
         "anomalies": ("recurring", "trace"),
         "reconciliation": ("payment_matches", "rent_history", "payments"),

@@ -24,7 +24,7 @@ def response(*pieces):
 
 
 def first_read(tool, **arguments):
-    return structured(json.loads(lookup(tool, arguments=arguments)))
+    return structured(json.loads(lookup(tool))), structured(arguments)
 
 
 def select(tool, **arguments):
@@ -80,10 +80,10 @@ class Answers(unittest.TestCase):
         return self.send.call_args.args[1]["reply"]
 
     def test_ordinary_question_then_correction(self):
-        answer = self.process("Lorry, how much have I spent on living expenses this month?", first_read("spending_overview"),
+        answer = self.process("Lorry, how much have I spent on living expenses this month?", *first_read("spending_overview"),
                               select("finish"), final("Essential categories total 9,600 RUB. Check #2."))
         self.assertIn("9,600", answer)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True])
         self.assertTrue(all(r["options"]["num_ctx"] == 16384 for r in self.requests))
         self.assertNotIn("format", self.requests[-1])
         self.assertNotIn("tools", self.inputs[-1])
@@ -94,10 +94,10 @@ class Answers(unittest.TestCase):
         self.assertNotIn("hidden", str(lorry.chat_history(self.db)))
         self.assertEqual(diagnostics.snapshot()["last"]["generations"][-1], ("answer", 456, 23, 16384))
         self.process("And what did housing cost?", response({"message": {"content": '{"agent":"Lorry"}'}}),
-                     first_read("category_summary", category="housing"), select("finish"), final("Housing is 1,500 RUB."))
+                     *first_read("category_summary", category="housing"), select("finish"), final("Housing is 1,500 RUB."))
         result = self.process("But I paid roughly 25000 RUB a month in rent",
                               response({"message": {"content": '{"agent":"Lorry"}'}}),
-                              first_read("payment_matches", amount=25000, currency="RUB"),
+                              *first_read("payment_matches", amount=25000, currency="RUB"),
                               select("finish"), final("Check transfer #4. The amount alone cannot confirm rent."))
         self.assertIn("transfer #4", result)
         self.assertIn("1,500 RUB", str(self.inputs[1]["context"]["recent_exchanges"]))
@@ -162,10 +162,10 @@ class Answers(unittest.TestCase):
 
     def test_model_can_request_one_read_and_go_straight_to_reasoning(self):
         decision = response({"message": {"content": lookup("spending_overview", final_read=True)}, "done": True})
-        reply = self.process("Lorry, what does everyday life cost me?", decision,
+        reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}),
                              final("Essential categories total 9,600 RUB."))
         self.assertIn("9,600", reply)
-        self.assertEqual([r["think"] for r in self.requests], [False, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, True])
         self.assertIn("final_read", self.requests[0]["format"]["properties"])
         self.assertNotIn("tools", self.inputs[-1])
         self.assertEqual(self.inputs[-1]["observations"]["spending_overview"]["total"], "9,800.00")
@@ -236,56 +236,45 @@ class Answers(unittest.TestCase):
         self.assertEqual(diagnostics.snapshot()["last"]["context_counts"], {"fallback_select": 1})
 
     def test_slow_thinking_retries_only_answer_and_resets_next_turn(self):
-        decision = structured(json.loads(lookup("spending_overview", final_read=True)))
-
         class SlowStream(io.BytesIO):
             def __iter__(self):
-                yield b'{"message":{"thinking":"private"}}'
+                yield b'{"message":{"thinking":"private","content":" "}}'
+                if issue == "model_timeout":
+                    raise TimeoutError
                 clock.monotonic.return_value += 91
                 yield b'{"message":{"thinking":"still private"}}'
 
-        slow = SlowStream()
-        with patch.object(worker, "time", wraps=worker.time) as clock:
-            clock.monotonic.return_value = 0
-            reply = self.process("Lorry, what does everyday life cost me?", decision, slow,
-                                 final("Essential categories total 9,600 RUB."))
-        self.assertIn("9,600", reply)
-        self.assertTrue(slow.closed)
-        self.assertEqual(self.inputs[1], self.inputs[2])
-        self.assertEqual([r["think"] for r in self.requests], [False, True, False])
-        trace = diagnostics.snapshot()["last"]
-        self.assertEqual(len(trace["checks"]), 1)
-        self.assertEqual(trace["issue"], "model_thinking_limit")
-        self.process("Lorry, what does everyday life cost me?", first_read("spending_overview"),
+        for issue in ("model_timeout", "model_thinking_limit"):
+            with self.subTest(issue=issue), patch.object(worker, "time", wraps=worker.time) as clock:
+                clock.monotonic.return_value = 0
+                slow = SlowStream()
+                decision = structured(json.loads(lookup("spending_overview", final_read=True)))
+                reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), slow,
+                                     final("Essential categories total 9,600 RUB."))
+                self.assertIn("9,600", reply)
+                self.assertTrue(slow.closed)
+                self.assertEqual(self.inputs[2], self.inputs[3])
+                self.assertNotIn("private", str(self.inputs[-1]))
+                self.assertEqual([r["think"] for r in self.requests], [False, False, True, False])
+                trace = diagnostics.snapshot()["last"]
+                self.assertEqual(len(trace["checks"]), 1)
+                self.assertEqual(trace["issue"], issue)
+        self.process("Lorry, what does everyday life cost me?", *first_read("spending_overview"),
                      select("finish"), final("9,600 RUB."))
         self.assertTrue(self.requests[-1]["think"])
-
-    def test_timeout_after_thinking_retries_without_publishing_partial_text(self):
-        class StalledStream(io.BytesIO):
-            def __iter__(self):
-                yield b'{"message":{"thinking":"private","content":" "}}'
-                raise TimeoutError
-
-        decision = structured(json.loads(lookup("spending_overview", final_read=True)))
-        reply = self.process("Lorry, what does everyday life cost me?", decision, StalledStream(),
-                             final("Essential categories total 9,600 RUB."))
-        self.assertIn("9,600", reply)
-        self.assertEqual([r["think"] for r in self.requests], [False, True, False])
-        self.assertNotIn("private", str(self.inputs[-1]))
-        self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
 
     def test_second_limit_uses_checked_report(self):
         def limited():
             return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
         decision = structured(json.loads(lookup("spending_overview", final_read=True)))
-        reply = self.process("Lorry, what does everyday life cost me?", decision, limited(), limited())
-        self.assertEqual(len(self.requests), 3)
+        reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), limited(), limited())
+        self.assertEqual(len(self.requests), 4)
         self.assertNotIn("fragment", reply)
         self.assertIn("9,600", reply)
 
     def test_partial_category_is_distinct_from_household_total(self):
         reply = self.process("Lorry, how much does everyday life cost me?",
-                             first_read("category_summary", category="groceries"), TimeoutError())
+                             *first_read("category_summary", category="groceries"), TimeoutError())
         observation = next(iter(self.inputs[-1]["observations"].values()))
         self.assertIn("8,100.00", observation["category_detail"])
         self.assertEqual(observation["whole_month"]["essentials"], "9,600.00")
@@ -296,15 +285,15 @@ class Answers(unittest.TestCase):
 
     @patch.object(worker, "AGENT_SUPERVISION", False)
     def test_repeated_read_can_finish_without_another_query(self):
-        result = self.process("Lorry, compare my expenses", first_read("spending_overview"),
-                              select("spending_overview"), final("Essential categories total 9,600 RUB."))
+        result = self.process("Lorry, compare my expenses", *first_read("spending_overview"),
+                              select("spending_overview"), structured({}), final("Essential categories total 9,600 RUB."))
         self.assertIn("9,600", result)
         self.assertNotIn("format", self.requests[-1])
         self.assertEqual(len(diagnostics.snapshot()["last"]["checks"]), 1)
-        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(len(self.requests), 5)
 
     def test_unavailable_does_not_publish_transaction_rows_or_lose_followup(self):
-        reply = self.process("Lorry, please explain these outgoings", first_read("transactions"), TimeoutError())
+        reply = self.process("Lorry, please explain these outgoings", *first_read("transactions"), TimeoutError())
         self.assertIn("4 matching records", reply)
         self.assertEqual(diagnostics.snapshot()["last"]["issue"], "model_timeout")
         for value in ("Private label", "signed_total", "rows", "{", "main"):

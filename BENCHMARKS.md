@@ -54,6 +54,21 @@ python3 -m unittest test_budgets test_review_contract test_records test_checked_
 These tests check worker behavior when the model makes specific choices.
 Use the live comparison below to evaluate the model's own choices.
 
+## First-attempt tool selection
+
+```bash
+AGENT_CONTEXT_SIZE=32768 python3 eval_ollama.py --intents
+```
+
+This shorter live check gives each specialist a fresh synthetic context.
+It scores the selected source, the read plan and the validated arguments
+before any read, correction or review. It accepts equivalent defaults such
+as page one. The expected answers are kept outside model prompts.
+The specialist is supplied, so the result excludes coordinator routing and
+answer quality. An unavailable endpoint stops the evaluation. To measure
+generalization after tuning, rotate in fresh phrasings in `INTENTS` and
+keep the expected operations fixed.
+
 ## Run the model comparison
 
 On the Ollama machine, load the same environment and dependencies used by
@@ -68,7 +83,7 @@ python3 benchmark_agents.py --contexts 16384 32768 --repeat 3 --baseline baselin
 ```
 
 Each repetition warms the model, creates temporary databases, then runs
-24 scenarios in order. Some are follow-ups and depend on earlier turns.
+25 scenarios in order. Some are follow-ups and depend on earlier turns.
 The checks cover evidence, tool selection, clarification, expected ledger
 state, unsupported actions, joint synthesis, a changed historical failure
 and an error buried in a long log. Two prompts ask for the same
@@ -79,10 +94,12 @@ and final approval counts. The joint case needs approval from each
 specialist and the coordinator. The report records delegation, the model
 call ceiling and inference serialization settings. Use the same model and
 context with `AGENT_DELEGATION=false` for a separate comparison.
-The final three cases read the January
+Three consecutive cases read the January
 budget, ask for a currency for a housing allocation, and show a preview
 after the currency reply. Each must use zero model calls and preserve the
-saved plan. Keyword checks can miss paraphrases or
+saved plan. The last case checks a monthly fuel breakdown against two
+known totals, verifies the period range and checks final approval when
+delegation is enabled. Keyword checks can miss paraphrases or
 accept misleading answers. Inspect the answers before drawing conclusions.
 A recovered inference issue can still fail the model check.
 

@@ -54,12 +54,12 @@ class SemanticScope(unittest.TestCase):
                       job_id=dict(type="string", pattern="[0-9]+", required=True))
         plan = scope(step("history"), step("job", after="history"), intent="investigate")
         ask = Mock(side_effect=[decision("history", scope=plan, final_read=True), PLAN,
-                                decision("job", arguments={"job_id": "42"}, final_read=True),
+                                decision("job", final_read=True), '{"job_id":"42"}',
                                 verdict("complete", "Memory.", ["R1", "R2"]), "Job 42 ran out of memory."])
         reply, status = turn.run(ask, think=False)
         self.assertEqual(status, "finish")
         self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list],
-                         ["select", "goal", "select", "verify", "answer"])
+                         ["select", "goal", "select", "bind", "verify", "answer"])
         self.assertNotIn("finish", ask.call_args_list[2].args[2]["properties"]["tool"]["enum"])
         self.assertEqual(evidence.checkpoint(turn, status, reply)["read_scope"], plan)
 

@@ -127,11 +127,33 @@ def _cents(value):
     return int(value.replace(",", "").replace(".", ""))
 
 
+def _valid_series(value, arguments):
+    filters = ("category", "group_by", "currency", "start", "end", "account", "merchant")
+    if (any(value[k] != arguments.get(k) for k in filters)
+            or value["operation"] != arguments.get("operation", "sum")):
+        return False
+    width = {"week": 10, "month": 7, "year": 4}[value["group_by"]]
+    seen = set()
+    for row in value["rows"]:
+        period, currency = row["period"], row["currency"]
+        if (len(period) != width or (period, currency) in seen or _cents(row["amount"]) < 0
+                or not re.fullmatch("[A-Z]{3}", currency)
+                or value["currency"] and currency != value["currency"]):
+            return False
+        seen.add((period, currency))
+        if "change" in row and (value["operation"] != "change" or row["previous_period"] >= period
+                                or _cents(row["amount"]) - _cents(row["previous_amount"]) != _cents(row["change"])):
+            return False
+    return True
+
+
 def validate_report(value, arguments):
     """Cross-check structured facts before marking a read usable."""
     if not isinstance(value, dict):
         return True
     try:
+        if value.get("source") == "spending series":
+            return _valid_series(value, arguments)
         if value.get("source") in ("monthly spending", "imported ledger"):
             if not isinstance(value["currency"], str):
                 return False
@@ -184,6 +206,10 @@ def page_conflicts(pages):
         for name in ("matched", "signed_total", "currency", "start", "end", "scope"):
             if any(page.get(name) != first.get(name) for page in group):
                 return ["Page totals or scope changed during the lookup."]
+        if first.get("source") == "spending series":
+            keys = [(row["period"], row["currency"]) for page in group for row in page["rows"]]
+            if len(keys) != len(set(keys)):
+                return ["Duplicate spending periods across pages."]
         if first.get("source") == "imported ledger":
             rows = [row for page in group for row in page["rows"]]
             if len({row["id"] for row in rows}) != len(rows):
@@ -373,6 +399,12 @@ def _jobs(sources):
     if len(tools) != 1 or not tools <= {"jobs", "failed", "history"} or pages != chain:
         complete = False
     return records, counts if complete else None
+
+
+def job_ids(question, sources):
+    """IDs in the owner's text or identified as jobs in usable observations."""
+    jobs, _ = _jobs(sources)
+    return set(re.findall(rf"\b{ID}\b", question)) | jobs.keys()
 
 
 def job_gap(text, sources):
@@ -584,6 +616,22 @@ def claim_gap(text, sources):
     gap = job_gap(text, sources)
     if gap:
         return gap
+    if sources and all(isinstance(v, dict) and v.get("source") == "spending series" for v in sources.values()):
+        supported = defaultdict(set)
+        for value in sources.values():
+            for row in value["rows"]:
+                cur = row["currency"]
+                supported[row["period"]].add((Decimal(_cents(row["amount"])) / 100, cur))
+                if "change" in row:
+                    delta = Decimal(_cents(row["change"])) / 100
+                    supported[row["period"]].update(((delta, cur), (abs(delta), cur)))
+                    supported[row["previous_period"]].add((Decimal(_cents(row["previous_amount"])) / 100, cur))
+        for line in text.splitlines():
+            periods = set(re.findall(r"\b[0-9]{4}(?:-[0-9]{2}){0,2}\b", MONEY.sub("", line)))
+            expected = set().union(*(supported[p] for p in periods)) if periods else set().union(*supported.values())
+            if set(money_mentions(line)) - expected:
+                return "I couldn't verify a spending amount for the reported period and currency."
+        return ""
     amounts, periods = set(), set()
     monthly = _monthly(sources)
     if monthly:

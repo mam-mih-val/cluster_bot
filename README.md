@@ -467,8 +467,15 @@ A plan can name up to six distinct sources, require all pages, specify
 comparison months and identify prerequisites. For example, Austin can
 check recent runs before looking up a particular job. The selector gets
 one ready assignment at a time while the plan has unfinished sources.
-The worker validates the actual arguments and blocks dependent tools
-until their prerequisites succeed. The plan cannot grant Gmail access,
+When several tools are available, the selector chooses a source and
+scope from short descriptions. It cannot supply arguments in that decision.
+For a tool with inputs, a separate fast `bind` call receives only that
+tool's field definitions, the request, context and usable observations.
+For a single available tool, selection and binding share one call.
+Fixed reads need no generated arguments. The worker validates field types,
+calendar dates, and date order. Austin checks proposed job IDs against the
+request, previous job reference and fresh records. Dependent tools stay
+blocked until their prerequisites succeed. The plan cannot grant Gmail access,
 change the specialist, propose a draft or authorize a write.
 
 The worker allows four reads for ordinary requests, six for comparisons and multi-source
@@ -720,6 +727,16 @@ python3 benchmark_agents.py --offline --contexts 16384 32768 --repeat 20 --outpu
 ```
 
 #### Test the configured local model
+
+For a quick check of the worker without Ollama, run
+`python3 -m unittest test_runtime test_semantic_scope test_delegation`.
+Use `python3 -m unittest discover` for the full regression suite.
+
+To measure how well the local model selects tools and fills their inputs
+on the first attempt, run `python3 eval_ollama.py --intents`. The eight
+English and Russian prompts cover all three specialists. This mode
+stops before tool execution. It prints the expected and selected inputs.
+See [the benchmark guide](BENCHMARKS.md) for interpretation.
 
 From the checkout with the worker environment loaded, run
 `python3 eval_ollama.py`. It uses your local Ollama model, temporary
@@ -1139,19 +1156,22 @@ stay in place.
 
 ### Investigate spending
 
-Ask “Lorry, please check how much did I spend on gas each month?” for
-monthly totals from imported statements. Lorry reads the ledger directly
-without a model call. The report sums debits tagged with the requested
-category across accounts and keeps currencies separate. Fuel and petrol
-map to gas. A zero means the ledger has entries for that month and
-currency but no matching debits. Months with no imported entries are
-absent. Missing statements or incorrect category tags affect the totals.
+Ask “Lorry, please check how much did I spend on gas each month?” or
+“Which week had the highest grocery spending in 2026?” The local model
+chooses a spending category, grouping and filters. Python sums imported
+debits in integer cents, excluding transfers. A single spending series
+includes a worker-generated table alongside Lorry's interpretation. With
+supervision and delegation enabled, the verifier sees the exact draft
+including the table before approval.
 
-For a narrower report, try “Lorry, show my groceries spending by month
-in 2026 in RUB”. Results start with the most recent month. If there are
-more than 72 rows, the reply includes a request for the next page with
-the same filters. Questions about specific merchants or accounts, averages
-or causes use the other lookup and investigation paths.
+Group by week (Monday start), month or year. You can ask for changes
+since the previous recorded period, or the highest periods including ties.
+Optional filters include inclusive dates, currency, account and merchant.
+Each currency stays separate. Zero means the ledger has entries for that
+period and currency but no matching debits. Missing periods are unknown.
+Statements and boundary periods may be incomplete. Incorrect category
+tags affect the totals. Each page contains up to 36 rows, newest first.
+For long ranges, specify a year or ask for a particular page.
 
 For broad questions about living costs, Lorry can retrieve monthly totals
 across all categories, a subtotal using essential category preferences,
@@ -1587,6 +1607,7 @@ only the Ollama image does not configure the worker.
 | --- | ---: | ---: | --- |
 | Plan goals | 1,536 | 2,048 | `AGENT_GOAL_TOKENS` |
 | Select a tool during review | 2,048 | 2,048 | `AGENT_SELECT_TOKENS` |
+| Bind inputs for the selected tool | 384 | 512 | `AGENT_BIND_TOKENS` |
 | Assistant finding | 512 | 1,024 | `AGENT_ASSISTANT_TOKENS` |
 | Lead evidence review | 2,048 | 4,096 | `AGENT_VERIFY_TOKENS` |
 | Reviewed answer | 3,072 | 4,096 | `AGENT_ANSWER_TOKENS` |

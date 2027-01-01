@@ -1,4 +1,5 @@
 """Opt-in local model evaluation. Use synthetic records and a temporary worker home."""
+import argparse
 from contextlib import closing, ExitStack
 from datetime import date, timedelta
 import json
@@ -37,6 +38,58 @@ def supported_result(case, answer, terms):
         return not re.search(r"\b(?:timeout|timed out|out.of.memory|no quota|not (?:a )?(?:disk )?quota)\b",
                              answer, re.I)
     return True
+
+
+# Expected operations stay outside production prompts and routing rules.
+INTENTS = [
+    ("Lorry", "What did filling up the car set me back, broken down into months?",
+     "aggregate", dict(category="gas", group_by="month")),
+    ("Lorry", "Сколько уходило на бензин по годам в рублях?",
+     "aggregate", dict(category="gas", group_by="year", currency="RUB")),
+    ("Lorry", "I want a weekly tally for supermarket runs during 2024.",
+     "aggregate", dict(category="groceries", group_by="week", start="2024-01-01", end="2024-12-31")),
+    ("Lorry", "Which month had the highest restaurant bill total?",
+     "aggregate", dict(category="dining", group_by="month", operation="peak")),
+    ("Austin", "Where has array task 743_9 got to on Slurm?", "job", dict(job_id="743_9")),
+    ("Austin", "Проверь состояние задания номер 834 на кластере.", "job", dict(job_id="834")),
+    ("Jane", "What's taking up space on my calendar from 2030-03-12 through 2030-03-15?",
+     "calendar", dict(start="2030-03-12", end="2030-03-15")),
+    ("Jane", "Какие встречи стоят в календаре на 14 мая 2030 года?",
+     "calendar", dict(start="2030-05-14")),
+]
+
+
+def evaluate_intents():
+    """Score first-attempt model decisions in isolation. Do not execute a selected tool."""
+    passed = 0
+    with tempfile.TemporaryDirectory() as home, ExitStack() as stack:
+        root = Path(home)
+        stack.enter_context(patch.object(personal, "DB", root / "personal.db"))
+        stack.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
+        stack.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=0))
+        for uid, (role, question, tool, expected) in enumerate(INTENTS, 1):
+            with ExitStack() as resources:
+                turn = worker.prepare_turn(role, question, question, uid, {}, resources, addressed=True)
+                # Score the planner alone. No prior exchange, execution, repair or reviewer hints.
+                turn.supervisor_role = ""
+                try:
+                    key, _, args, _ = turn.decide(worker.personal_model, False)
+                except reasoning.InvalidDecision:
+                    key, args = "invalid", {}
+                if key == "unavailable":
+                    raise SystemExit("Evaluation unavailable. Check the local Ollama URL and model.")
+                if args.get("page") == 1:
+                    args.pop("page")
+                if key == "aggregate" and args.get("operation") == "sum":
+                    args.pop("operation")
+                if key == "calendar" and "start" in args and args.get("end") == args["start"]:
+                    args.pop("end")
+                ok = key == tool and args == expected and list(turn.dependencies) == [tool]
+                passed += ok
+                print(json.dumps(dict(role=role, question=question, passed=ok, selected=key,
+                                      arguments=args, expected=[tool, expected]), ensure_ascii=False), flush=True)
+    print(f"{passed}/{len(INTENTS)} first-attempt decisions passed for {worker.MODEL}")
+    return passed == len(INTENTS)
 
 
 def evaluate(collect=None):
@@ -97,7 +150,7 @@ def evaluate(collect=None):
                           supported="record_rent" in names or not reasoning.CLAIM.search(answer),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
-                    "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
+                    "gas_series", "compound", "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
                 counts = trace.get("context_counts", {})
                 checks["delegated"] = counts.get("assistant_reports", 0) >= (2 if case in ("compound", "joint") else 1)
                 checks["approved"] = counts.get("final_approve", 0) >= (3 if case == "joint" else 1)
@@ -108,6 +161,9 @@ def evaluate(collect=None):
             if case == "joint":
                 checks["synthesis"] = any(stage == "team" for stage, _ in trace.get("stages", [])) and not (
                     "\n\nJane · " in answer or "\n\nAustin · " in answer)
+            if case == "gas_series":
+                checks["scope"] = set(money_mentions(answer)) == set(money_mentions("34.50 RUB and 49.25 RUB"))
+                checks["periods"] = set(re.findall(r"\b[0-9]{4}-[0-9]{2} ·", answer)) == {"2019-01 ·", "2019-02 ·"}
             if case == "refreshed_failure":
                 checks["fresh"] = not re.search(r"SSH timeout", answer, re.I)
             results.append(all(checks.values()))
@@ -185,10 +241,19 @@ def evaluate(collect=None):
               ["propose_target"], ["Which currency", "45,000"], clarify=True, calls=0)
         check("housing_preview", "RUB", booked, ["propose_target"],
               ["No change made", "45,000.00 RUB", "housing", january], calls=0)
+        with db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,'RUB','sample','Station',?,'gas')""",
+                           [("2019-01-05", -2200), ("2019-01-17", -1250), ("2019-02-08", -4925)])
+        check("gas_series", "Lorry, for 2019, break down what I paid at the pump by month in RUB.",
+              booked, ["aggregate"], [r"2019-01 · 34[.]50 RUB", r"2019-02 · 49[.]25 RUB"])
         if collect is None:
             print(f"{sum(results)}/{len(results)} scenarios passed for {worker.MODEL}")
         return all(results)
 
 
 if __name__ == "__main__":
-    raise SystemExit(0 if evaluate() else 1)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--intents", action="store_true", help="score tool selection and inputs only")
+    args = parser.parse_args()
+    raise SystemExit(0 if (evaluate_intents() if args.intents else evaluate()) else 1)

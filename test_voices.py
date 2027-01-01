@@ -138,12 +138,12 @@ class Voices(IsolatedWorker):
                 self.assertIn("invalid", worker.agent_request("Jane, what is due?", "Jane", "what is due?", 1))
                 read.assert_not_called()
         with (patch.object(worker, "personal_model", side_effect=[
-                decision("tasks"), decision("tomorrow"), decision("finish", "Finish before standup.")]) as model,
+                decision("tasks"), "{}", decision("tomorrow"), decision("finish", "Finish before standup.")]) as model,
               patch.object(worker.secretary, "handle", side_effect=["deadline", "standup"]) as handle,
               patch.object(worker, "relay", return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Jane, get my deadlines plus tomorrow’s appointments"})
             self.assertNotIn("jobs", model.call_args_list[0].args[1]["tools"])
-            self.assertEqual(model.call_args_list[1].args[1]["observations"], {"tasks": "deadline"})
+            self.assertEqual(model.call_args_list[2].args[1]["observations"], {"tasks": "deadline"})
             self.assertEqual(model.call_args.args[1]["observations"]["tomorrow"], "standup")
             self.assertEqual([c.args[1] for c in handle.call_args_list], [["/tasks"], ["/agenda","tomorrow"]])
             self.assertIn("standup", send.call_args.args[1]["reply"])
@@ -223,7 +223,7 @@ class AgentRouting(IsolatedWorker):
                     self.assertIn("live queue", reply)
 
     def test_unaddressed_dispatch(self):
-        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', lookup("jobs"), decision("finish", "live queue")]),
+        with (patch.object(worker,"personal_model",side_effect=['{"agent":"Austin"}', lookup("jobs"), "{}", decision("finish", "live queue")]),
               patch.object(worker,"cluster_read",return_value="live queue") as read,
               patch.object(worker,"relay",return_value={"accepted":True}) as send):
             worker.process({"id":1,"lease":"x","prompt":"Anything still waiting for a compute node?"})
@@ -231,7 +231,7 @@ class AgentRouting(IsolatedWorker):
             self.assertEqual(send.call_args.args[1]["reply"], "Austin · live queue")
         for name, tool in (("Jane","tasks"), ("Lorry","accounts")):
             handler = (worker.secretary, "handle") if name == "Jane" else (worker.personal, "accountant")
-            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}',lookup(tool), decision("finish", "data")]),
+            with (patch.object(worker, "personal_model", side_effect=['{"agent":"'+name+'"}',lookup(tool), *(["{}"] if name == "Jane" else []), decision("finish", "data")]),
                   patch.object(*handler, return_value="data"),
                   patch.object(worker,"relay",return_value={"accepted":True}) as send):
                 worker.process({"id":1,"lease":"x","prompt":"Which items have I got on file?"})
