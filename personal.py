@@ -23,7 +23,6 @@ import zipfile
 
 import lorry
 import planning
-import routing
 import providers
 from lorry import RULES, fmt
 
@@ -1477,18 +1476,21 @@ def read_finance(con, cmd, job_id, ask):
     return accountant(con, cmd.split(), lambda: {})
 
 
-def finance_request(con, job, original, reference, question, personal_model, relay, on_issue):
+def finance_request(con, job, original, reference, question, personal_model, relay, on_issue, *, request):
     words = job["prompt"].split()
 
     def scan(db, scope):
         return scan_vendors(job, db, scope, relay, personal_model, on_issue)
 
-    if plan := planning.parse(job["prompt"]):
-        # A model-selected read or a rewritten follow-up must never become a write.
-        if plan.action != "show" and planning.parse(routing.address(original)[1]) != plan:
-            return planning.HELP
-        return planning.handle(con, plan)
-    intent, args = lorry.ledger_request(job["prompt"]) or (None, None)
+    # Use only the literal owner's parsed fields for natural-language writes.
+    # Shortcuts and rewritten follow-ups have their own command handlers below.
+    intent = args = None
+    if job["prompt"] == request.text:
+        if request.plan:
+            return planning.handle(con, request.plan)
+        intent, args = request.ledger or (None, None)
+    elif not job["prompt"].startswith("/") and not (words[0] == "budget" and original == "/" + job["prompt"]):
+        return "Nothing changed. Please repeat the original request."
     if intent == "reset_help":
         return ("Nothing deleted. /lorry reset immediately removes all entries and import records "
                 "across every account and currency. It keeps budgets, rules, backups and exports. "
@@ -1500,7 +1502,7 @@ def finance_request(con, job, original, reference, question, personal_model, rel
         if not row:
             return f"No debit #{entry}. Nothing changed."
         detail = f"#{entry} · {row[1]} · {fmt(row[3])} {row[2]} · {row[0]}"
-        if intent != "correct_entry" or lorry.ledger_request(routing.address(original)[1]) != (intent, args):
+        if intent != "correct_entry":
             return detail + f". Nothing changed. To correct it, send /category {entry} {category}."
         if row[0] == category:
             return detail + ". Already classified."

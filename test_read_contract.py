@@ -127,13 +127,15 @@ class ReadContract(unittest.TestCase):
             args = dict(group_by="month", category="all", merchant="gas station")
             self.assertEqual(turn.bind_arguments(None, "aggregate", dict(arguments=args), separate=False), args)
 
-    def test_each_merchant_requires_a_separate_read_and_citation(self):
+    @patch.object(lorry, "parse_spending", wraps=lorry.parse_spending)
+    def test_each_merchant_requires_a_separate_read_and_citation(self, parse):
         reply = self.request("Lorry, how much did I spend at Shell and at Aldi?",
                              plan("Check both stores", "transactions"),
                              '{"tool":"transactions","arguments":{"merchant":"Shell"},"final_read":true}',
                              '{"tool":"transactions","final_read":true}', '{"merchant":"Aldi"}',
                              finding("R1", "R2"), judge("R1", "R2"),
                              "Shell totaled 40 RUB. No Aldi matches.", ruling("R1", "R2"))
+        parse.assert_called_once()
         self.assertIn("40 RUB", reply)
         self.assertNotIn("finish", self.model.call_args_list[2].args[2]["properties"]["tool"]["enum"])
         self.assertEqual(set(self.model.call_args.args[1]["required"]), {"R1", "R2"})

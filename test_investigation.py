@@ -71,7 +71,13 @@ class Investigation(unittest.TestCase):
             self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])
             model.reset_mock(side_effect=True)
             self.assertIn("Nothing changed", run("4030 is a housing payment?"))
-            self.assertIn("other → housing", run("4030 is a housing payment"))
+            correction = "4030 is a housing payment"
+            worker.process({"id": 404, "lease": "fake", "voice": "Lorry", "prompt": correction},
+                           original_prompt="Lorry, " + correction + "?")
+            self.assertIn("Nothing changed", send.call_args.args[1]["reply"])
+            with patch.object(worker.lorry, "ledger_request", wraps=worker.lorry.ledger_request) as parse:
+                self.assertIn("other → housing", run(correction))
+                parse.assert_called_once_with(correction)
             self.assertIn("Already classified", run("Lorry, classify transaction 4030 as housing payment"))
             report = run("Lorry, I pay 34000 each month for rent")
             self.assertIn("#4030", report)

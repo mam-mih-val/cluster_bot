@@ -164,7 +164,7 @@ def flo_reference(q, investigate=False):
 def parse_flo(q, *, addressed=False):
     """Recognize status reads. Parse explicit identifiers anywhere in the request."""
     words = q.split()
-    if not words or words[0] in {"update", "pull", "build", "rebuild", "launch", "start", "run", "register", "add"}:
+    if not words or words[0] in {"update", "pull", "build", "rebuild", "launch", "start", "run", "resume", "register", "add"}:
         return None
     if not ({"flo", "flo_env"} & set(words) or addressed and any(RUN_ID.fullmatch(w) for w in words)):
         return None
@@ -360,11 +360,9 @@ def _positive_request(text):
     text = read_phrase(text, preserve_case=True).strip(" ,")
     text = re.sub(r"^(?:пожалуйста,? |можешь |(?:and )?(?:austin|lorry|jane), )", "", text, flags=re.I)
     q = text.casefold()
-    if not denied(q, private=True):
-        return text, set()
     match = EXCLUSION.search(q)
     if not match:
-        return "", set()
+        return ("" if NEGATIVE.search(q) else text), set()
     positive = text[:match.start()].rstrip(", ")
     restriction = text[match.end():]
     if not positive:

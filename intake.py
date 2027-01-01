@@ -14,6 +14,13 @@ import routing
 
 
 @dataclass(frozen=True)
+class Reads:
+    role: str
+    commands: tuple[str, ...]
+    flo: routing.FloRead | None = None
+
+
+@dataclass(frozen=True)
 class Request:
     role: str | None
     text: str
@@ -27,20 +34,42 @@ class Request:
         return routing.phrase(self.text)
 
     @cached_property
-    def parts(self):
-        return tuple(routing.parts(self.text))
+    def reads(self) -> Reads | None:
+        """Only preload a complete set of independent reads for one specialist."""
+        clauses = tuple(routing.parts(self.text))
+        if len(clauses) > 3:
+            return None
+        role, flo = self.role, None
+        commands = []
+        for clause in clauses:
+            phrase = self.phrase if len(clauses) == 1 else routing.phrase(clause)
+            if direct := routing.read(role, phrase):
+                role, command = direct
+            elif role in (None, "Austin") and (target := routing.parse_flo(phrase, addressed=self.role == "Austin")):
+                if self.build_project:
+                    return None
+                role, command, flo = "Austin", "/flo status", target
+            else:
+                return None
+            commands.append(command)
+        return Reads(role, tuple(commands), flo)
 
     @cached_property
     def jane(self):
         return routing.parse_jane(self.text)
 
     @cached_property
-    def build_project(self):
-        return production.build_diagnosis_target(self.text)
+    def production_action(self):
+        return not self.reads and production.normalize(self.text).split()[0] in production.ACTIONS
+
+    def is_action(self, routed):
+        if routed.startswith("/"):
+            return routed.split()[0] in production.ACTIONS
+        return routed == self.text and self.production_action
 
     @cached_property
-    def flo(self):
-        return routing.parse_flo(self.phrase, addressed=self.role == "Austin")
+    def build_project(self):
+        return production.build_diagnosis_target(self.text)
 
     @cached_property
     def plan(self):
@@ -57,14 +86,6 @@ class Request:
     @cached_property
     def purchase(self):
         return lorry.parse_spending(self.text)
-
-    @property
-    def spending(self):
-        return self.purchase and self.purchase.total_read
-
-    @property
-    def category(self):
-        return self.purchase and self.purchase.category_read
 
     @cached_property
     def filters(self):

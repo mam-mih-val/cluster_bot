@@ -462,7 +462,10 @@ filters in Gmail before reading messages. If a sender restriction is
 ambiguous, she asks for clarification.
 
 A short list of exact commands and read shortcuts works without model
-routing. For other requests, the worker validates the local model’s
+routing. For “show my jobs and check my quota”, Austin reuses the two
+reads identified during routing. Only a complete set of up to three
+shortcuts for one specialist qualifies. The worker never treats a clause
+as a separate command. For other requests, it validates the local model’s
 structured selection or investigation plan as a `ReadPlan` before using
 it. The plan can choose only available tools and must cover required
 sources. The worker checks restricted arguments again before each read,

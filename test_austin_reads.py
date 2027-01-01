@@ -28,7 +28,7 @@ class AustinReads(unittest.TestCase):
 
     def turn(self, text):
         turn = reasoning.Turn(text, "", supervisor_role="Austin")
-        worker.austin_tools(turn, {}, {})
+        worker.austin_tools(turn, {})
         turn.configure()
         return turn
 

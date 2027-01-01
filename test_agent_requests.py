@@ -243,11 +243,22 @@ class AgentRequests(unittest.TestCase):
 
     def test_compound_request_executes_both_reads(self):
         self.record_run()
-        reply = self.process("Austin, show flo status and check my quota")["reply"]
+        with patch.object(worker, "route_voice", wraps=worker.route_voice) as route:
+            reply = self.process("Austin, show flo status and check my quota")["reply"]
+            route.assert_called_once()
         self.assertIn("demo/run42", reply)
         self.assertIn("fake queue", reply)
         worker.cluster_read.assert_called_once_with("quota")
         self.assertEqual(set(self.model.call_args.args[1]["observations"]), {"flo_status", "quota"})
+        with closing(production.chain_db()) as db, db:
+            db.execute("INSERT INTO chains VALUES('demo','run99','{}','complete','done')")
+        reply = self.process("Austin, check my quota and show FLO demo/run42 status")["reply"]
+        self.assertIn("demo/run42", reply)
+        self.assertNotIn("demo/run99", reply)
+        with patch.object(worker, "flo_status") as read:
+            reply = self.process("Austin, show FLO run42 status and show FLO run99 status")["reply"]
+            self.assertIn("Which FLO run", reply)
+            read.assert_not_called()
 
     def test_team_is_known_to_all_agents(self):
         for name in worker.VOICES:
