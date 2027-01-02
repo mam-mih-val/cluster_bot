@@ -293,3 +293,71 @@ March through December. The reply used Markdown bullets and included a
 drafting instruction. It missed the benchmark's exact table checks. The
 next merchant turn inherited the changed conversation and failed date
 validation before dispatch. Neither case counts as a benchmark pass.
+
+### Direct operations and checked tables
+
+The follow-up experiment used the same Ollama model, synthetic fixtures,
+context size, temperature and fast settings. The reference scores above
+are from the earlier runs. The updated worker keeps one plain English
+goal, lets the specialist choose common actions directly and binds one
+period to a spending operation. The model assesses whether a result
+answers the request. Python can approve an exact table from one complete
+operation. The separate model review still applies to generated prose and
+combined answers.
+
+The evaluation inputs and pass criteria are unchanged. The
+`final_approve` counter includes both approval methods. The new
+`table_approve` counter records the subset checked by Python. It does
+not imply that the model chose the right query. For example, the housing
+lookup returned 1,500.00 RUB over all history. The fixture expects a
+current-month category lookup, so the coverage check failed even though
+the amount matched.
+
+| Eight-turn sample | Default | Initial one-step | Updated one-step |
+| --- | ---: | ---: | ---: |
+| Turns passing every check | 2/8 | 3/8 | 5/8 |
+| Model calls | 47 | 46 | 45 |
+| Prompt tokens | 36,880 | 15,928 | 14,604 |
+| Generated tokens | 3,318 | 1,096 | 997 |
+| Independent final model reviews | 6 | 4 | 2 |
+| Exact tables approved by Python | 0 | 0 | 4 |
+
+The updated run passed the currency clarification, budget draft,
+explicit confirmation, Russian queue and monthly merchant breakdown.
+Only the confirmation command changed the synthetic ledger. The complete
+queue needed four calls, down from six. Station returned 34.50 RUB in
+January and 49.25 RUB in February, with the rest of the year marked
+unknown. The budget clarification and draft had failed in another
+development run. The sample is small and the model's decisions varied.
+
+In addition to the housing scope miss, two checks failed. Luv tried
+to assign Austin a role description instead of quoting the request.
+The worker stopped after Jane's calendar lookup. The fuel query selected
+individual charges and treated the specialist's name as a merchant.
+The reviewer withheld the answer after a revision. Both model reviews
+in the updated sample were on that one turn. A table approval can also
+belong to an intermediate specialist result such as Jane's calendar.
+
+The eight-turn run started before the last change in `ecaa9a2` that
+rejects a single mention of the specialist's name as a merchant or account.
+The published scores retain the original eight live turns.
+A separate check replayed the first six responses from the recorded
+conversation and ran both spending requests live with the new safeguard.
+It rejected the ambiguous merchant before dispatch. The fuel question
+remained unanswered. The Station breakdown passed again. These rechecks
+are excluded from the comparison.
+
+| Correct first lookup and arguments | Default | Initial one-step | Updated one-step |
+| --- | ---: | ---: | ---: |
+| Lorry | 6/11 | 4/11 | 5/11 |
+| Austin | 2/2 | 2/2 | 2/2 |
+| Jane | 2/2 | 1/2 | 2/2 |
+| **Total** | **10/15** | **7/15** | **9/15** |
+
+Replaying the recorded first decisions against the committed code
+reproduced all 15 operations, arguments and scores. All six misses
+involved Lorry. Three questions about earlier months produced a
+single month or invalid bindings. A merchant-only question lost the
+merchant and gained a category. A monthly breakdown failed validation,
+and a peak request produced ordinary monthly sums. Keep the feature
+opt-in while these scope errors remain.
