@@ -208,3 +208,88 @@ An individual run exits nonzero on any miss. Compare the first lookup
 and the delivered answer separately. Record prompt sizes, model calls,
 approvals and failed checks alongside elapsed time. Shared Ollama traffic
 can affect both latency and the turn deadline.
+
+### Qwen 3.5 9B measurements
+
+The comparison used `qwen3.5:9b` (Q4_K_M), a 16,384-token context and
+temperature zero. The synthetic evaluation process alone contacted the
+owner's Tailscale Ollama endpoint. The worker's loopback-only model policy
+is unchanged. Other requests shared the model during testing, so the
+elapsed times do not establish a speed difference.
+
+| First validated lookup and arguments | Reference | One step at a time |
+| --- | ---: | ---: |
+| Lorry | 6/11 | 4/11 |
+| Austin | 2/2 | 2/2 |
+| Jane | 2/2 | 1/2 |
+| **All roles** | **10/15** | **7/15** |
+
+The reference is the previous full live lookup run. The new first-lookup
+run used the same 15 inputs and stops before any repair. Qwen now selected
+a monthly fuel series without adding a date limit and correctly identified
+the peak dining month. It still confused pooled and separate accounts,
+added a category to a merchant-only request and extended a single calendar
+day into the next day. An inflected currency quote failed the literal
+grounding check. One strict miss supplied the six-month budget default
+explicitly and would have returned the same report. The score includes it.
+
+The eight-turn comparison used `aee0de9` for the default and `8072697`
+for the one-step path. Both used the same ordered cases and fast settings.
+
+| Scenario | Default | One step at a time |
+| --- | --- | --- |
+| `direct_category` | Miss | Pass |
+| `ambiguous` | Miss | Miss |
+| `continuation` | Miss | Miss |
+| `confirmation` | Pass | Pass |
+| `joint` | Miss | Miss |
+| `queue_ru` | Pass | Pass |
+| `gas_series` | Miss | Miss |
+| `merchant_series` | Miss | Miss |
+| **All turns** | **2/8** | **3/8** |
+
+The default used 47 calls with 36,880 prompt tokens and 3,318 generated
+tokens. The one-step run used 46 calls with 15,928 prompt tokens and 1,096
+generated tokens. These are Ollama token counts across the eight scored
+turns, excluding warmup. Some checks stopped earlier on the new path.
+A smaller prompt total alone does not establish better answers.
+
+The new path delivered 1,500.00 RUB for housing and the complete list of
+11 job IDs across two pages. Both paths saved the target only after the
+literal confirmation command. The model asked for the wrong missing
+detail on the budget draft. In the joint request it copied a tool
+description as the assignment. The worker rejected that text before
+dispatch. A separate experiment sending the full request to each role
+also failed to obtain both approvals.
+
+The fuel series stopped on empty optional filters. The merchant series
+retrieved both expected amounts but failed independent approval after
+a revision about missing months. Keep the old planner as the default.
+These are development cases, and a single run does not estimate accuracy
+on new requests.
+
+#### Follow-up checks
+
+After the scored comparison, `d41a393` allowed empty strings for optional
+unconstrained text filters. Required fields, unknown arguments and date
+fields still go through validation. Replaying the first six turns to
+restore context and running the last two live again produced the correct
+ledger reads for both questions. Neither answer passed review. The fuel
+review wanted the missing months identified. The merchant review requested
+an extra total. A revised answer introduced a number without a supporting
+calculation and the evidence check blocked it.
+
+A separate open-ended request about previous months returned both
+currencies from the synthetic ledger. The reviewer withheld the reply
+because the only imported months were years before the current date.
+These follow-ups are excluded from the eight-turn scores.
+
+A second recheck identified gaps in the monthly series in Python. The
+worker limits this to one currency, complete calendar months and a single
+unpaginated result without account splits. Missing months remain unknown.
+The fuel reply passed independent review after one revision. It showed
+34.50 RUB for January, 49.25 RUB for February and unknown spending for
+March through December. The reply used Markdown bullets and included a
+drafting instruction. It missed the benchmark's exact table checks. The
+next merchant turn inherited the changed conversation and failed date
+validation before dispatch. Neither case counts as a benchmark pass.

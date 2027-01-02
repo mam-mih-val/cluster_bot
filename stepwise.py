@@ -1,5 +1,6 @@
 """One goal, one decision, one observation. No generated plan or tool chain."""
 
+from calendar import monthrange
 from datetime import date, timedelta
 import json
 
@@ -124,11 +125,45 @@ def lookup(turn, ask, data, name, item):
     scope["steps"].append(dict(source=key, after="none", all_pages=paged))
 
 
+def missing_months(report):
+    """Gaps in a bounded monthly ledger series are unknown, even between zero totals."""
+    if (report.get("source") != "spending series" or report["group_by"] != "month"
+            or report["operation"] != "sum" or not report["start"] or not report["end"]
+            or report["page"] != 1 or report["next_page"] or report["by_account"]
+            or len({row["currency"] for row in report["rows"]}) != 1):
+        return ""
+
+    first, last = date.fromisoformat(report["start"]), date.fromisoformat(report["end"])
+    if first.day != 1 or last.day != monthrange(last.year, last.month)[1]:
+        return ""
+
+    def index(period):
+        return int(period[:4]) * 12 + int(period[5:7]) - 1
+
+    def month(number):
+        year, offset = divmod(number, 12)
+        return f"{year:04d}-{offset + 1:02d}"
+
+    # Walk only observed periods, even across a large requested date range.
+    cursor = index(report["start"])
+    recorded = sorted(index(row["period"]) for row in report["rows"])
+    gaps = []
+    for end in [*recorded, index(report["end"]) + 1]:
+        if cursor < end:
+            gaps.append(month(cursor) if cursor == end - 1 else f"{month(cursor)} through {month(end - 1)}")
+        cursor = end + 1
+    if not gaps:
+        return ""
+    return "Spending unknown for " + ", ".join(gaps) + " (no imported records in those months)."
+
+
 def result_table(turn):
     """Offer exact, display-ready values. The same evidence and final checks still apply."""
     if len(turn.observations) != 1:
         return turn.series_table()
     value, = turn.observations.values()
+    if isinstance(value, dict) and (gap := missing_months(value)):
+        return turn.series_table() + "\n" + gap
     if isinstance(value, dict) and value.get("source") == "spending totals" and value["rows"]:
         period = value["month"] or " to ".join([value["start"] or "First import", value["end"] or "last import"])
         rows = [f'{value["category"].title()} spending · {period}']

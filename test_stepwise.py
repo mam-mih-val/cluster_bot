@@ -53,6 +53,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(status, "finish")
         self.assertIn("2024-01 · 0.10 RUB", result)
         self.assertIn("Missing periods are unknown", result)
+        self.assertIn("Spending unknown for 2024-03 through 2024-12", result)
         self.assertNotIn("USD", result)
         self.assertTrue(evidence.report(turn, status, result)["verified"])
         calls = self.model.call_args_list
@@ -396,3 +397,18 @@ class Steps(unittest.TestCase):
         ):
             with self.assertRaises(reasoning.InvalidDecision):
                 step_tools.fields(Mock(return_value=args), {}, "", specs)
+
+    def test_month_gaps_only_for_complete_bounded_series(self):
+        report = dict(source="spending series", group_by="month", operation="sum",
+                      start="2023-11-01", end="2024-04-30", page=1, next_page=None, by_account=False,
+                      rows=[dict(period=m, currency="RUB", amount="0.00") for m in ("2024-03", "2023-12")])
+        self.assertEqual(stepwise.missing_months(report),
+                         "Spending unknown for 2023-11, 2024-01 through 2024-02, 2024-04 "
+                         "(no imported records in those months).")
+        for changes in (dict(operation="peak"), dict(group_by="year"), dict(by_account=True),
+                        dict(start=None), dict(end=None), dict(start="2023-11-06"), dict(end="2024-04-29"),
+                        dict(next_page=2), dict(page=2), dict(rows=[]),
+                        dict(rows=report["rows"] + [dict(period="2024-03", currency="USD")]),
+                        dict(start="2023-12-01", end="2023-12-31", rows=report["rows"][1:])):
+            with self.subTest(changes=changes):
+                self.assertEqual(stepwise.missing_months(dict(report, **changes)), "")
