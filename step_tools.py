@@ -120,6 +120,12 @@ def fields(ask, data, prompt, specs, *, stage="bind"):
         args = json.loads(raw)
     except (ValueError, TypeError, RecursionError):
         raise reasoning.InvalidDecision("Supply valid arguments.") from None
+    if isinstance(args, dict):
+        # A blank optional text filter has the adapter's default meaning. Never
+        # drop a required, constrained, fixed or unknown argument.
+        for name, spec in specs.items():
+            if spec == capabilities.TEXT and args.get(name) == "":
+                args.pop(name)
     reasoning.validate(args, specs)
     return args
 

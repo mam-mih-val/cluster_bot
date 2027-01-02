@@ -376,3 +376,23 @@ class Steps(unittest.TestCase):
         self.assertIn("No saved plan", value["report"])
         self.assertNotIn("40000", value["report"])
         self.assertIn("40000", planning.overview(self.db, "RUB", "2024-01"))
+
+    def test_blank_optional_text_is_omitted_but_other_inputs_still_validate(self):
+        turn = self.turn("Monthly fuel spending for 2024 in RUB")
+        answer, status = self.run_turn(
+            turn, goal(), intent("ask_ledger"), intent("period_totals"),
+            '{"group_by":"month","window":"calendar_year","year":2024}',
+            '{"category":"gas","account":"","merchant":"","by_account":false}', intent("finish"), ruling())
+        self.assertEqual(status, "finish")
+        self.assertIn("0.10 RUB", answer)
+        report, = turn.observations.values()
+        self.assertIsNone(report["account"])
+        self.assertIsNone(report["merchant"])
+        for args, specs in (
+            ('{"account":""}', {"merchant": worker.tools.TEXT}),
+            ('{"payee":""}', {"payee": dict(worker.tools.TEXT, required=True)}),
+            ('{"day":""}', {"day": worker.tools.DAY}),
+            ('{"merchant":"  "}', {"merchant": worker.tools.TEXT}),
+        ):
+            with self.assertRaises(reasoning.InvalidDecision):
+                step_tools.fields(Mock(return_value=args), {}, "", specs)
