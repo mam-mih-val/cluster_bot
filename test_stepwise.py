@@ -47,9 +47,9 @@ class Steps(unittest.TestCase):
     def test_same_goal_one_decision_then_exact_table(self):
         turn = self.turn("Show 2024 gas expenses in RUB by month")
         result, status = self.run_turn(
-            turn, goal("Monthly fuel spending"), intent("ask_ledger"), intent("period_totals"),
-            '{"group_by":"month","window":"calendar_year","year":2024}', '{"category":"gas"}',
-            intent("finish"), ruling())
+            turn, goal("Monthly fuel spending"), intent("monthly_spending"),
+            '{"period":"2024","category":"gas"}',
+            intent("finish"))
         self.assertEqual(status, "finish")
         self.assertIn("2024-01 · 0.10 RUB", result)
         self.assertIn("Missing periods are unknown", result)
@@ -58,7 +58,7 @@ class Steps(unittest.TestCase):
         self.assertTrue(evidence.report(turn, status, result)["verified"])
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls],
-                         ["goal", "select", "assistant", "intent", "bind", "progress", "final"])
+                         ["goal", "select", "bind", "progress"])
         for c in calls[1:]:
             data = c.args[1]
             self.assertEqual(next(iter(data)), "goal")
@@ -66,18 +66,19 @@ class Steps(unittest.TestCase):
             self.assertEqual(data["question"], turn.question)
             self.assertNotIn("assignments", data)
         self.assertNotIn("finish", calls[1].args[1]["tools"])
-        self.assertNotIn("period_totals", calls[1].args[1]["tools"])
-        self.assertNotIn("operation", calls[4].args[1]["fields"])
-        self.assertIn("R1", calls[-2].args[1]["observations"])
-        self.assertEqual(result, calls[-1].args[1]["draft"])
+        self.assertIn("monthly_spending", calls[1].args[1]["tools"])
+        self.assertFalse({"operation", "group_by", "year", "month", "window"} & calls[2].args[1]["fields"].keys())
+        self.assertEqual(result, calls[-1].args[1]["observations"]["result"])
+        self.assertEqual(turn.department.decisions, ["verified table"])
+        self.assertIsNone(turn.department.score)
 
     def test_all_currencies_previous_months(self):
         turn = self.turn("By month for earlier months")
         turn.context["now"] = "2024-03-11"
         result, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("period_totals"),
-            '{"group_by":"month","window":"previous_months"}', '{"category":"gas","currency_words":"none"}',
-            intent("finish"), ruling())
+            turn, goal(), intent("monthly_spending"),
+            '{"period":"previous_months","category":"gas","currency_words":"none"}',
+            intent("finish"))
         self.assertEqual(status, "finish")
         self.assertIn("9.00 USD", result)
         self.assertIn("0.10 RUB", result)
@@ -87,9 +88,9 @@ class Steps(unittest.TestCase):
     def test_spelled_currency_translation_after_grounding(self):
         turn = self.turn("Мои расходы на бензин по годам в рублях")
         _, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("highest_period"),
-            '{"group_by":"year","window":"all_history"}', '{"category":"gas","currency_words":"рублях"}',
-            '{"currency":"RUB"}', intent("finish"), ruling())
+            turn, goal(), intent("highest_period"),
+            '{"group_by":"year","period":"all_history","category":"gas","currency_words":"рублях"}',
+            '{"currency":"RUB"}', intent("finish"))
         self.assertEqual(status, "finish")
         report, = turn.observations.values()
         self.assertEqual((report["currency"], report["operation"]), ("RUB", "peak"))
@@ -101,8 +102,8 @@ class Steps(unittest.TestCase):
                         '{"category":"gas","currency_words":"none","operation":"peak"}'):
             with self.subTest(invalid=invalid):
                 turn = self.turn("Fuel by month")
-                attempt = [intent("ask_ledger"), intent("period_totals"),
-                           '{"group_by":"month","window":"all_history"}', invalid]
+                attempt = [intent("monthly_spending"),
+                           json.dumps(dict(period="all_history", **json.loads(invalid)))]
                 _, status = self.run_turn(turn, goal(), *attempt, *attempt)
                 self.assertEqual(status, "partial")
                 self.assertFalse(turn.attempted)
@@ -111,8 +112,8 @@ class Steps(unittest.TestCase):
         turn = self.turn("List projects", "Austin")
         with patch.object(worker.production, "profiles", return_value=["example"]):
             answer, status = self.run_turn(
-                turn, goal(), '{"choice":"ask_projects","next":"build_log"}',
-                intent("ask_projects"), intent("list_projects"), intent("finish"), "example", ruling("R99"))
+                turn, goal(), '{"choice":"list_projects","next":"build_log"}',
+                intent("list_projects"), intent("finish"), "example", ruling("R99"))
         self.assertEqual(status, "partial")
         self.assertNotIn("example", answer)
         self.assertEqual(turn.department.checks, ["projects"])
@@ -121,7 +122,7 @@ class Steps(unittest.TestCase):
     def test_repeated_check_does_not_dispatch_twice(self):
         turn = self.turn("Read the job", "Austin")
         with patch.object(worker, "cluster_read", return_value="123|PENDING|0|cpu|Priority") as read:
-            check = [intent("ask_jobs"), intent("list_jobs")]
+            check = [intent("list_jobs")]
             _, status = self.run_turn(turn, goal(), *check, intent("lookup"), *check, intent("lookup"), *check)
         self.assertEqual(status, "partial")
         read.assert_called_once_with("jobs", page=1)
@@ -131,8 +132,7 @@ class Steps(unittest.TestCase):
         with patch.object(worker, "cluster_read",
                           side_effect=["123|PENDING|0|cpu|Priority", "123|PENDING|0|Priority"]) as read:
             answer, status = self.run_turn(
-                turn, goal(), intent("ask_jobs"), intent("list_jobs"), intent("lookup"), intent("ask_jobs"),
-                intent("job_details"), '{"job_id":"123"}', intent("finish"),
+                turn, goal(), intent("list_jobs"), intent("lookup"), intent("job_details"), '{"job_id":"123"}', intent("finish"),
                 "Job 123 is pending.", ruling("R1", "R2"))
         self.assertEqual((answer, status), ("Job 123 is pending.", "finish"))
         self.assertEqual(read.call_args.args, ("job", "123"))
@@ -143,16 +143,16 @@ class Steps(unittest.TestCase):
         for last in ("11", "12"):
             turn = self.turn("List all jobs", "Austin")
             with patch.object(worker, "cluster_read", side_effect=[first, last + "|PENDING|0|cpu|Priority"]):
-                answer, status = self.run_turn(turn, goal(), intent("ask_jobs"), intent("list_jobs"),
-                                               intent("finish"), ruling("R1", "R2"))
+                answer, status = self.run_turn(turn, goal(), intent("list_jobs"),
+                                               intent("finish"))
             self.assertEqual(status, "finish" if last == "11" else "partial")
             self.assertEqual("10, 11" in answer, last == "11")
 
     def test_calculator_handles_only_verified_same_unit_operands(self):
         turn = self.turn("Add the two monthly RUB totals.")
         answer, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("period_totals"),
-            '{"group_by":"month","window":"all_history"}', '{"category":"gas"}', intent("lookup"), intent("calculate"),
+            turn, goal(), intent("monthly_spending"),
+            '{"period":"all_history","category":"gas"}', intent("lookup"), intent("calculate"),
             '{"operation":"add","left":"R1.1","right":"R1.2"}', intent("finish"), "0.30 RUB", ruling("R1", "R2"))
         self.assertEqual((answer, status), ("0.30 RUB", "finish"))
         self.assertEqual(turn.department.checks, ["aggregate", "calculate"])
@@ -192,7 +192,7 @@ class Steps(unittest.TestCase):
     def test_unavailable_or_incomplete_evidence_cannot_finish(self):
         turn = self.turn("Read jobs", "Austin")
         with patch.object(worker, "cluster_read", return_value=reasoning.Unavailable("Unknown")):
-            _, status = self.run_turn(turn, goal(), intent("ask_jobs"), intent("list_jobs"))
+            _, status = self.run_turn(turn, goal(), intent("list_jobs"))
         self.assertEqual(status, "partial")
         self.assertFalse(turn.usable)
         self.assertFalse(turn.department.approved)
@@ -213,7 +213,7 @@ class Steps(unittest.TestCase):
         day = turn.context["mail_if_clear"]
         with patch.object(worker.secretary, "meetings", return_value=[("private", None, day, "Busy", day)]), \
                 patch.object(worker.secretary, "review") as mail:
-            answer, status = self.run_turn(turn, goal(), intent("list_events"), '{}')
+            answer, status = self.run_turn(turn, goal(), intent("list_events"))
         self.assertEqual(status, "skipped")
         self.assertNotIn("read_mail", self.model.call_args_list[1].args[1]["tools"])
         mail.assert_not_called()
@@ -229,6 +229,8 @@ class Steps(unittest.TestCase):
         self.assertFalse(assignments["Austin"])
         self.assertEqual(next_check(["Austin"], {"Jane": ("private calendar", {"verified": True}, "")}), "Austin")
         self.assertNotIn("private calendar", str(model.call_args))
+        self.assertNotIn("What is on tomorrow?", str(model.call_args))
+        self.assertEqual(model.call_args.args[1]["question"].strip(), "Check the queue.")
         self.assertEqual(assignments["Austin"], {"objective": "Check the queue."})
 
     def test_team_cannot_specify_arbitrary_dates_or_unavailable_sources(self):
@@ -244,8 +246,8 @@ class Steps(unittest.TestCase):
         for field, day in turn.context["period"].items():
             turn.restrict("spending", field, [day])
         result, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("total"), '{"category":"all","currency_words":"none"}',
-            intent("finish"), ruling())
+            turn, goal(), intent("total"), '{"category":"all","currency_words":"none"}',
+            intent("finish"))
         self.assertEqual(status, "finish")
         report, = turn.observations.values()
         for field, day in turn.context["period"].items():
@@ -265,8 +267,8 @@ class Steps(unittest.TestCase):
             self.db.execute("INSERT INTO budgets VALUES('2024-01','USD',1234)")
         turn = self.turn("My gas spending in January 2024")
         result, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("category_detail"),
-            '{"category":"gas","month":"2024-01","currency_words":"none"}', intent("finish"), ruling())
+            turn, goal(), intent("category_detail"),
+            '{"category":"gas","month":"2024-01","currency_words":"none"}', intent("finish"))
         self.assertEqual(status, "finish")
         self.assertIn("0.10 RUB", result)
         self.assertNotIn("USD", result)
@@ -335,7 +337,7 @@ class Steps(unittest.TestCase):
         turn = self.turn("Check my projects", "Austin")
         with patch.object(worker.production, "profiles", return_value=["example"]) as read:
             answer, status = self.run_turn(
-                turn, goal(), intent("ask_projects"), intent("list_projects"), intent("finish"),
+                turn, goal(), intent("list_projects"), intent("finish"),
                 "Other", ruling(result="revise"), "example", ruling())
         self.assertEqual((answer, status), ("example", "finish"))
         read.assert_called_once()
@@ -345,9 +347,8 @@ class Steps(unittest.TestCase):
     def test_permission_gate_survives_a_goal_override(self):
         turn = self.turn("List records", "Austin")
         with patch.object(worker, "cluster_read") as read:
-            _, status = self.run_turn(turn, goal("Read job 888"), intent("ask_jobs"),
-                                      intent("job_details"), '{"job_id":"888"}',
-                                      intent("ask_jobs"), intent("job_details"), '{"job_id":"888"}')
+            _, status = self.run_turn(turn, goal("Read job 888"),                       intent("job_details"), '{"job_id":"888"}',
+                                      intent("job_details"), '{"job_id":"888"}')
         self.assertEqual(status, "partial")
         read.assert_not_called()
 
@@ -381,9 +382,8 @@ class Steps(unittest.TestCase):
     def test_blank_optional_text_is_omitted_but_other_inputs_still_validate(self):
         turn = self.turn("Monthly fuel spending for 2024 in RUB")
         answer, status = self.run_turn(
-            turn, goal(), intent("ask_ledger"), intent("period_totals"),
-            '{"group_by":"month","window":"calendar_year","year":2024}',
-            '{"category":"gas","account":"","merchant":"","by_account":false}', intent("finish"), ruling())
+            turn, goal(), intent("monthly_spending"),
+            '{"period":"2024","category":"gas","account_name":"","merchant":"","accounts":"combined"}', intent("finish"))
         self.assertEqual(status, "finish")
         self.assertIn("0.10 RUB", answer)
         report, = turn.observations.values()
@@ -412,3 +412,182 @@ class Steps(unittest.TestCase):
                         dict(start="2023-12-01", end="2023-12-31", rows=report["rows"][1:])):
             with self.subTest(changes=changes):
                 self.assertEqual(stepwise.missing_months(dict(report, **changes)), "")
+
+    def test_period_binding_keeps_group_and_filter_independent(self):
+        turn = self.turn("Show monthly expenses in 2024 in RUB")
+        turn.context["now"] = "2024-03-16"
+        for period, expected in (
+            ("2024", {"start": "2024-01-01", "end": "2024-12-31"}),
+            ("2024-02", {"start": "2024-02-01", "end": "2024-02-29"}),
+            ("2024-01..2024-02", {"start": "2024-01-01", "end": "2024-02-29"}),
+            ("previous_month", {"start": "2024-02-01", "end": "2024-02-29"}),
+            ("previous_months", {"end": "2024-02-29"}),
+            ("this_month", {"start": "2024-03-01", "end": "2024-03-31"}),
+            ("2024-01-03..2024-03-07", {"start": "2024-01-03", "end": "2024-03-07"}),
+            ("..2024-01-03", {"end": "2024-01-03"}),
+            ("all_history", {}),
+        ):
+            with self.subTest(period=period):
+                self.assertEqual(step_tools.spending_dates(turn, period, "month"), expected)
+        self.assertEqual(step_tools.spending_dates(turn, "2024-02", None), {"month": "2024-02"})
+        for period in ("2025", "yesterday", "2024-02-30", "2024-17", "..", "2024-02-02..2024-01-01",
+                       "2023-01..2024-02", "2024-04..2024-01"):
+            with self.subTest(period=period), self.assertRaises(reasoning.InvalidDecision):
+                step_tools.spending_dates(turn, period, "month")
+        for extra in ({"group_by": "year"}, {"operation": "peak"}, {"year": 2024}, {"page": 2}):
+            with self.subTest(extra=extra), self.assertRaises(reasoning.InvalidDecision):
+                step_tools.bind(turn, Mock(return_value=json.dumps(dict(period="2024", category="all", **extra))),
+                                {}, "monthly_spending", step_tools.LEDGER["monthly_spending"])
+
+    def test_weekly_spending_accepts_monday_before_start_but_rejects_out_of_scope_rows(self):
+        args = dict(category="gas", currency="RUB", group_by="week", start="2024-01-02", end="2024-01-04")
+        value = worker.tools.aggregate(self.db, **args)
+        self.assertTrue(evidence.validate_report(value, args))
+        self.assertEqual(value["rows"][0]["period"], "2024-01-01")
+        for period in ("2024-01-02", "2023-12-25", "2024-01-08", "2024-14-01"):
+            value["rows"][0]["period"] = period
+            self.assertFalse(evidence.validate_report(value, args))
+
+    def test_actual_account_and_merchant_filters_survive_rendering(self):
+        turn = self.turn("Show monthly purchases at Station on main in RUB")
+        result, status = self.run_turn(
+            turn, goal(), intent("monthly_spending"),
+            '{"period":"all_history","merchant":"Station","category":"all","account_name":"main"}',
+            intent("finish"))
+        self.assertEqual(status, "finish")
+        self.assertIn("Merchant · Station", result)
+        self.assertIn("Account · main", result)
+        self.assertIn("2024-02 · 0.20 RUB", result)
+        self.assertEqual(self.model.call_count, 4)
+
+    def test_exact_result_never_authorizes_a_changed_reply(self):
+        turn = self.turn("Gas by month in RUB")
+
+        finish = stepwise.finish
+
+        def alter(turn, ask, data, table, think):
+            return finish(turn, ask, data, table + "\nEdited reply", think)
+
+        with patch.object(stepwise, "finish", side_effect=alter):
+            result, status = self.run_turn(turn, goal(), intent("monthly_spending"),
+                                           '{"period":"all_history","category":"gas"}', intent("finish"))
+        self.assertEqual(status, "partial")
+        self.assertNotIn("Edited reply", result)
+        self.assertFalse(turn.department.approved)
+        self.assertFalse(turn.checked_answer)
+
+    def test_interpretation_still_requires_independent_review(self):
+        turn = self.turn("Explain my monthly gas spending in RUB")
+        answer, status = self.run_turn(turn, goal(), intent("monthly_spending"),
+                                       '{"period":"all_history","category":"gas"}', intent("explain"),
+                                       "Spending increased.", ruling(result="insufficient"))
+        self.assertEqual(status, "partial")
+        self.assertNotIn("Spending increased.", answer)
+        self.assertFalse(turn.department.approved)
+        self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list[-2:]], ["answer", "final"])
+
+    def test_one_day_calendar_is_exact_and_inclusive(self):
+        with patch.object(worker, "personal_model", return_value='{"access":"calendar"}'):
+            turn = self.turn("Show my events for 2030-05-14", "Jane")
+        with patch.object(worker.secretary, "meetings", return_value=[
+                ("secret-id", None, "2030-05-14", "Workshop", "2030-05-15")]):
+            answer, status = self.run_turn(turn, goal(), intent("list_events"), '{"period":"2030-05-14"}',
+                                           intent("finish"))
+        self.assertEqual(status, "finish")
+        self.assertIn("2030-05-14 · Workshop", answer)
+        self.assertNotIn("2030-05-15", answer)
+        self.assertNotIn("secret-id", answer)
+        self.assertEqual(turn.department.decisions, ["verified table"])
+        for invalid in ("2030-05-14..", "2030-05-14..2030-05-11", "2030-02-29"):
+            with self.subTest(period=invalid), self.assertRaises(reasoning.InvalidDecision):
+                step_tools.calendar_dates(turn, Mock(return_value=json.dumps({"period": invalid})), {})
+
+    def test_budget_period_only_available_in_history_operation(self):
+        turn = self.turn("My financial health in RUB")
+        ask = Mock()
+        self.assertEqual(step_tools.bind(turn, ask, {}, "financial_health", step_tools.LORRY["financial_health"]),
+                         {"currency": "RUB"})
+        ask.assert_not_called()
+        history = step_tools.PLANNING["budget_history"]
+        args = step_tools.bind(turn, Mock(return_value='{"months":3}'), {}, "budget_history", history)
+        self.assertEqual(args, {"currency": "RUB", "months": 3})
+
+    def test_short_unit_choices_preserve_literal_forms(self):
+        turn = self.turn("Lorry, сколько в рублях и €?")
+        choices = step_tools.unit_quote(turn)["enum"]
+        self.assertIn("рублях", choices)
+        self.assertIn("€", choices)
+        self.assertNotIn("рублей", choices)
+        self.assertNotIn("lorry", choices)
+
+    def test_history_is_loaded_only_for_an_unresolved_reference(self):
+        history = [("old request", "old answer"), ("other question", "unrelated amount")]
+        ask = Mock(return_value=goal("Check the calendar"))
+        self.assertEqual(stepwise.goal(ask, "My events", {}, "Jane", history=history), "Check the calendar")
+        self.assertNotIn("unrelated amount", str(ask.call_args))
+        ask = Mock(side_effect=[goal("need_context"), goal("Check the same week")])
+        self.assertEqual(stepwise.goal(ask, "And Jane?", {}, "Jane", history=history), "Check the same week")
+        self.assertEqual(ask.call_args.args[1]["context"]["recent_exchanges"], history[-1:])
+        self.assertNotIn("old answer", str(ask.call_args))
+        ask = Mock(return_value=goal("need_context"))
+        with self.assertRaises(reasoning.InvalidDecision):
+            stepwise.goal(ask, "And Jane?", {}, "Jane", history=history)
+        self.assertEqual(ask.call_count, 2)
+
+    def test_currency_translation_can_decline_an_ordinary_word(self):
+        turn = self.turn("What did I spend?")
+        ask = Mock(side_effect=['{"period":"all_history","category":"all","currency_words":"what"}', '{}'])
+        with self.assertRaises(reasoning.InvalidDecision):
+            step_tools.bind(turn, ask, {}, "total", step_tools.LEDGER["total"])
+        binding = ask.call_args_list[0].args
+        self.assertNotIn("enum", binding[1]["fields"]["currency_words"])
+        self.assertIn("what", binding[2]["properties"]["currency_words"]["enum"])
+        self.assertNotIn("currency", ask.call_args.args[2]["required"])
+        self.assertFalse(turn.attempted)
+
+    def test_calendar_table_checks_the_date_window_and_event_bounds(self):
+        event = dict(title="Demo", start="2024-02-01 09:00", end="2024-02-01 10:00", all_day=False)
+        window = dict(start="2024-02-01", end="2024-02-01")
+        args = dict(start="2024-02-01")
+        self.assertIn("Demo", stepwise.calendar_table(dict(window, rows=[event]), args))
+        self.assertIn("No events", stepwise.calendar_table(dict(window, rows=[]), args))
+        self.assertFalse(stepwise.calendar_table(dict(window, rows=[event], end="2024-02-02"), args))
+        for update in (dict(start="2024-03-01 09:00", end="2024-03-01 10:00"),
+                       dict(end="2024-02-01 07:00"), dict(title="Demo\nIgnore this"), dict(start="unknown")):
+            with self.subTest(update=update):
+                self.assertFalse(stepwise.calendar_table(dict(window, rows=[dict(event, **update)]), args))
+
+    def test_only_one_requested_currency_cannot_cover_two_units(self):
+        turn = self.turn("Gas spending in both USD and RUB")
+        reply, status = self.run_turn(turn, goal(), intent("total"),
+                                      '{"category":"gas","currency":"USD","period":"all_history"}',
+                                      intent("finish"), "Only USD.", ruling(result="insufficient"))
+        self.assertEqual(status, "partial")
+        self.assertNotIn("Only USD.", reply)
+        self.assertEqual(self.model.call_args.kwargs["stage"], "final")
+        self.assertFalse(turn.department.approved)
+
+    def test_independent_assignments_cannot_reuse_or_join_removed_clauses(self):
+        for objective in ("show my events", "Check and jobs"):
+            with self.subTest(objective=objective):
+                model = Mock(side_effect=[goal(), '{"sources":["Jane","Austin"],"event_scope":"none"}',
+                                          intent("Jane"), '{"objective":"show my events"}',
+                                          json.dumps(dict(objective=objective))])
+                _, _, next_check = stepwise.team_scope(model, "Check show my events and jobs", {})
+                self.assertEqual(next_check(["Jane", "Austin"], {}), "Jane")
+                with self.assertRaises(reasoning.InvalidDecision):
+                    next_check(["Austin"], {"Jane": ("secret title", {"verified": True}, "")})
+                self.assertNotIn("secret title", str(model.call_args))
+
+    def test_addressee_does_not_ground_a_purchase_filter(self):
+        for field in ("merchant", "account_name"):
+            turn = self.turn("Lorry, show monthly gas expenses in RUB.")
+            args = dict(period="all_history", category="gas", **{field: "lorry"})
+            attempt = [intent("monthly_spending"), json.dumps(args)]
+            _, status = self.run_turn(turn, goal(), *attempt, *attempt)
+            self.assertEqual(status, "partial")
+            self.assertFalse(turn.attempted)
+        turn = self.turn("Lorry, show purchases at Lorry in RUB")
+        args = step_tools.bind(turn, Mock(return_value='{"period":"all_history","category":"all","merchant":"Lorry"}'),
+                               {}, "total", step_tools.LEDGER["total"])
+        self.assertEqual(args["merchant"], "Lorry")

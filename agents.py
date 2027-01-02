@@ -186,6 +186,8 @@ def detail(role, errors_only):
                        ("approve", "revise", "investigate", "insufficient") if counts.get("final_" + name)]
             if rulings:
                 lines.append("Final review · " + " · ".join(rulings))
+            if counts.get("table_approve"):
+                lines.append(f"Exact tables verified by Python · {counts['table_approve']}")
             if last.get("verdicts"):
                 lines.append("Reviews · " + " → ".join(last["verdicts"]))
             if last.get("stages"):

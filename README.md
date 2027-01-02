@@ -553,10 +553,16 @@ resume through the existing planner so their validated scope is preserved.
 
 Luv's intake and Jane's private-source authorization run as before.
 For a new specialist request the model states the goal in plain English.
-Each subsequent decision starts with that goal and the owner's wording.
-The model sees a short menu of available tools and picks one action.
-Only that action's arguments are requested. A tool group such as the
-ledger narrows the menu to relevant operations for one more decision.
+Each next action starts with that goal and the owner's wording. For a
+new goal the previous exchange is supplied only if the model asks to
+resolve a reference. A pending clarification keeps its original goal
+when the owner answers it.
+
+The model picks one action. Only the arguments for that action are
+requested. Common spending, job and project reads are available directly.
+A group such as payment investigations opens a smaller set of operations.
+The worker runs the selected operation and checks its results. Tools do
+not start their own planning loops.
 
 | Role | Available operations |
 | --- | --- |
@@ -565,21 +571,46 @@ ledger narrows the menu to relevant operations for one more decision.
 | Austin | List jobs, inspect one job, check a project or FLO run, or read a resource measurement. |
 | Jane | Read authorized calendar events, tasks or mail, identify an organizer or prepare a reminder draft. |
 
-The worker follows validated page links within one list operation. After
-each result the model can finish, request one more lookup, or ask for a
-missing detail. The choice receives short summaries. The answer and
-independent reviewer use the current observations. Exact lists and tables
-can go directly to review. A rejected draft never reaches the owner.
+The worker follows validated pages within a list operation. After each
+result the model decides whether it answers the question, needs an
+explanation, requires another lookup or needs clarification.
+
+For a single complete read, the model can see the exact table the owner
+would receive. If the model decides it answers the question, Python
+checks the evidence and rebuilds the table before delivery. This covers
+eligible spending totals, category amounts, spending series, calendar
+listings and complete Slurm ID lists. The worker checks the returned
+scope, page coverage and relevant amounts, dates or IDs. It rejects
+altered text. The `table_approve` counter identifies these approvals in
+the request diagnostics. They have no model review score.
+
+The model still interprets what the owner meant. A valid table can answer
+the wrong question if the model chose the wrong period or filters.
+Explanations, recommendations, other model-written replies and joint
+synthesis still need independent model review. The existing draft
+permission checks and explicit commands for changes remain in force.
 
 Spending totals and time series use integer cents in SQL. Lorry's
 calculator adds or subtracts two same-currency amounts by reference.
 It accepts neither expressions nor arbitrary amounts. The worker handles
-calendar bounds and currency codes. The model interprets the owner's
-words, including the distinction between a grouping and a date limit.
+calendar bounds. For example, `monthly_spending` with `period="2024"`
+and `category="gas"` uses January 1 through December 31 and groups the
+records by month. Weekly and yearly totals are separate operations.
+A single date on Jane's calendar covers just that day. A date range
+includes both endpoints.
+
+The worker uses explicit currency codes from the owner's message. If
+the model quotes a spelled-out unit, a separate translation can return
+an ISO code or decline the quote. A rejected quote cannot supply a
+currency filter. No currency conversion is performed. A single mention of
+the specialist's own name is ambiguous and cannot supply an account or
+merchant filter.
 
 Joint requests first establish which domains the owner requested.
 Luv selects from the remaining authorized sources. Each assignment
-uses the owner's wording. An event-dependent lookup still requires dates
+uses the owner's wording. For independent assignments, Luv quotes from
+the portions of the request that have not yet been assigned. An
+event-dependent lookup still requires dates
 from Jane's verified calendar result. Team reconciliation and final
 approval remain in place. The one-step path runs consultations serially,
 including when `TEAM_PARALLEL=true`.
@@ -726,7 +757,7 @@ every change. Context and reply size can further limit long listings.
 
 #### Assistants and final approval
 
-Read-only questions use the same local model in separate calls.
+The default planner uses the same local model in separate calls.
 The worker assigns checks before fetching records. Both direct and
 divided work require evidence review and final approval.
 

@@ -147,12 +147,24 @@ def _valid_series(value, arguments):
             or value["operation"] != arguments.get("operation", "sum")):
         return False
     width = {"week": 10, "month": 7, "year": 4}[value["group_by"]]
+
+    def bucket(day):
+        parsed = date.fromisoformat(day)
+        if width == 10:
+            # Weekly groups are labelled by Monday, even when the query starts mid-week.
+            return date.fromordinal(parsed.toordinal() - parsed.weekday()).isoformat()
+        return parsed.isoformat()[:width]
+
+    first = bucket(value["start"]) if value["start"] else None
+    last = bucket(value["end"]) if value["end"] else None
+    suffix = {10: "", 7: "-01", 4: "-01-01"}[width]
     seen = set()
     for row in value["rows"]:
         period, currency = row["period"], row["currency"]
         account = row.get("account")
-        if width == 7:
-            date.fromisoformat(period + "-01")
+        if (bucket(period + suffix) != period or first and period < first or last and period > last
+                or value.get("account") and account and value["account"] != account):
+            return False
         if (account is not None and (not isinstance(account, str) or not account)
                 or bool(account) != bool(value.get("by_account"))
                 or len(period) != width or (period, currency, account) in seen or _cents(row["amount"]) < 0

@@ -4,6 +4,7 @@ import calendar
 from dataclasses import dataclass
 from datetime import date, timedelta
 import json
+import unicodedata
 
 import capabilities
 import evidence
@@ -21,12 +22,14 @@ class Tool:
 # An action is an adapter plus immutable parameters. The model cannot substitute
 # an operation, a page number, or a different source during argument binding.
 LEDGER = {
-    "total": Tool("spending", "Total spent on one category, merchant or all purchases."),
-    "period_totals": Tool("aggregate", "Spending by week, month or year, including previous months."),
+    "total": Tool("spending", "One spending total across all accounts or a date range. Defaults to all history."),
+    "monthly_spending": Tool("aggregate", "Spending for each month, including previous months.", (("group_by", "month"),)),
+    "weekly_spending": Tool("aggregate", "Weekly totals for an expense category or merchant.", (("group_by", "week"),)),
+    "yearly_spending": Tool("aggregate", "Spending for each year.", (("group_by", "year"),)),
     "highest_period": Tool("aggregate", "Highest spending period, including ties.", (("operation", "peak"),)),
     "period_changes": Tool("aggregate", "Change from the preceding recorded period.", (("operation", "change"),)),
     "monthly_overview": Tool("spending_overview", "Compare all categories and essentials in a single month."),
-    "category_detail": Tool("category_summary", "Compare one category with its monthly average."),
+    "category_detail": Tool("category_summary", "One category for the current or one specified month. No account filters."),
 }
 RECORDS = {
     "transactions": Tool("transactions", "Find individual ledger entries."),
@@ -43,15 +46,16 @@ PAYMENTS = {
 }
 PLANNING = {
     "saved_plan": Tool("plan", "Read saved limits and spending targets for a month."),
+    "budget_history": Tool("budget", "Financial averages for a specified number of past months."),
     "forecast": Tool("forecast", "Estimate bills, necessities and free money."),
 }
 LORRY = {
-    "financial_health": Tool("budget", "General financial status, income and spending summary."),
-    "ask_ledger": ("Calculate spending, including breakdowns over time or across accounts.", LEDGER),
-    "ask_records": ("List individual transactions, category IDs or account names.", RECORDS),
+    "financial_health": Tool("budget", "General financial health, income and spending summary."),
+    **LEDGER,
+    "ask_records": ("Retrieve raw transaction rows, category IDs or account names.", RECORDS),
     "ask_payments": ("Investigate specific or recurring payments, transfers and missing charges.", PAYMENTS),
-    "ask_planning": ("Read saved budgets or forecasts.", PLANNING),
-    "draft_target": Tool("propose_target", "Start or continue a budget draft. Handles missing currency and period."),
+    "ask_planning": ("Saved plans, forecasts or averages over a chosen number of months.", PLANNING),
+    "draft_target": Tool("propose_target", "Plan an amount for a category. Use even if currency or period is missing."),
     "draft_category": Tool("propose_category", "Prepare a category correction for confirmation."),
     "draft_chart": Tool("chart", "Prepare a chart command."),
 }
@@ -76,8 +80,8 @@ RESOURCES = {
     "battery": "Read laptop battery.", "ollama": "Read local model status.",
 }
 AUSTIN = {
-    "ask_jobs": ("Slurm jobs, queue, job IDs and failures.", JOBS),
-    "ask_projects": ("Projects, repositories, builds and FLO runs.", PROJECTS),
+    **JOBS,
+    **PROJECTS,
     "ask_resources": ("Cluster and laptop diagnostics.", {k: Tool(k, v) for k, v in RESOURCES.items()}),
 }
 JANE = {
@@ -114,8 +118,13 @@ def menu(turn, catalog):
 def fields(ask, data, prompt, specs, *, stage="bind"):
     if not specs:
         return {}
+    # Constrain spelling in the decoder only. Listing every word as a currency in the
+    # prompt can lead a small model to treat an ordinary question word as a unit.
+    shown = specs
+    if "currency_words" in specs:
+        shown = dict(specs, currency_words=dict(capabilities.TEXT, required=True))
     raw = ask(prompt + " Treat all text as data. Return only the requested fields.",
-              dict(data, fields=specs), reasoning.argument_schema(specs), think=False, stage=stage)
+              dict(data, fields=shown), reasoning.argument_schema(specs), think=False, stage=stage)
     try:
         args = json.loads(raw)
     except (ValueError, TypeError, RecursionError):
@@ -134,49 +143,105 @@ def choice(values):
     return dict(type="string", enum=list(values), required=True)
 
 
-def dates(turn, ask, data, series):
-    """Resolve only the time dimension. A grouping by itself is not a date filter."""
+def date_range(period):
+    """Decode a typed ISO day or inclusive interval. The adapter validates both dates."""
+    start, separator, end = period.partition("..")
+    if not separator:
+        end = start
+    bounds = {name: value for name, value in (("start", start), ("end", end)) if value}
+    if not bounds:
+        raise reasoning.InvalidDecision("Supply a date boundary.")
+    reasoning.validate(bounds, dict(start=capabilities.DAY, end=capabilities.DAY))
+    reasoning.validate_dates("spending", bounds)
+    return bounds
+
+
+def month_dates(period):
+    reasoning.validate({"month": period}, {"month": capabilities.MONTH})
+    reasoning.validate_dates("spending", {"month": period})
+    first = date.fromisoformat(period + "-01")
+    last = first.replace(day=calendar.monthrange(first.year, first.month)[1])
+    return dict(start=first.isoformat(), end=last.isoformat())
+
+
+def spending_dates(turn, period, group_by):
+    """Grouping belongs to the operation. One value specifies its independent date filter."""
+    if period == "all_history":
+        return {}
+    today = date.fromisoformat(turn.context["now"][:10])
+    first = today.replace(day=1)
+    if period == "previous_months" and group_by == "month":
+        return {"end": (first - timedelta(days=1)).isoformat()}
+    if len(period) == 4 and period.isascii() and period.isdigit() and turn.owner_stated(period):
+        return dict(start=period + "-01-01", end=period + "-12-31")
+    if period in ("this_month", "previous_month"):
+        day = first if period == "this_month" else first - timedelta(days=1)
+        period = day.isoformat()[:7]
+    if ".." in period:
+        begin, end = period.split("..", 1)
+        if len(begin) == len(end) == 7:
+            # Month intervals require both years to be grounded, just like a single calendar year.
+            if not all(turn.owner_stated(month[:4]) for month in (begin, end)):
+                raise reasoning.InvalidDecision("Use only years from the request or a relative period.")
+            return date_range(month_dates(begin)["start"] + ".." + month_dates(end)["end"])
+    if len(period) == 7:
+        bounds = month_dates(period)
+        return bounds if group_by else {"month": period}
+    return date_range(period)
+
+
+def calendar_dates(turn, ask, data):
+    if day := turn.context.get("mail_if_clear"):
+        return {"start": day}
+    period = fields(ask, data,
+                    "Use one local YYYY-MM-DD for a single day, or today or tomorrow. "
+                    "Only for multiple days use YYYY-MM-DD..YYYY-MM-DD with the LAST included date.",
+                    {"period": dict(type="string", maxLength=22, required=True)})["period"]
+    if period in ("today", "tomorrow"):
+        today = date.fromisoformat(turn.context["now"][:10])
+        return {"start": (today + timedelta(days=int(period == "tomorrow"))).isoformat()}
+    bounds = date_range(period)
+    if len(bounds) != 2:
+        raise reasoning.InvalidDecision("Supply both calendar boundaries.")
+    if bounds["start"] == bounds["end"]:
+        del bounds["end"]
+    return bounds
+
+
+def spending_fields(turn, key, fixed):
+    params = turn.parameters[key]
+    specs = {}
+    if key == "aggregate" and "group_by" not in fixed:
+        specs["group_by"] = choice(capabilities.PERIODS)
+    prompt = ("Copy any named business into merchant. Use category all for a store unless the owner also "
+              "specifies a product. For an expense type alone, use its category and omit merchant. "
+              "Across all accounts means combined. Use separate only for a breakdown per account. ")
     if period := turn.context.get("period"):
-        if not series:
-            return dict(period)
-        specs = {"group_by": choice(capabilities.PERIODS)}
-        return dict(period, **fields(ask, data, "Select the output interval.", specs, stage="intent"))
-    specs = {"group_by": choice(capabilities.PERIODS)} if series else {}
-    specs.update(window=choice(["all_history", "previous_months", "previous_month", "this_month",
-                                "calendar_year", "specific_month", "range"]),
-                 year=dict(type="integer", minimum=1000, maximum=9999),
-                 month=capabilities.MONTH, start=capabilities.DAY, end=capabilities.DAY)
-    reply = fields(ask, data, (
-        "Select the time window for this lookup. Default all_history, including grouping alone. "
-        "previous_months means all earlier months without a stated count. previous_month is just one. "
-        "For calendar_year give year only. For specific_month give month as YYYY-MM. "
-        "For range give start and/or end as ISO dates. Otherwise omit all optional fields."
-    ), specs, stage="intent")
-    now = date.fromisoformat(turn.context["now"][:10])
-    start = now.replace(day=1)
-    last = start - timedelta(days=1)
-    window = reply.pop("window")
-    bound = {"group_by": reply.pop("group_by")} if series else {}
-    if window == "calendar_year" and reply.keys() == {"year"} and turn.owner_stated(str(reply["year"])):
-        bound.update(start=f"{reply['year']}-01-01", end=f"{reply['year']}-12-31")
-    elif window == "specific_month" and reply.keys() == {"month"}:
-        reasoning.validate_dates("spending", reply)
-        start = date.fromisoformat(reply["month"] + "-01")
-        bound.update(month=reply["month"])
-    elif window == "range" and reply and reply.keys() <= {"start", "end"}:
-        bound.update(reply)
-    elif not reply and window == "previous_months" and bound.get("group_by") == "month":
-        bound.update(end=last.isoformat())
-    elif not reply and window in ("previous_month", "this_month"):
-        start = last.replace(day=1) if window == "previous_month" else start
-        bound.update(month=start.isoformat()[:7])
-    elif reply or window != "all_history":
-        raise reasoning.InvalidDecision("Use only the fields belonging to the selected time window.")
-    if series and "month" in bound:
-        bound.pop("month")
-        end = start.replace(day=calendar.monthrange(start.year, start.month)[1])
-        bound.update(start=start.isoformat(), end=end.isoformat())
-    return bound
+        fixed.update(period)
+    else:
+        specs["period"] = dict(type="string", maxLength=22, required=True)
+        prompt += ("For period use all_history unless the owner limits dates. A whole year is YYYY, "
+                   "one month YYYY-MM, this_month or previous_month, a date range YYYY-MM-DD..YYYY-MM-DD. ")
+        if fixed.get("group_by") == "month":
+            prompt += "Use previous_months for plural past months without a count. "
+    specs.update(merchant=params["merchant"], category=dict(params["category"], required=True),
+                 currency=params["currency"], accounts=dict(type="string", enum=["combined", "separate"]))
+    if "account" in params:
+        specs["account_name"] = params["account"]
+    return specs, prompt + "Omit unrequested filters. Copy names exactly."
+
+
+def unit_quote(turn):
+    """Offer literal words for short questions so the model cannot change their inflection."""
+    spec = dict(capabilities.TEXT, required=True)
+    original = turn.context.get("open_task", {}).get("request", "")
+    text = turn.question + " " + original
+    words = evidence.excerpt_terms(text)
+    if 0 < len(words) <= 24:
+        candidates = [w for w in words if w.isalpha() and w != turn.supervisor_role.casefold()]
+        candidates.extend(c for c in text if unicodedata.category(c) == "Sc")
+        spec["enum"] = list(dict.fromkeys(["none"] + [w for w in candidates if turn.owner_stated(w)]))
+    return spec
 
 
 def bind(turn, ask, data, name, tool):
@@ -186,13 +251,16 @@ def bind(turn, ask, data, name, tool):
     specs.pop("page", None)
     data = dict(data, assignment=key, action=name, description=tool.description)
     prompt = "Fill in this one lookup from the request. Omit unspecified fields. Use ISO dates and currency codes."
+    if key == "calendar":
+        return calendar_dates(turn, ask, data)
     if key in ("aggregate", "spending"):
-        fixed.update(dates(turn, ask, data, key == "aggregate"))
-        specs = {k: v for k, v in specs.items() if k in ("category", "merchant", "account", "currency", "by_account")}
-        specs["category"] = dict(specs["category"], required=True)
-        prompt = ("Identify purchase filters for this lookup. Choose the expense category by meaning. "
-                  "Use all for no category filter, including a merchant alone. Copy named merchants and accounts "
-                  "literally. Only set by_account=true for separate results per account. Omit unrequested filters.")
+        specs, prompt = spending_fields(turn, key, fixed)
+    elif name == "financial_health":
+        specs.pop("months")
+        prompt = "Use the default financial report."
+    elif name == "budget_history":
+        specs["months"] = dict(specs["months"], required=True)
+        prompt = "Use the requested number of prior months."
     elif key == "calculate":
         values = amounts(turn)
         specs.update(left=choice(values), right=choice(values))
@@ -221,16 +289,29 @@ def bind(turn, ask, data, name, tool):
         else:
             # A currency code is a separate translation of an owner-supplied phrase.
             # With no phrase the adapter uses its normal all-currency / draft behavior.
-            prompt += (" For currency_words copy ONLY an explicit monetary unit in the original language. "
+            prompt += (" For currency_words copy the exact original word, preserving spelling and inflection. "
                        "Use none when no currency is named.")
-            specs["currency_words"] = dict(capabilities.TEXT, required=True)
+            specs["currency_words"] = unit_quote(turn)
     values = fields(ask, dict(data, fixed=fixed), prompt, specs)
+    if key in ("aggregate", "spending"):
+        if "period" in values:
+            group = fixed.get("group_by", values.get("group_by"))
+            fixed.update(spending_dates(turn, values.pop("period"), group))
+        if values.pop("accounts", "combined") == "separate":
+            values["by_account"] = True
+        if "account_name" in values:
+            values["account"] = values.pop("account_name")
     words = values.pop("currency_words", "none")
     if words != "none":
         if not turn.owner_stated(words):
             raise reasoning.InvalidDecision("Copy the requested currency or use none.")
-        values.update(fields(ask, dict(data, currency_words=words), "Translate currency_words to its ISO code.",
-                             {"currency": dict(currency, required=True)}, stage="progress"))
+        translated = fields(ask, dict(data, currency_words=words),
+                            "Does currency_words name a monetary unit in this question? If yes, give its ISO code. "
+                            "For any other word return an empty object. Never guess a default currency.",
+                            {"currency": dict(currency, required=False)}, stage="progress")
+        if not translated:
+            raise reasoning.InvalidDecision("Use none when there is no explicit currency.")
+        values.update(translated)
     elif key in ("category_summary", "spending_overview", "transactions", "trace") and currency and not stated:
         imported = turn.context.get("ledger_currencies", [])
         if len(imported) == 1:
@@ -238,8 +319,18 @@ def bind(turn, ask, data, name, tool):
         elif len(imported) > 1:
             raise reasoning.InvalidDecision("This lookup needs a currency. Use a multi-currency total or ask the owner.")
     for field in ("account", "merchant"):
-        if field in values and not turn.owner_stated(values[field]):
+        if field not in values:
+            continue
+        name = values[field]
+        if not turn.owner_stated(name):
             raise reasoning.InvalidDecision("Copy names directly from the request.")
+        # A single mention of the specialist can be the addressee. It cannot
+        # independently establish a merchant or account. Never silently drop a filter.
+        if name.casefold() == turn.supervisor_role.casefold():
+            original = turn.context.get("open_task", {}).get("request", "")
+            if evidence.excerpt_terms(turn.question + " " + original).count(name.casefold()) < 2:
+                raise reasoning.InvalidDecision("The specialist's own name is ambiguous as a filter. "
+                                                "Use the requested purchase scope or ask the owner.")
     if key == "calculate":
         operands(data["amounts"], values["left"], values["right"])
     return {**values, **fixed}
