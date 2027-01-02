@@ -51,7 +51,8 @@ class ReadContract(unittest.TestCase):
                 ("Lorry, how much did I spend at Shell in January 2022?", "spending", ['{"merchant":"Shell","month":"2022-01"}']),
                 ("Lorry, how much has petrol been costing me?", "category_summary", ['{"category":"gas"}'])]:
             with self.subTest(prompt=prompt):
-                reply = self.request(prompt, intent(tool), *args, judge(), bad, bad, ruling())
+                scope = dict(filters=["merchant"], month_scope="date_range") if tool == "spending" else {}
+                reply = self.request(prompt, intent(tool, **scope), *args, judge(), bad, bad, ruling())
                 self.assertNotIn("999,999", reply)
                 self.assertIn("answer", [c.kwargs["stage"] for c in self.model.call_args_list])
         with patch.object(secretary, "meetings", return_value=[]):
@@ -61,6 +62,16 @@ class ReadContract(unittest.TestCase):
             self.assertEqual(self.model.call_args.kwargs["stage"], "final")
             self.assertNotIn("today", self.model.call_args_list[1].args[1]["sources"])
             self.assertIn("2030-01-01", answer)
+
+    def test_only_approved_general_advice_reaches_the_owner(self):
+        self.route.return_value = "cluster_projects"
+        draft = "An array groups similar tasks into one Slurm job."
+        for result in ("approve", "insufficient"):
+            audit = json.dumps(dict(ruling=result, citations=[], score=95, reason="General knowledge."))
+            reply = self.request("What is a Slurm array?", intent("chat"), draft, audit)
+            self.assertEqual(draft in reply, result == "approve")
+            self.assertEqual(self.model.call_args.args[1]["draft"], draft)
+            self.assertEqual(self.model.call_args.args[1]["observations"], {})
 
     def test_no_unchecked_selector_or_prior_month_claims(self):
         for action in ("chat", "clarify_source"):
@@ -78,17 +89,18 @@ class ReadContract(unittest.TestCase):
     def test_short_answer_requires_approval_of_the_exact_draft(self):
         prompt = "Lorry, how much did I spend at Shell in January 2022?"
         draft = "Shell purchases totaled 15.00 RUB."
+        scope = dict(filters=["merchant"], month_scope="date_range")
         for verdict in (ruling(result="revise"), ruling("R2"), ""):
-            self.assertNotIn(draft, self.request(prompt, intent("spending"), '{"merchant":"Shell","month":"2022-01"}', judge(), draft, verdict, ""))
+            self.assertNotIn(draft, self.request(prompt, intent("spending", **scope), '{"merchant":"Shell","month":"2022-01"}', judge(), draft, verdict, ""))
             audit = next(c for c in self.model.call_args_list if c.kwargs["stage"] == "final")
             self.assertEqual(audit.args[1]["draft"], draft)
-        self.assertIn(draft, self.request(prompt, *finance_read("spending", draft, '{"merchant":"Shell","month":"2022-01"}')))
+        self.assertIn(draft, self.request(prompt, *finance_read("spending", draft, '{"merchant":"Shell","month":"2022-01"}', **scope)))
         self.assertNotIn("15.00 RUB", self.request(prompt, ""))
 
     def test_real_merchant_filters_and_grouping(self):
         prompt = "Lorry, how much did I spend at Shell each month?"
         args = dict(category="all", merchant="Shell", group_by="month")
-        reply = self.request(prompt, intent("aggregate"), json.dumps(args),
+        reply = self.request(prompt, intent("aggregate", filters=["merchant"]), json.dumps(args),
                              judge(), "Here are the recorded totals.", ruling())
         binding = self.model.call_args_list[1].args[2]
         self.assertIn("month", binding["properties"]["group_by"]["enum"])
@@ -99,20 +111,20 @@ class ReadContract(unittest.TestCase):
         self.assertEqual(self.model.call_args.kwargs["stage"], "final")
         for wrong in (dict(args, group_by="hour"), dict(args, merchant=["Shell"]), dict(category="all")):
             with self.subTest(wrong=wrong):
-                blocked = self.request(prompt, intent("aggregate"), json.dumps(wrong), json.dumps(wrong), intent("clarify"))
+                blocked = self.request(prompt, intent("aggregate", filters=["merchant"]), json.dumps(wrong), json.dumps(wrong), intent("clarify"))
                 self.assertNotIn("RUB", blocked)
                 self.assertTrue(blocked.endswith("?"))
 
     def test_literal_series_contract_reaches_binding_once(self):
         prompt = "Lorry, how much did I spend on gas each month in 2022?"
         args = dict(group_by="month", category="gas", start="2022-01-01", end="2022-12-31")
-        reply = self.request(prompt, intent("aggregate"), json.dumps(args),
+        reply = self.request(prompt, intent("aggregate", month_scope="date_range", filters=["category"]), json.dumps(args),
                              judge(), "Here are the totals.", ruling())
         self.assertIn("29.00 RUB", reply)
         calls = [c for c in self.model.call_args_list if c.kwargs["stage"] == "bind"]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0].args[1]["question"], prompt)
-        self.assertIn("merchant", calls[0].args[2]["properties"])
+        self.assertNotIn("merchant", calls[0].args[2]["properties"])
 
     def test_merchant_word_cannot_redefine_the_category(self):
         text = 'What did I spend at "Gas Station" each month?'
@@ -225,7 +237,7 @@ class ReadContract(unittest.TestCase):
     def test_spending_period_survives_model_interpretation(self):
         args = dict(group_by="month",category="all",start="2022-01-01",end="2022-12-31")
         for question in ("May I see my spending by month in 2022?", "Monthly outgoings for 2022"):
-            self.request(question, *finance_read("aggregate", "Recorded totals.", json.dumps(args)))
+            self.request(question, *finance_read("aggregate", "Recorded totals.", json.dumps(args), month_scope="date_range"))
             data = self.model.call_args_list[2].args[1]["observations"]["R1"]
             self.assertEqual(data["start"], args["start"])
             self.assertEqual(data["end"], args["end"])
@@ -301,7 +313,9 @@ class ReadContract(unittest.TestCase):
             if merchant:
                 fields["merchant"] = merchant
             with self.subTest(text=text):
-                reply = self.request("Lorry, " + text, *finance_read("aggregate", "Recorded totals.", json.dumps(fields)))
+                selected = ["merchant"] if merchant else ["category"]
+                reply = self.request("Lorry, " + text, *finance_read("aggregate", "Recorded totals.", json.dumps(fields),
+                                                                    filters=selected))
                 self.assertIn(total, reply)
                 self.assertEqual(self.model.call_args.kwargs["stage"], "final")
                 self.assertEqual(self.model.call_args.args[1]["draft"], reply.removeprefix("Luv · "))

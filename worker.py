@@ -1369,6 +1369,8 @@ def agent_request(voice, request, job_id, reference=None, *, memory=None, contin
                 reference["incomplete"] = {"question": turn.question[:500], "checks": sorted(turn.attempted)}
             return answer or f"Local model {status}. Nothing was checked. Try /help {voice.lower()}."
     if status == "chat":
+        if turn.department and answer and answer == turn.department.approved:
+            return answer
         return "I couldn't match that to a lookup. No records checked. Please clarify the source."
     # Keep detailed payment reports and private mail out of chat history.
     if retain and memory is not None and "payments" not in turn.attempted:

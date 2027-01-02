@@ -288,14 +288,12 @@ def matches_summary(data):
 
 
 def finance(turn, con, *, proposals=True):
-    prior_month_end = date.today().replace(day=1) - timedelta(days=1)
     turn.register("aggregate",
                   "Spending by month, week or year across all accounts, each currency separately. "
                   "Choose group_by and category (all = all spending excluding transfers). "
                   "Default sum per period, change for trends, peak for highest periods. Optional inclusive ISO "
                   "start/end, currency, exact account and merchant substring. Accounts are pooled by default. "
-                  "Set by_account=true to split each period by account. "
-                  f"For previous calendar months use end={prior_month_end} and omit start unless specified.",
+                  "Set by_account=true to split each period by account. Omit bounds for all history.",
                   lambda **args: aggregate(con, **args),
                   group_by=dict(type="string", enum=list(PERIODS), required=True),
                   category=dict(type="string", enum=sorted(lorry.CATEGORIES | {"all"}), required=True),

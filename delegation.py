@@ -17,12 +17,17 @@ def choose(ask, prompt, data, options, *, stage="intent", field="choice", financ
     """One constrained decision for any lead. Text can never supply executable arguments here."""
     schema = record(**{field: dict(type="string", enum=list(options))})
     if financial is not None:
-        schema["properties"].update(by_account=dict(type="boolean"),
-                                    month_scope=dict(type="string", enum=list(objectives.MONTH_SCOPES)),
-                                    months=dict(type="array", maxItems=12, items=dict(type="string", maxLength=7)))
-        schema["required"].extend(("by_account", "month_scope"))
-        prompt += (" Set by_account=true when the owner needs separate figures for each account. "
-                   "For pooled totals or other requests use false." + objectives.MONTH_GUIDANCE)
+        props = schema["properties"]
+        props.update(group_by=dict(type="string", enum=list(objectives.GROUPS)),
+                     month_scope=dict(type="string", enum=[*objectives.MONTH_SCOPES, "date_range"]),
+                     by_account=dict(type="boolean"),
+                     filters=dict(type="array", maxItems=len(objectives.FILTERS),
+                                  items=dict(type="string", enum=list(objectives.FILTERS))))
+        # Put the dimensions ahead of the operation in the constrained decoding order.
+        props[field] = props.pop(field)
+        schema["required"] = list(props)
+        props["months"] = dict(type="array", maxItems=12, items=dict(type="string", maxLength=7))
+        prompt += objectives.DIRECT_GUIDANCE
     if "sources" not in data or data["sources"] != list(options):
         data = dict(data, options=list(options))
     raw = ask(prompt, data, schema, think=False, stage=stage)
@@ -33,11 +38,7 @@ def choose(ask, prompt, data, options, *, stage="intent", field="choice", financ
         if (isinstance(result, dict) and result.keys() <= schema["properties"].keys()
                 and isinstance(result.get(field), str) and result[field] in options):
             if financial is not None:
-                if (result[field].removeprefix("all:") in objectives.SPENDING and "by_account" not in result
-                        or type(result.get("by_account", False)) is not bool or not isinstance(result.get("months", []), list)):
-                    raise ValueError
-                financial.update(compare_accounts=result.get("by_account", False),
-                                 month_scope=result.get("month_scope", "other"), months=result.get("months", []))
+                financial.update(objectives.direct_finance(result[field].removeprefix("all:"), result))
             return result[field]
     except (TypeError, ValueError, RecursionError):
         pass
@@ -146,7 +147,7 @@ def valid_refs(refs, ids):
 def intent(context):
     """Carry the original objective across a continuation without replaying old results."""
     clean = evidence.current_context(context)
-    return {k: clean[k] for k in ("now", "consultation", "objective", "budget_objective", "period",
+    return {k: clean[k] for k in ("now", "consultation", "objective", "budget_objective", "period", "requested_filters",
                                 "follow_up", "investigation", "open_task", "read_scope", "optional_unavailable")
             if k in clean}
 
@@ -211,6 +212,8 @@ class Department:
         grouped = {}
         for ref, label in sources.items():
             grouped.setdefault(self.owner(label), {})[ref] = label
+        if self.store.pagination:
+            self.facts["checked_facts"]["pagination"] = dict(self.store.pagination)
         if self.store.counts:
             self.facts["checked_facts"]["source_totals"] = dict(self.store.counts)
         if direct and len(grouped) == 1 and not options:

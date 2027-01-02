@@ -21,9 +21,10 @@ def lead(*tools, intent="lookup", **options):
     return json.dumps(result)
 
 
-def intent(name, *, by_account=False, month_scope="other"):
-    if name in ("aggregate", "spending", "spending_overview"):
-        return json.dumps(dict(choice=name, by_account=by_account, month_scope=month_scope))
+def intent(name, *, by_account=False, month_scope="other", filters=(), group_by="none"):
+    if name in ("aggregate", "spending", "spending_overview", "budget"):
+        return json.dumps(dict(choice=name, by_account=by_account, month_scope=month_scope,
+                               filters=list(filters), group_by=group_by))
     return json.dumps(dict(choice=name))
 
 
@@ -31,8 +32,8 @@ def draft_plan(name):
     return [intent("draft"), intent(name)]
 
 
-def finance_read(tool, answer, *bindings):
-    return [intent(tool), *bindings, judge(), answer, ruling()]
+def finance_read(tool, answer, *bindings, **scope):
+    return [intent(tool, **scope), *bindings, judge(), answer, ruling()]
 
 
 def reviewed(tool, answer, *bindings):
@@ -47,13 +48,13 @@ def named_routes(role="Lorry"):
     return patch.object(worker.luv, "select", return_value=SOURCES[role])
 
 
-def scripted(*sources, role="Austin", arguments=None, answer=None):
+def scripted(*sources, role="Austin", arguments=None, answer=None, **scope):
     """Fixture with an explicit plan. Echo only fresh data in adapter tests."""
     def respond(system, data, schema, *, stage, think):
         if stage == "route":
             return json.dumps(dict(source=SOURCES[role]))
         if stage == "intent":
-            return intent(sources[0] if len(sources) == 1 else "divide")
+            return intent(sources[0] if len(sources) == 1 else "divide", **scope)
         if stage == "progress":
             return intent("next")
         if stage == "goal":

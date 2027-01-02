@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 import benchmark_agents as bench
+import eval_ollama
 from monitor import RequestMetrics
 import reasoning
 import worker
@@ -58,6 +59,17 @@ class Packing(unittest.TestCase):
 
 
 class Performance(unittest.TestCase):
+    def test_only_exact_command_receipt_can_claim_a_write(self):
+        receipt = ("Luv · Saved 34,000.00 RUB for housing · monthly from 2027-01. "
+                   "Month-specific amounts take priority.\nReport")
+        with patch.object(eval_ollama.planning, "overview", return_value="Report"):
+            for case, text, calls, expected in (("confirmation", receipt, 0, True),
+                                                ("confirmation", receipt, 1, False),
+                                                ("confirmation", receipt + " I saved another.", 0, False),
+                                                ("continuation", receipt, 0, False)):
+                self.assertEqual(eval_ollama.supported_claim(case, text, calls, None, "2027-01"), expected)
+
+
     def test_timing_aggregation_and_privacy(self):
         metrics = RequestMetrics()
         with metrics.trace("test", 1):

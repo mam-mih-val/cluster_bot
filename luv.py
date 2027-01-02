@@ -114,7 +114,9 @@ def divide(ask, question, shortcuts):
     schema = record(assignments=dict(type="array", items=item, minItems=2, maxItems=6))
     prompt = PERSONA + (
         "Divide the original request into distinct read-only checks. Choose each source at most once. "
-        "Give each a concrete objective including the evidence needed. Do not add tasks or permissions. "
+        "Each specialist sees its own objective. Copy the owner's relevant clause as closely as possible "
+        "in the original language. Preserve identifiers, filters, dates and list versus count. "
+        "Do not expand the question with possible examples, related records, goals or permissions. "
         "Use after=none for independent work. Only when financial_records requires dates established "
         "by mail_calendar_tasks, set after=calendar_dates on financial_records. Never guess dates. "
         "Exception to source uniqueness: for spending during an event versus a saved budget, add "

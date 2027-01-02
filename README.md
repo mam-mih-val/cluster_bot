@@ -573,6 +573,19 @@ totals per currency with purchase counts and the filters used. The
 transfers and credits. These tools and `spending_overview` support
 `by_account` for separate figures in one read.
 
+For a direct spending question, Lorry selects the time grouping, date scope,
+account split and requested filters separately. The worker limits the second
+model call to the remaining inputs. The model quotes the original words for
+relative dates and localized currency names. Merchant and account names must
+appear in the owner request or its continuation. A merchant alone covers
+all purchase categories. The ledger computes amounts in integer cents and
+keeps currencies separate. Reviewers see the requested filters alongside the
+executed arguments. If an interpretation fails the amount checks, a
+complete spending table can go to final review on its own. The owner
+receives only the exact draft that passes review. A recheck uses the same filters and may advance only to
+a page returned by the adapter. A resumed investigation repeats the query
+against fresh records.
+
 For spending, Lorry's model distinguishes the previous calendar month,
 a monthly history and a specified set of months. For a history without
 a stated start or count, the worker sets the end to the last day of the
@@ -727,6 +740,13 @@ turn. Separate calendar ranges each have their own sequence of pages.
 The worker renders the verified counts beside the dates. A lookup for
 specific IDs can retain just the requested rows in the prompt. Requests for full lists or other details still need the records.
 A local consistency check and final approval are recorded separately.
+For a complete queue listing the worker checks page order, unique IDs
+and the end of the list, then appends the ID list to the draft for review.
+A repeated request for the same complete snapshot revalidates the pages
+before a second review. It cannot grant approval.
+
+In a joint request each specialist reviews its assigned question.
+The original owner request still controls access and tool arguments.
 Joint answers require approval of each specialist's contribution.
 Luv also checks the combined answer. The team can make one targeted
 recheck or revision. Without approval, only the individual checked
@@ -1769,7 +1789,7 @@ only the Ollama image does not configure the worker.
 
 | Stage | 16K target | 32K target | Override in worker.env |
 | --- | ---: | ---: | --- |
-| Specialist's initial choice | 128 | 128 | `AGENT_INTENT_TOKENS` |
+| Specialist's initial choice | 256 | 256 | `AGENT_INTENT_TOKENS` |
 | Reassess the next step | 128 | 128 | `AGENT_PROGRESS_TOKENS` |
 | Plan goals | 1,536 | 2,048 | `AGENT_GOAL_TOKENS` |
 | Select a tool during review | 2,048 | 2,048 | `AGENT_SELECT_TOKENS` |

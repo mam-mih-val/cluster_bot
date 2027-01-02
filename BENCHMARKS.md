@@ -54,6 +54,19 @@ python3 -m unittest test_read_contract test_budgets test_review_contract test_re
 These tests check worker behavior when the model makes specific choices.
 Use the live comparison below to evaluate the model's own choices.
 
+Use the following tests to check the specialist handoffs and pagination
+independently of model quality.
+
+```bash
+python3 -m unittest test_objectives test_agent_requests test_records test_read_contract test_luv
+```
+
+The fixtures include an unrequested currency, a localized currency name,
+a merchant with purchases in several categories, a changed ledger during
+a continuation, a repeated page request and a rejected queue answer.
+The calendar and spending test checks each specialist's review question
+and verifies that Luv reviews the full request.
+
 ## First-attempt tool selection
 
 ```bash
@@ -69,6 +82,11 @@ model prompts. A wrong destination fails the case before any lookup.
 Use the full evaluation to assess answer quality. An unavailable endpoint stops the evaluation. To measure
 generalization after tuning, rotate in fresh phrasings in `INTENTS` and
 keep the expected operations fixed.
+
+The live queue scenarios require every fixture ID and two successful
+page reads. The confirmation scenario checks the exact receipt, saved
+state and absence of model calls. A receipt cannot authorize a claim
+in a model-written answer.
 
 ## Run the model comparison
 

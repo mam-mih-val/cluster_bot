@@ -59,12 +59,14 @@ class Objectives(unittest.TestCase):
         six = [f"2026-{i:02d}" for i in range(7, 13)]
         # Reproduce an incompatible direct plan. The model gets one fast chance
         # to revisit its assumptions, without an unscoped read or a long recheck.
-        wrong = dict(choice="spending", by_account=False, month_scope="specified_months", months=six)
-        corrected = dict(choice="aggregate", by_account=False, month_scope="previous_months")
+        wrong = dict(choice="spending", group_by="none", by_account=False, filters=["category"],
+                     month_scope="specified_months", months=six)
+        corrected = dict(choice="aggregate", group_by="month", by_account=False, filters=["category"],
+                         month_scope="previous_months")
         pooled = Mock(side_effect=AssertionError("A pooled total cannot answer the monthly question."))
         with patch.object(worker, "datetime", wraps=worker.datetime) as clock:
             clock.now.return_value = clock(2027, 1, 2)
-            turn = self.check(question, [json.dumps(wrong), json.dumps(corrected), '{"category":"gas"}',
+            turn = self.check(question, [json.dumps(wrong), json.dumps(corrected), '{"category":"gas","period_quote":"last months"}',
                                          judge(), "Monthly totals.", ruling()], adapters={"spending": pooled})
         self.assertEqual(self.stages, ["intent", "intent", "bind", "verify", "answer", "final"])
         retry, binder = self.model.call_args_list[1:3]
@@ -83,7 +85,7 @@ class Objectives(unittest.TestCase):
         self.assertNotIn("2026-07", self.answer)
 
     def test_calendar_scope_comes_from_model_not_prompt_words(self):
-        question = "Could you check fuel costs?"
+        question = "Could you check fuel costs for that period?"
         for scope, tool, expected in [
                 (dict(month_scope="previous_month"), "spending", dict(month="2025-02")),
                 (dict(month_scope="previous_months"), "aggregate", dict(group_by="month", end="2025-02-28")),
@@ -92,15 +94,143 @@ class Objectives(unittest.TestCase):
             with self.subTest(scope=scope), patch.object(worker, "datetime", wraps=worker.datetime) as clock:
                 self.model.reset_mock()
                 clock.now.return_value = clock(2025, 3, 1)
-                choice = json.dumps(dict(choice=tool, by_account=False, **scope))
-                turn = self.check(question, [choice, '{"category":"gas"}', judge(), "Checked.", ruling()])
+                choice = json.dumps(dict(choice=tool, group_by="none", by_account=False, filters=["category"], **scope))
+                args = dict(category="gas")
+                if scope["month_scope"] != "specified_months":
+                    args["period_quote"] = "that period"
+                turn = self.check(question, [choice, json.dumps(args), judge(), "Checked.", ruling()])
                 label, = turn.observations
                 self.assertEqual(json.loads(label.partition(" ")[2]), dict(category="gas", **expected))
                 self.assertEqual(self.stages, ["intent", "bind", "verify", "answer", "final"])
 
+    def test_malformed_lead_cannot_trigger_an_unfiltered_read(self):
+        valid = json.loads(intent("spending", filters=["currency"]))
+        for malformed in (dict(valid, filters=["currency", "currency"]), dict(valid, filters=["source"]),
+                          dict(valid, group_by="hour"), dict(valid, by_account=1),
+                          {k: v for k, v in valid.items() if k != "filters"}):
+            with self.subTest(malformed=malformed):
+                self.model.reset_mock()
+                turn = self.check("Check fuel expenses in USD", [json.dumps(malformed)], expected="invalid")
+                self.assertFalse(turn.attempted)
+                self.assertEqual(self.stages, ["intent"])
+
+    def test_unrequested_currency_cannot_narrow_a_read_or_a_resume(self):
+        with closing(personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES('2025-02-10','USD','main','sample',?,?)""",
+                           [(-10, "gas"), (-20, "gas"), (80, "gas"), (-9999, "transfer")])
+        question = "Check fuel spending for January and February 2025."
+        scope = intent("spending", month_scope="date_range", filters=["category"])
+        filters = dict(category="gas", start="2025-01-01", end="2025-02-28")
+        turn = self.check(question, [scope, json.dumps(dict(filters, currency="USD")), json.dumps(filters),
+                                     judge(), "Recorded costs.", ruling()])
+        self.assertEqual(self.stages, ["intent", "bind", "bind", "verify", "answer", "final"])
+        for call in self.model.call_args_list[1:3]:
+            self.assertNotIn("currency", call.args[2]["properties"])
+            self.assertIn("category", call.args[2]["required"])
+        self.assertEqual(self.model.call_args.args[1]["draft"], self.answer)
+        self.assertIn("120.00 RUB", self.answer)
+        self.assertIn("0.30 USD", self.answer)
+        self.assertEqual(len(turn.observations), 1)
+        saved = evidence.checkpoint(turn, "finish", self.answer)
+        self.assertEqual(saved["read_scope"]["requested_filters"]["arguments"], filters)
+        with closing(personal.database()) as db, db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES('2025-02-20','USD','main','sample',-7,'gas')""")
+        self.model.reset_mock()
+        self.model.side_effect = [intent("spending", filters=["currency"]), judge(), "Updated.", ruling()]
+        with patch.object(worker, "saved_investigation", return_value=saved), ExitStack() as stack:
+            request = worker.intake.Request("Continue", source="resume:Lorry")
+            resumed = worker.prepare_turn("Lorry", request, 2, {}, stack)
+            answer, status = worker.run_specialist(resumed, think=True)
+        self.assertEqual(status, "finish")
+        self.assertEqual(list(turn.observations), list(resumed.observations))
+        self.assertIn("0.37 USD", answer)
+        self.assertIn("120.00 RUB", answer)
+
+    def test_monthly_filters_survive_recheck_and_direct_dispatch(self):
+        turn = self.check("Previous months of fuel spending in RUB", [
+            intent("aggregate", month_scope="previous_months", group_by="month", filters=["currency", "category"]),
+            '{"category":"gas","period_quote":"previous months"}',
+            '{"currency":"RUB","category":"gas","period_quote":"previous months"}', judge(), "Recorded.", ruling()])
+        self.assertEqual(self.stages.count("bind"), 2)
+        turn.direct = False
+        fields = turn.parameters["aggregate"]
+        _, fixed, excluded = turn.spending_binding("aggregate", fields)
+        self.assertEqual(fixed["currency"], "RUB")
+        self.assertEqual(fixed["group_by"], "month")
+        self.assertIn("end", fixed)
+        self.assertIn("start", excluded)
+        for changes in (dict(currency="USD"), dict(start="2024-01-01"), dict(group_by="week"),
+                        dict(category="all"), dict(page=2)):
+            with self.assertRaises(reasoning.InvalidDecision):
+                turn.read("aggregate", dict(fixed, **changes))
+        self.assertEqual(len(turn.observations), 1)
+
+    def test_paged_series_preserves_filters_and_uses_only_the_returned_next_page(self):
+        with patch.object(capabilities, "SERIES_SIZE", 1):
+            turn = self.check("All pages of monthly gas spending in RUB", [
+                json.dumps(dict(choice="all:aggregate", group_by="month", by_account=False,
+                                filters=["category", "currency"], month_scope="other")),
+                '{"category":"gas","currency":"RUB"}', judge("R1", "R2"), "Checked.", ruling("R1", "R2")])
+        self.assertEqual(self.stages.count("bind"), 1)
+        self.assertEqual([page["page"] for page in turn.observations.values()], [1, 2])
+        self.assertEqual([page["currency"] for page in turn.observations.values()], ["RUB", "RUB"])
+        self.assertNotIn("page", turn.context["requested_filters"]["arguments"])
+
+    def test_only_the_exact_reviewed_table_can_replace_unsupported_commentary(self):
+        with closing(personal.database()) as db, db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES('2025-02-10','USD','main','sample',-1234,'gas')""")
+        for decision, status in (("approve", "finish"), ("insufficient", "partial")):
+            self.model.reset_mock()
+            turn = self.check("Show monthly fuel expenses.", [
+                intent("aggregate", group_by="month", filters=["category"]), '{"category":"gas"}',
+                judge(), "I estimate 999.00 USD.", ruling(result=decision)], expected=status)
+            draft = self.model.call_args.args[1]["draft"]
+            self.assertEqual(draft, turn.series_table())
+            self.assertNotIn("999.00", draft)
+            self.assertIn("12.34 USD", draft)
+            self.assertIn("40.00 RUB", draft)
+            self.assertEqual(draft == self.answer, status == "finish")
+            if status == "partial":
+                self.assertNotIn("12.34 USD", self.answer)
+
+    def test_binder_cannot_invent_a_relative_period_or_currency(self):
+        question = "Расходы на бензин за предыдущие месяцы в рублях"
+        scope = intent("aggregate", group_by="month", month_scope="previous_months", filters=["currency", "category"])
+        good = dict(period_quote="предыдущие месяцы", currency_quote="рублях", currency="RUB", category="gas")
+        for fake in (dict(period_quote="previous months"), dict(currency_quote="USD", currency="USD")):
+            self.model.reset_mock()
+            turn = self.check(question, [scope, json.dumps(dict(good, **fake)), json.dumps(good),
+                                         judge(), "Готово.", ruling()])
+            self.assertEqual(self.stages.count("bind"), 2)
+            self.assertEqual(len(turn.observations), 1)
+            self.assertNotIn("_quote", next(iter(turn.observations)))
+            actual = turn.context["requested_filters"]
+            self.assertEqual(actual["currency_quote"], good["currency_quote"])
+            self.assertEqual(actual["arguments"]["currency"], "RUB")
+
+    def test_calendar_year_is_bound_to_the_owner_and_expanded_once(self):
+        turn = self.check("Total fuel per week in 2025", [
+            intent("aggregate", group_by="week", month_scope="date_range", filters=["category"]),
+            '{"category":"gas","calendar_year":2024}', '{"category":"gas","calendar_year":2025}',
+            judge(), "Recorded.", ruling()])
+        self.assertEqual(self.stages.count("bind"), 2)
+        self.assertEqual(turn.context["requested_filters"]["arguments"],
+                         dict(group_by="week", category="gas", start="2025-01-01", end="2025-12-31"))
+
+    def test_unquoted_merchant_is_rejected_before_ledger_access(self):
+        turn = self.check("What did I spend at Sample?", [
+            intent("spending", filters=["merchant"]), '{"merchant":"invented"}', '{"merchant":"sample"}',
+            judge(), "Recorded.", ruling()])
+        self.assertEqual(self.stages.count("bind"), 2)
+        self.assertEqual(len(turn.observations), 1)
+        self.assertEqual(next(iter(turn.observations.values()))["merchant"], "sample")
+
     def test_direct_grouped_read_keeps_evidence_and_final_review(self):
         turn = self.check("How much did each RUB account spend on gas in January 2025?", [
-            intent("spending_overview", by_account=True), '{"month":"2025-01","currency":"RUB","category":"gas"}',
+            intent("spending_overview", by_account=True, filters=["currency", "category"], month_scope="date_range"), '{"month":"2025-01","currency":"RUB","category":"gas"}',
             judge(), "Checked.", ruling()])
         self.assertEqual(self.stages, ["intent", "bind", "verify", "answer", "final"])
         self.assertIn("account main / gas · 10.00 RUB", self.answer)
@@ -151,7 +281,7 @@ class Objectives(unittest.TestCase):
     def test_reconsider_wrong_tool_after_rejected_arguments(self):
         bad = '{"group_by":"account","category":"all"}'
         turn = self.check("Compare expenses by account.", [
-            intent("aggregate", by_account=True), bad, bad, '{"choice":"spending"}', '{"by_account":true}', judge(), "Checked.", ruling()])
+            intent("aggregate", by_account=True), bad, bad, '{"choice":"spending"}', judge(), "Checked.", ruling()])
         self.assertIn("progress", self.stages)
         self.assertEqual(turn.successful, {"spending"})
         self.assertEqual(turn.department.assignments["T1"].requirement, "aggregate")
@@ -221,7 +351,7 @@ class Objectives(unittest.TestCase):
         saved = evidence.checkpoint(turn, "partial", self.answer)
         self.model.reset_mock()
         # A truncated retry cannot change the period, even on a new turn.
-        self.model.side_effect = [intent("aggregate"), json.dumps(dict(data, start="2025-01-01", end="2025-01-31")),
+        self.model.side_effect = [intent("aggregate", filters=["category"]), json.dumps(dict(data, start="2025-01-01", end="2025-01-31")),
                                   '{"category":"gas"}', judge(), "Checked.", ruling()]
         with patch.object(worker, "saved_investigation", return_value=saved), ExitStack() as stack:
             request = worker.intake.Request("Continue", source="resume:Lorry")
@@ -351,6 +481,15 @@ class Objectives(unittest.TestCase):
                 judge(), "10.00 RUB.", ruling(), decision(shared_period="none"), ruling("Jane", "Lorry")])
         self.assertEqual(answer, "Both checked.")
         self.assertEqual([r for r, _ in calls], ["Jane", "Lorry"])
+        original = "Use the trip dates from my calendar to total spending."
+        for stage in ("verify", "answer", "final"):
+            questions = [c.args[1]["question"] for c in self.model.call_args_list if c.kwargs["stage"] == stage]
+            expected = [a["objective"] for _, a in calls]
+            if stage == "final":
+                expected.append(original)
+            self.assertEqual(questions, expected)
+        self.assertTrue(all(c.args[1]["question"] == original for c in self.model.call_args_list
+                            if c.kwargs["stage"] in ("bind", "team")))
         self.assertEqual(calls[1][1], dict(objective=ASSIGNMENTS[0]["objective"],
                                            period=dict(start="2025-01-10", end="2025-01-11")))
         self.assertNotIn("Private", str(self.model.call_args))

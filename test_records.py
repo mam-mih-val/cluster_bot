@@ -97,6 +97,31 @@ class Records(unittest.TestCase):
                 self.store.view("How many tasks and calendar events?", pages, self.count)
                 self.assertTrue(self.store.claim_gap("45 tasks and 30 events."))
 
+    def test_complete_listing_certifies_only_the_valid_page_chain(self):
+        scope = dict(intent="lookup", steps=[dict(source=k, all_pages=True) for k in ("calendar", "tasks")])
+        context = dict(self.context, read_scope=scope)
+        for broken in (False, True):
+            pages = deepcopy(self.pages)
+            if broken:
+                pages['calendar {"page": 2}']["rows"][0]["handle"] = "E1"
+            view, _ = self.store.view("Full list", pages, context)
+            self.assertEqual(view, pages)
+            self.assertFalse(self.store.counts)
+            self.assertEqual(self.store.pagination["tasks"]["distinct_records"], 45)
+            self.assertEqual("calendar" in self.store.pagination, not broken)
+        self.store.view("Full list", {"tasks": self.pages["tasks"]}, context)
+        self.assertFalse(self.store.pagination)
+
+    def test_terminal_first_page_is_verified_without_requesting_an_exhaustive_list(self):
+        context = dict(read_scope=dict(intent="lookup", steps=[dict(source="jobs", all_pages=False)]))
+        jobs = {"jobs": dict(source="Slurm", page=1, next_page=None, rows=[["123", "PENDING"]])}
+        self.store.view("Current queue", jobs, context)
+        self.assertEqual(self.store.pagination["jobs"]["terminal_page"], 1)
+        self.assertFalse(self.store.job_ids)
+        jobs["jobs"]["next_page"] = 2
+        self.store.view("Current queue", jobs, context)
+        self.assertFalse(self.store.pagination)
+
     def test_detail_requests_keep_raw_rows(self):
         for text in ("Show task #99", "List all tasks", "Show job 1", "Verify Slurm jobs"):
             self.assertEqual(self.store.view(text, self.pages, self.context), (self.pages, self.context))

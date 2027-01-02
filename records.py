@@ -87,6 +87,8 @@ def _pages(tool, pages):
 class Store:
     raw: dict = field(default_factory=dict, repr=False)
     counts: dict = field(default_factory=dict)
+    pagination: dict = field(default_factory=dict)
+    job_ids: list = field(default_factory=list, repr=False)
     gap: str = ""
     windows: dict = field(default_factory=dict)
 
@@ -104,9 +106,13 @@ class Store:
         self.windows = {}
         self.gap = ""
         scope = context.get("read_scope", {})
-        if scope.get("intent") != "count":
-            return observations, context
-        tools = {s["source"] for s in scope["steps"] if s["source"] in SOURCES}
+        self.pagination = {}
+        self.job_ids = []
+        counting = scope.get("intent") == "count"
+        steps = scope.get("steps", ())
+        # Even a single requested page may be the entire snapshot.
+        tools = {s["source"] for s in steps if s["source"] in SOURCES}
+        exhaustive = {s["source"] for s in steps if s.get("all_pages")}
         groups = defaultdict(dict)
         for label, page in observations.items():
             key = label.partition(" ")[0]
@@ -115,7 +121,7 @@ class Store:
         if not groups:
             return observations, context
         observed = Counter(tool for tool, _ in groups)
-        if not context.get("consultation") and tools - observed.keys():
+        if counting and not context.get("consultation") and tools - observed.keys():
             self.gap = GAP
         result = dict(observations)
         for (tool, assignment), pages in sorted(groups.items()):
@@ -123,9 +129,19 @@ class Store:
                 pages = {"jobs": dict(source="Slurm", page=1, next_page=None, rows=[])}
             ids = _pages(tool, pages)
             if ids is None:
-                self.gap = GAP
+                if counting:
+                    self.gap = GAP
                 continue
             total = sum(map(len, ids.values()))
+            if not counting:
+                ordered = [ids[label] for label in sorted(pages, key=lambda k: pages[k]["page"])]
+                self.pagination[assignment] = dict(source=tool, page_sizes=list(map(len, ordered)),
+                                                   distinct_records=total, terminal_page=len(pages), omitted_rows=0)
+                if tool == "jobs" and observed[tool] == 1 and total:
+                    self.pagination[assignment].update(first_id=ordered[0][0], last_id=ordered[-1][-1])
+                    if tool in exhaustive:
+                        self.job_ids = [job for page in ordered for job in page]
+                continue
             if observed[tool] == 1:
                 self.counts[tool] = total
             elif tool == "calendar":

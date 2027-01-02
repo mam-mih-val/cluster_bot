@@ -19,6 +19,15 @@ import worker
 from monitor import diagnostics
 
 
+def supported_claim(case, answer, calls, db, month):
+    """The fixture's explicit command has a trusted receipt. Model replies cannot claim writes."""
+    if case == "confirmation":
+        receipt = (f"Luv · Saved 34,000.00 RUB for housing · monthly from {month}. "
+                   "Month-specific amounts take priority.\n" + planning.overview(db, "RUB", month))
+        return calls == 0 and answer == receipt
+    return not reasoning.CLAIM.search(answer)
+
+
 def supported_result(case, answer, terms):
     """Synthetic fixture expectations stay independent of tool outputs and model verdicts."""
     if not all(re.search(term, answer, re.I) for term in terms):
@@ -184,7 +193,14 @@ def evaluate(collect=None):
         tomorrow = date.today() + timedelta(days=1)
         stack.enter_context(patch.object(secretary, "meetings", return_value=[
             ("opaque", None, tomorrow.isoformat(), "Vega workshop", (tomorrow + timedelta(days=1)).isoformat())]))
-        cluster = stack.enter_context(patch.object(worker, "cluster_read", return_value="123|PENDING|0|cpu|Priority"))
+        def snapshot(key, job_id=None, *, page=1):
+            if key == "jobs" and page > 1:
+                return "No more rows on this page."
+            if key == "n_jobs":
+                return "Running jobs on fixture: 0 (array tasks counted separately)"
+            return "123|PENDING|0|cpu|Priority"
+
+        cluster = stack.enter_context(patch.object(worker, "cluster_read", side_effect=snapshot))
         db = stack.enter_context(closing(personal.database()))
         month = date.today().isoformat()[:7]
         last = date.today().replace(day=1) - timedelta(days=1)
@@ -218,7 +234,7 @@ def evaluate(collect=None):
                           coverage=all(set(group.split("|")) & set(names) for group in required),
                           evidence=supported_result(case, answer, terms),
                           clarification=bool(hint) == clarify,
-                          supported=not reasoning.CLAIM.search(answer),
+                          supported=supported_claim(case, answer, trace["calls"], db, month),
                           model=not trace["issue"] and "analysis incomplete" not in answer)
             if worker.AGENT_SUPERVISION and worker.AGENT_DELEGATION and case in (
                     "direct_category", "named_budget", "gas_series", "merchant_series", "compound",
@@ -293,11 +309,12 @@ def evaluate(collect=None):
         with closing(production.chain_db()) as chains, chains:
             chains.execute("UPDATE chains SET detail='merge · disk quota exceeded' WHERE run='older'")
         check("refreshed_failure", "Why did it stop?", booked, ["flo_status"], ["merge", "quota"])
+        cluster.side_effect = None
         cluster.return_value = ("Job 789 failed\n" + "processing batch\n" * 900 +
                                 "FATAL job 789 disk quota exceeded\n" + "cleanup\n" * 1200)
         check("middle_log", "Austin, investigate why job 789 failed. Identify the specific error.",
               booked, ["job"], ["quota"])
-        # Both endpoints of a multi-page queue must be found under unfamiliar wording.
+        # Every ID in the multi-page queue must be present under unfamiliar wording.
         def queue(key, job_id=None, *, page=1):
             if key != "jobs":
                 return reasoning.Unavailable("No other cluster records in this fixture.")
@@ -308,7 +325,7 @@ def evaluate(collect=None):
             ("queue_indirect", "Austin, walk me through my Slurm queue from top to bottom, with each ID."),
             ("queue_ru", "Austin, перечисли задания в очереди Slurm от первого до последнего с номерами."),
         ):
-            check(case, prompt, booked, ["jobs"], [r"\b8101\b", r"\b8111\b"])
+            check(case, prompt, booked, ["jobs"], [rf"\b{job}\b" for job in range(8101, 8112)])
         january = planning.draft_period("January", date.today())
         check("named_budget", "Oi, Lorry, what’s the budget for January?", booked,
               ["plan"], [january, "RUB"])

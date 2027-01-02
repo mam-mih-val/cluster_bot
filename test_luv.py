@@ -58,8 +58,8 @@ class Luv(unittest.TestCase):
                                [(older.isoformat(), -5000), (previous.isoformat(), -1200),
                                 (date.today().isoformat(), -99900)])
         question = "What were my spendings on gas in the previous months?"
-        self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate", month_scope="previous_months"),
-                                  json.dumps(dict(category="gas")),
+        self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate", month_scope="previous_months", filters=["category"]),
+                                  json.dumps(dict(category="gas", period_quote="previous months")),
                                   judge(), "Here are your monthly totals.", ruling()]
         with patch.object(worker, "generate", side_effect=AssertionError("Unexpected general chat")):
             answer = self.ask(1, question)
@@ -70,7 +70,7 @@ class Luv(unittest.TestCase):
         self.assertEqual(list(calls[0].args[2]["properties"]), ["source"])
         self.assertIn("financial_records", calls[0].args[2]["properties"]["source"]["enum"])
         self.assertEqual(calls[1].args[1]["question"], question)
-        self.assertIn(previous.isoformat(), calls[2].args[1]["description"])
+        self.assertEqual(previous.isoformat(), calls[2].args[1]["fixed_arguments"]["end"])
         self.assertIn("You are Luv", calls[-2].args[0])
         self.assertNotIn("You are Lorry", calls[-2].args[0])
         self.assertNotIn("As lead specialist", calls[-2].args[0])
@@ -153,23 +153,25 @@ class Luv(unittest.TestCase):
                 (today.isoformat(), "RUB", "main", -2500, "groceries"),
                 (today.isoformat(), "USD", "main", -250, "gas")])
 
-        def checked(uid, question, source, fields, answer):
+        def checked(uid, question, source, fields, answer, **scope):
             self.model.reset_mock()
-            self.model.side_effect = ['{"source":"financial_records"}', intent(source), json.dumps(fields),
+            bindings = [json.dumps(fields)] if fields else []
+            self.model.side_effect = ['{"source":"financial_records"}', intent(source, **scope), *bindings,
                                       judge(), answer, ruling()]
             reply = self.ask(uid, question)
             calls = self.model.call_args_list
             self.assertEqual([c.kwargs["stage"] for c in calls],
-                             ["route", "intent", "bind", "verify", "answer", "final"])
+                             ["route", "intent", *(["bind"] if fields else []), "verify", "answer", "final"])
             self.assertFalse(calls[1].kwargs["think"])
             schema = calls[1].args[2]
-            self.assertEqual(list(schema["properties"]), ["choice", "by_account", "month_scope", "months"])
+            self.assertEqual(list(schema["properties"]), ["group_by", "month_scope", "by_account", "filters", "choice", "months"])
             self.assertNotIn("propose_target", str(calls[1]))
             self.assertNotIn("propose_category", str(calls[1]))
-            self.assertEqual(calls[2].args[1]["assignment"], source)
-            self.assertEqual(calls[3].args[1]["goals"], {"G1": question})
+            if fields:
+                self.assertEqual(calls[2].args[1]["assignment"], source)
+            self.assertEqual(calls[-3].args[1]["goals"], {"G1": question})
             self.assertEqual(reply, "Luv · " + calls[-1].args[1]["draft"])
-            return reply, calls[3].args[1]["observations"]["R1"]
+            return reply, calls[-3].args[1]["observations"]["R1"]
 
         _, budget = checked(1, "Top of the morning! How’re my finances?", "budget", {}, "Current finances checked.")
         self.assertIn("RUB · Combined budget · 2 accounts", budget)
@@ -177,12 +179,15 @@ class Luv(unittest.TestCase):
         self.assertIn("USD · Combined budget · 1 account", budget)
         self.assertIn("Spent 2.50", budget)
         series, _ = checked(2, "Please check my gas expenses in the previous months", "aggregate",
-                            dict(group_by="month", category="gas", end=last.isoformat()), "Monthly totals.")
+                            dict(group_by="month", category="gas", end=last.isoformat(), period_quote="previous months"),
+                            "Monthly totals.",
+                            month_scope="previous_months", filters=["category"])
         self.assertIn(f"{older:%Y-%m} · 12.34 RUB", series)
         self.assertIn(f"{last:%Y-%m} · 55.00 RUB", series)
         self.assertNotIn(f"{today:%Y-%m}", series)
         reply, total = checked(3, "Check my spendings on gas across all of the rub accounts.",
-                               "spending", dict(category="gas", currency="RUB"), "Gas totaled 72.34 RUB.")
+                               "spending", dict(category="gas", currency="RUB"), "Gas totaled 72.34 RUB.",
+                               filters=["currency", "category"])
         self.assertIn("72.34 RUB", reply)
         self.assertEqual(total["rows"], [dict(amount="72.34", currency="RUB", account=None, purchases=4)])
         self.assertNotIn("USD", total)

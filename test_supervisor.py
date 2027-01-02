@@ -28,7 +28,7 @@ class Supervision(unittest.TestCase):
 
     def test_review_correction_is_blind_and_requires_new_evidence(self):
         turn = self.turn()
-        ask = Mock(side_effect=[PLAN, decision("queue"), FINISH, verdict("continue", "Check job 42."),
+        ask = Mock(side_effect=[PLAN, decision("queue"), FINISH, verdict("needs_lookup", "Check job 42."),
                                 decision("detail"), FINISH, verdict("complete", "Job detail.", ["R2"]),
                                 "Job 42 exceeded memory."])
         with diagnostics.trace("Austin", 1):
@@ -36,6 +36,7 @@ class Supervision(unittest.TestCase):
         self.assertEqual([c.kwargs["stage"] for c in ask.call_args_list],
                          ["goal", "select", "select", "verify", "select", "select", "verify", "answer"])
         first, correction, last = [ask.call_args_list[i].args[1] for i in (3, 4, 6)]
+        self.assertEqual(list(ask.call_args_list[3].args[2]["properties"]), ["coverage", "reason", "verdict"])
         self.assertNotIn("Unsupported selector opinion", str(ask.call_args_list))
         self.assertEqual(first["observations"], {"R1": "Failed job 42"})
         self.assertEqual(last["sources"], {"R1": "queue", "R2": "detail"})

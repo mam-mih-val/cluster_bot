@@ -562,6 +562,13 @@ class Turn:
     targets: dict = field(default_factory=dict)
     project_ids: dict = field(default_factory=dict)
 
+    @property
+    def review_question(self):
+        """Luv owns the whole question. A consultation reviews only its assigned evidence."""
+        if self.context.get("consultation") and self.context.get("objective"):
+            return "\n".join(self.context[k] for k in ("objective", "budget_objective") if k in self.context)
+        return self.question
+
     def register(self, name, description, handler, **fields):
         """Describe an option without selecting it or replacing another adapter."""
         if name in self.tools:
@@ -755,16 +762,109 @@ class Turn:
         if not self.plan_first or key not in objectives.SPENDING or not self.supervisor:
             return {}, set()
         scope = self.supervisor.scope
-        if self.direct or scope.get("history_end"):
+        if self.context.get("requested_filters") or scope.get("history_end"):
             try:
                 return objectives.calendar_arguments(scope, self.parameters[key])
             except ValueError as exc:
                 raise InvalidScope("months", str(exc)) from exc
         return {}, set()
 
+    def financial_scope(self, key):
+        requested = self.context.get("requested_filters")
+        if requested and (key == requested["source"] or
+                          key in objectives.SPENDING and requested["source"] in objectives.SPENDING):
+            return requested
+
+    def spending_binding(self, key, fields):
+        """Constrain the binder to the lead's dimensions, including on rechecks."""
+        fixed, excluded = self.calendar_binding(key)
+        requested = self.financial_scope(key)
+        if not requested:
+            return fields, fixed, excluded
+        if "arguments" in requested:
+            # A fresh read can change the page, but not the query being paged.
+            fixed = requested["arguments"]
+            if not fixed.keys() <= fields.keys():
+                raise InvalidScope("source", "Use a compatible source for the original filters.")
+            pages = self.pages.get((key, tuple(sorted(fixed.items())))) if "page" in fields else None
+            if pages and pages[-1].get("next_page"):
+                fixed = dict(fixed, page=pages[-1]["next_page"])
+            return fields, fixed, fields.keys() - fixed.keys()
+        required = set(requested["filters"])
+        allowed = {k: dict(v, required=True) if k in required else v for k, v in fields.items()}
+        if key == "budget":
+            return allowed, fixed, fields.keys() - required
+        if not required <= fields.keys():
+            raise InvalidScope("source", "Preserve the requested spending filters.")
+        if not requested["date_range"] and not self.context.get("period") and not fixed:
+            excluded.update(("month", "start", "end"))
+        if requested["grouping"] != "none":
+            if requested["grouping"] not in fields.get("group_by", {}).get("enum", ()):
+                raise InvalidScope("source", "Preserve the requested time grouping.")
+            fixed["group_by"] = requested["grouping"]
+        excluded.update({"currency", "merchant", "account"} - required)
+        if "category" not in required and "all" in fields.get("category", {}).get("enum", ()):
+            fixed["category"] = "all"
+        if "by_account" in fields:
+            if self.compare_accounts:
+                fixed["by_account"] = True
+            else:
+                excluded.add("by_account")
+        if "page" in fields and not self.observations:
+            excluded.add("page")
+        return allowed, fixed, excluded
+
+    def owner_stated(self, value):
+        """Check a model-supplied quote without interpreting the owner's language."""
+        prior = self.context.get("investigation", {})
+        originals = (self.question, prior.get("request", ""), self.context.get("open_task", {}).get("request", ""))
+        return isinstance(value, str) and any(literal(value.casefold(), q.casefold()) for q in originals)
+
+    def stated_currencies(self):
+        codes = set(self.context.get("available_currencies", ())) | {"USD", "RUB", "EUR", "GBP"}
+        return {code for code in codes if self.owner_stated(code)}
+
+    def financial_inputs(self, key, binding):
+        """Collect grounding alongside a binding. Only validated tool fields reach the adapter."""
+        requested = self.financial_scope(key)
+        quotes = {}
+        if not requested or "arguments" in requested:
+            return quotes
+        fields = binding["fields"]
+        if requested.get("relative_period"):
+            quotes["period_quote"] = "the exact words that limit the dates, excluding mere grouping"
+        if ("currency" in requested["filters"] and not self.stated_currencies()
+                and not self.context.get("previous_currency")):
+            quotes["currency_quote"] = "the exact words that name the currency in the original language"
+        if quotes:
+            binding["copy_verbatim_from_question"] = quotes
+            for name in quotes:
+                fields[name] = dict(type="string", maxLength=100, required=True)
+        if requested["date_range"] and {"start", "end"} <= fields.keys() and not self.context.get("period"):
+            fields["calendar_year"] = dict(type="integer", minimum=1000, maximum=9999)
+            binding["calendar_year"] = "For one whole calendar year give its four digits instead of start/end."
+        return quotes
+
+    def validate_spending(self, key, args):
+        requested = self.financial_scope(key)
+        if not requested:
+            return
+        _, fixed, excluded = self.spending_binding(key, self.parameters[key])
+        if excluded.intersection(args) or any(args.get(k) != v for k, v in fixed.items()):
+            raise InvalidArguments("Preserve the original filters.", "invalid")
+        for name in requested["filters"]:
+            if name not in args or name == "category" and args[name] == "all":
+                raise InvalidArguments("Preserve the requested filter.", "missing", name)
+        if requested["date_range"] and not args.keys() & {"month", "start", "end"}:
+            raise InvalidArguments("Preserve the requested period.", "missing", "start")
+        for name in ("merchant", "account"):
+            if name in args and not self.owner_stated(args[name]):
+                raise InvalidArguments("Copy names from the owner's request.", "invalid", name)
+
     def bind_arguments(self, ask, key, reply, *, separate):
         """Bind only a selected capability. An invalid binding cannot dispatch a read."""
         self.validation_stage = "arguments"
+        quotes = {}
         args = reply.get("arguments", {})
         fields = self.parameters.get(key, {})
         if fields and separate:
@@ -796,17 +896,32 @@ class Turn:
                     binding["correction"] = self.feedback
             if "scope" in reply:
                 binding["scope"] = reply["scope"]
-            fixed, excluded = self.calendar_binding(key)
-            if fixed:
+            allowed, fixed, excluded = self.spending_binding(key, fields)
+            if fixed or excluded:
                 binding["fixed_arguments"] = fixed
-                binding["fields"] = {k: v for k, v in fields.items() if k not in fixed and k not in excluded}
-            raw = ask(BIND, binding, argument_schema(binding["fields"]), think=False, stage="bind")
+            binding["fields"] = {k: v for k, v in allowed.items() if k not in fixed and k not in excluded}
+            proof = self.financial_inputs(key, binding)
+            raw = (ask(BIND, binding, argument_schema(binding["fields"]), think=False, stage="bind")
+                   if binding["fields"] else "{}")
             if not raw:
                 return None
             try:
                 args = json.loads(raw)
-                if fixed and isinstance(args, dict):
-                    if excluded.intersection(args) or any(args.get(k, v) != v for k, v in fixed.items()):
+                if isinstance(args, dict):
+                    # Quotes establish provenance. They are never executable tool parameters.
+                    quotes = {name: args.pop(name, "") for name in proof}
+                    if any(not self.owner_stated(v) or len(v) > 100 for v in quotes.values()):
+                        raise ValueError
+                    if "calendar_year" in binding["fields"] and "calendar_year" in args:
+                        year = args.pop("calendar_year")
+                        if (type(year) is not int or not 1000 <= year <= 9999 or not self.owner_stated(str(year))
+                                or args.keys() & {"month", "start", "end"}):
+                            raise ValueError
+                        args.update(start=f"{year}-01-01", end=f"{year}-12-31")
+                    if args.get("page") == 1 and type(args["page"]) is int and "page" in excluded:
+                        args.pop("page")
+                    if excluded.intersection(args) or any(
+                            k in args and (type(args[k]) != type(v) or args[k] != v) for k, v in fixed.items()):
                         raise ValueError
                     args.update(fixed)
             except (TypeError, ValueError, RecursionError):
@@ -817,6 +932,7 @@ class Turn:
                 args = dict(args, merchant=args["merchant"].casefold())
             validate(args, fields)
             validate_dates(key, args)
+            self.validate_spending(key, args)
             parent = None
             if self.plan_first and self.department.active:
                 task = self.department.assignments[self.department.active]
@@ -833,9 +949,8 @@ class Turn:
                         and job not in known_jobs({k: self.observations[k] for k in self.usable
                                                   if not parent or self.department.owner(k) == parent})):
                     raise InvalidArguments("Use an ID from the owner or a checked job list.", "invalid", "job_id")
-            if key in ("aggregate", "spending") and "currency" in args:
-                codes = set(self.context.get("available_currencies", ())) | {"USD","RUB","EUR","GBP"}
-                stated = {c for c in codes if literal(c, self.question.upper())}
+            if "currency" in args and (key in ("aggregate", "spending") or self.financial_scope(key)):
+                stated = self.stated_currencies()
                 if stated and args["currency"] not in stated:
                     raise InvalidArguments("Use the stated currency.", "invalid", "currency")
             if key in ("build_log", "project_status", "flo_status", "propose_category"):
@@ -859,6 +974,8 @@ class Turn:
             if key in self.parameters:
                 self.retry_tool = key
             raise
+        if quotes:
+            self.context["requested_filters"].update(quotes)
         self.retry_tool = ""
         return args
 
@@ -1051,7 +1168,7 @@ class Turn:
 
     def answer_input(self):
         context = current_context(self.context)
-        evidence = {"question": self.question, "context": context,
+        evidence = {"question": self.review_question, "context": context,
                     "observations": dict(self.observations),
                     "outstanding": self.remaining(), "failed_checks": self.failures}
         if self.department and self.supervisor:
@@ -1064,9 +1181,16 @@ class Turn:
     def series_table(self):
         if self.department and self.department.store.windows:
             return self.department.store.count_table()
+        if self.direct and self.department and self.successful == {"jobs"} and self.department.store.job_ids:
+            return "Slurm IDs · " + ", ".join(self.department.store.job_ids)
         if len(self.observations) == 1 and not self.failures:
             if self.successful == {"aggregate"}:
                 return next(iter(self.summaries.values()), "")
+            if self.direct and self.successful == {"spending"} and not self.compare_accounts:
+                value = next(iter(self.observations.values()))
+                if (isinstance(value, dict) and value.get("source") == "spending totals"
+                        and len(value["rows"]) > 1):
+                    return "\n".join(f'{row["amount"]} {row["currency"]}' for row in value["rows"])
             if self.direct and self.compare_accounts:
                 label, value = next(iter(self.observations.items()))
                 filters = json.loads(label.partition(" ")[2] or "{}")
@@ -1161,7 +1285,7 @@ class Turn:
             sources = {f"R{i}": key for i, key in enumerate(self.observations, 1) if key in self.usable}
             if not sources:
                 return False
-            if not self.department.inspect(ask, self.question, self.context, sources, self.observations,
+            if not self.department.inspect(ask, self.review_question, self.context, sources, self.observations,
                                            self.supervisor.goals, self.assistant_options(sources), direct=self.direct):
                 diagnostics.issue("invalid_assistant_report")
                 return False
@@ -1274,9 +1398,11 @@ class Turn:
                 raise InvalidDecision("No complete empty calendar result. Gmail remains closed.")
         # Recheck the same contract at dispatch, including retries
         # and assistant follow-ups that bypass the model argument binder.
-        if key in self.restricted_tools:
+        requested = self.financial_scope(key)
+        if requested or key in self.restricted_tools:
             validate(args, self.parameters[key])
             validate_dates(key, args)
+            self.validate_spending(key, args)
         label = self.label(key, args)
         if len(self.observations) >= self.limit:
             raise InvalidDecision("Read limit reached. Report remaining uncertainty.")
@@ -1305,10 +1431,10 @@ class Turn:
             failed = True
         paged = isinstance(value, dict) and "page" in self.parameters.get(key, {}) and "rows" in value
         if paged:
-            requested = args.get("page", 1)
+            number = args.get("page", 1)
             following = value.get("next_page")
-            if (value.get("page", requested) != requested or
-                    following is not None and (type(following) is not int or following != requested + 1)):
+            if (value.get("page", number) != number or
+                    following is not None and (type(following) is not int or following != number + 1)):
                 value = Unavailable("Inconsistent pagination. Could not verify the complete list.")
                 failed = True
         if failed or coverage["status"] == "empty":
@@ -1325,6 +1451,8 @@ class Turn:
         else:
             self.successful.add(key)
             self.usable.add(label)
+            if requested and "arguments" not in requested:
+                requested.update(source=key, arguments={k: v for k, v in args.items() if k != "page"})
             if paged:
                 filters = tuple(sorted((k, v) for k, v in args.items() if k != "page"))
                 self.pages.setdefault((key, filters), []).append(value)
@@ -1385,18 +1513,39 @@ class Turn:
 
     def check_direct_scope(self, ask, data, choice, financial, saved):
         """Repair an incompatible period and source once, before binding or reading anything."""
+        required_filters = set()
         for attempt in range(2):
             source = choice.removeprefix("all:")
             try:
                 mode = financial.pop("month_scope")
-                if saved.get("intent") == "compare":
+                grouping = financial.pop("grouping")
+                filters = financial.pop("filters")
+                if not required_filters.issubset(filters):
+                    raise ValueError("Keep all originally requested filters.")
+                required_filters.update(filters)
+                requested = dict(source=source, grouping=grouping, filters=filters, date_range=mode == "date_range")
+                if saved.get("requested_filters"):
+                    requested = self.context["requested_filters"]
+                    grouping = requested["grouping"]
+                    financial["compare_accounts"] = saved.get("compare_accounts", False)
+                if grouping != "none" and grouping not in self.parameters[source].get("group_by", {}).get("enum", ()):
+                    raise ValueError("Use an operation with the requested grouping.")
+                if not set(requested["filters"]) <= self.parameters[source].keys():
+                    raise ValueError("Use a source supporting all the requested filters.")
+                if saved.get("intent") == "compare" or saved.get("requested_filters"):
                     financial.update(months=saved.get("months", []), history_end=saved.get("history_end"))
                 else:
-                    financial.update(objectives.month_requirements(mode, financial["months"], self.context.get("now", "")))
+                    calendar = "other" if mode == "date_range" else mode
+                    financial.update(objectives.month_requirements(calendar, financial["months"], self.context.get("now", "")))
                 if financial.get("history_end") or financial["months"]:
                     if source not in objectives.SPENDING or self.context.get("period"):
                         raise ValueError("Use a compatible source and preserve the assigned time interval.")
-                    objectives.calendar_arguments(financial, self.parameters[source])
+                    fixed, _ = objectives.calendar_arguments(financial, self.parameters[source])
+                    if grouping not in ("none", fixed.get("group_by")):
+                        raise ValueError("The grouping conflicts with the requested interval.")
+                if not saved and mode in ("previous_month", "previous_months"):
+                    requested["relative_period"] = mode
+                self.context["requested_filters"] = requested
                 break
             except ValueError as exc:
                 diagnostics.context_count("rejected_scope")
@@ -1405,15 +1554,18 @@ class Turn:
                     return "clarify_period", {}
                 # A fresh constrained choice keeps the model in charge of both
                 # the date interpretation and the method, with no draft authority.
-                series = {k: data["sources"][k] for k in data["monthly_series"]}
-                options = [*series, "divide", "clarify_period"]
-                retry = dict(data, correction=str(exc), rejected_choice=choice, sources=series,
-                             inputs={k: data["inputs"][k] for k in series})
+                candidates = (data["monthly_series"] if grouping != "none" or mode == "previous_months"
+                              or len(financial["months"]) > 1 else data["sources"])
+                reads = {k: data["sources"][k] for k in candidates if k in objectives.SPENDING}
+                options = [*reads, "divide", "clarify_period"]
+                retry = dict(data, correction=str(exc), rejected_choice=choice, sources=reads,
+                             required_filters=sorted(required_filters),
+                             inputs={k: data["inputs"][k] for k in reads})
                 financial = {}
                 choice = delegation.choose(ask, self.planner + INTENT + " Reconsider the period from the original "
                                            "question and correct the incompatible choice. Divide for separate reads.",
                                            retry, options, financial=financial)
-                if choice not in series:
+                if choice not in reads:
                     break
         return choice, financial
 
@@ -1422,6 +1574,15 @@ class Turn:
         mandatory = [keys for keys in self.requirements.values() if keys]
         eligible = {k: d for k, d in sources.items() if all(k in keys for keys in mandatory)}
         saved = self.context.get("investigation", {}).get("read_scope", {})
+        if saved.get("requested_filters"):
+            # Only a fresh read of the agreed scope can replace the earlier evidence.
+            source = saved["requested_filters"]["source"]
+            if source not in sources:
+                return dict(intent="clarify", missing="source", steps=[], months=[])
+            self.context["requested_filters"] = dict(saved["requested_filters"])
+            if source not in eligible:
+                return "divide"
+            eligible = {source: eligible[source]}
         if (mandatory and not eligible) or any(t.get("target") for t in saved.get("steps", ())):
             return "divide"
         missing = {f"clarify_{name}": name for name in INPUTS[self.supervisor_role]}
@@ -1432,15 +1593,21 @@ class Turn:
             choices.append("chat")
             if self.stops:
                 choices.append("draft")
-        data = dict(specialist=self.supervisor_role, question=self.question, context=self.context,
+        data = dict(specialist=self.supervisor_role, question=self.review_question, context=self.context,
                     observations={}, sources=eligible, inputs={k: list(self.parameters.get(k, {})) for k in eligible},
                     outstanding=self.remaining())
         try:
             financial = {} if self.supervisor_role == "Lorry" else None
             if financial is not None:
                 data["monthly_series"] = [k for k in eligible if objectives.monthly_series(self.parameters[k])]
+                data["defaults"] = ("No filters, month_scope=other, by_account=false. Grouping does not limit "
+                                    "history. Include only constraints explicitly needed for this request.")
+                data["owner_request"] = self.review_question
             choice = delegation.choose(ask, self.planner + INTENT, data, choices, financial=financial)
-            if financial and pages.get(choice, choice) in eligible:
+            if financial and choice == "budget":
+                self.context.setdefault("requested_filters", dict(source=choice, date_range=False, **financial))
+                financial = {}
+            elif financial and pages.get(choice, choice) in eligible:
                 choice, financial = self.check_direct_scope(ask, data, choice, financial, saved)
             if choice == "draft":
                 proposals = {name: self.tools[name][0] for name in sorted(self.stops)}
@@ -1476,8 +1643,8 @@ class Turn:
         if scope is None:
             return None
         if scope != "divide":
-            objective = self.context.get("objective") or self.context.get("investigation", {}).get("request") or self.question
-            lead = Supervisor(self.supervisor_role, self.question, self.context, {"G1": objective}, scope=scope)
+            objective = self.context.get("investigation", {}).get("request") or self.review_question
+            lead = Supervisor(self.supervisor_role, self.review_question, self.context, {"G1": objective}, scope=scope)
             return self.install_plan(lead, self.validate_assignments(scope, sources, lead.goals))
 
         finance = self.supervisor_role == "Lorry"
@@ -1526,7 +1693,7 @@ class Turn:
         if self.context.get("mail_if_clear"):
             guidance += " Schedule calendar first, then mail_review after T1 with when=empty."
         for attempt in range(2):
-            lead = Supervisor.plan(request_plan, think and not attempt, self.supervisor_role, self.question,
+            lead = Supervisor.plan(request_plan, think and not attempt, self.supervisor_role, self.review_question,
                                    self.context, sources, scope_schema=schema, hints=hints, guidance=guidance)
             if not lead:
                 if self.planning_failed and not attempt:
@@ -1558,6 +1725,8 @@ class Turn:
             for task in tasks:
                 self.department.assignments[task.id] = task
             self.context["read_scope"] = dict(lead.scope, steps=[vars(task) for task in tasks])
+            if "requested_filters" in self.context:
+                self.context["read_scope"]["requested_filters"] = self.context["requested_filters"]
             self.enable_review(10 if lead.scope["intent"] == "investigate" else 6)
         return lead.scope
 
@@ -1628,7 +1797,7 @@ class Turn:
             if name in coverage and (not self.parameters.get(name) or not focus.strip()
                                      or any(t.focus == focus and t.source == name for t in tasks.values())):
                 raise InvalidScope("focus", "Only repeat parameterized sources with distinct filters and focus.")
-            objective = focus.strip() or self.context.get("objective") or self.question
+            objective = focus.strip() or self.review_question
             target = raw.get("target", {})
             if not objectives.valid_target(target) or target and (
                     self.supervisor_role != "Lorry" or name not in objectives.SPENDING):
@@ -1655,7 +1824,7 @@ class Turn:
               and not any(objectives.monthly_series(self.parameters[t.source]) for t in spending)):
             raise InvalidScope("months", "Use a monthly series or assign a separate total for each month.")
         try:
-            linked = objectives.assign_goals(list(tasks.values()), goals or {"G1": self.question})
+            linked = objectives.assign_goals(list(tasks.values()), goals or {"G1": self.review_question})
             self.targets = objectives.validate_targets(linked, scope, previous)
         except ValueError as exc:
             raise InvalidScope("target", str(exc)) from exc
@@ -1708,7 +1877,7 @@ class Turn:
         if len(self.supervisor.goals) > 1 or self.targets:
             schema["properties"]["recheck_of"] = dict(type="string", enum=list(dept.assignments))
             schema["required"].append("recheck_of")
-        data = dict(specialist=dept.role, question=self.question, sources=choices, gap=self.supervisor.gap,
+        data = dict(specialist=dept.role, question=self.review_question, sources=choices, gap=self.supervisor.gap,
                     tasks=[vars(t) for t in dept.assignments.values()], reports=dept.reports,
                     goals=self.supervisor.goals, context=delegation.intent(self.context),
                     outstanding=self.remaining(), observations={k: v for k, v in self.observations.items() if k in self.usable},
@@ -1723,6 +1892,15 @@ class Turn:
         original = decision.get("recheck_of", "")
         if not isinstance(original, str) or original and original not in dept.assignments:
             raise InvalidDecision("No valid original assignment.")
+        if (self.direct and self.supervisor.verdict == "continue" and not self.refresh_options
+                and not self.evidence_trimmed and self.parameters[decision["source"]].keys() == {"page"}
+                and any(p["source"] == decision["source"] for p in dept.store.pagination.values())):
+            # A second pass through inspect_sources revalidates the complete snapshot.
+            # Repeating page one would mix snapshots and cannot establish an extra row.
+            if "pagination_recheck" in self.context:
+                raise RepeatedRead("The complete snapshot was already rechecked.")
+            self.context["pagination_recheck"] = self.supervisor.gap
+            return
         parent = dept.assignments.get(original)
         if parent and parent.recheck_of:
             original = parent.recheck_of
@@ -1763,7 +1941,7 @@ class Turn:
                         and all(k in allowed for allowed in required if task.source in allowed)}
         if not alternatives and len(choices) == 1:
             return None if rejected else task
-        data = dict(specialist=self.supervisor_role, question=self.question, context=delegation.intent(self.context),
+        data = dict(specialist=self.supervisor_role, question=self.review_question, context=delegation.intent(self.context),
                     goals=self.supervisor.goals, observations={k: v for k, v in self.observations.items() if k in self.usable},
                     reports=dict(self.department.reports), proposed=vars(task),
                     pending=[vars(t) for t in pending], alternatives=alternatives,
@@ -1903,7 +2081,7 @@ class Turn:
             raw = {label: self.observations[label] for label in refs.values()}
             if not refs or not visible(text) or claim_gap(text, raw):
                 continue
-            data = dict(specialist=dept.role, question=self.question, assignment=task.source, task=vars(task),
+            data = dict(specialist=dept.role, question=self.review_question, assignment=task.source, task=vars(task),
                         context=delegation.intent(self.context), goals={task.goal: task.focus},
                         draft=text, required=list(refs), sources=refs,
                         observations={ref: raw[label] for ref, label in refs.items()},
@@ -1933,6 +2111,7 @@ class Turn:
                                 goals={"G1": "General conversation only. Reject claims about private records."},
                                 observations={}, sources={}, required=[])
                     if delegation.audit(ask, data, [], think).ruling == "approve":
+                        self.department.approved = draft
                         return draft, "chat"
                 return f"I couldn't match that to a lookup. Nothing was checked. Try /help {self.supervisor_role.lower()}.", "chat"
             if intent == "clarify":
@@ -1971,7 +2150,7 @@ class Turn:
                 guidance = (" Assign one assistant per necessary source. Include loaded sources. "
                             "Only plan reads for this specialist. " + SCOPE_GUIDANCE)
                 options = dict(scope_schema=scope_schema(list(sources)), hints=hints, guidance=guidance)
-            self.supervisor = Supervisor.plan(ask, think, self.supervisor_role, self.question,
+            self.supervisor = Supervisor.plan(ask, think, self.supervisor_role, self.review_question,
                                               self.context, sources, **options)
             if self.supervisor and self.supervisor.scope is not None:
                 try:
@@ -2067,6 +2246,15 @@ class Turn:
         def verify_request(system, data, schema, **options):
             if self.department:
                 system = delegation.JUDGE + system
+                if self.department.store.pagination:
+                    system += (" For each assignment in checked_facts.pagination the worker verified all pages, "
+                               "distinct IDs and a terminal null next_page. The complete snapshot can be reported "
+                               "with its limitations. Cite each page. Do not request more pages for that snapshot. "
+                               "The distinct total equals the sum of page_sizes. IDs need not be consecutive. "
+                               "A terminal first page is complete even when all_pages was false.")
+                    if "pagination_recheck" in self.context:
+                        system += (" The worker rechecked the full page chain for the previous concern. "
+                                   "Judge the evidence again. If there is still a gap, explain it.")
                 data = dict(data, **self.department.materials(), context=self.department.context,
                             observations={ref: self.department.view[k] for ref, k in data["sources"].items()})
             if self.review_capacity is not None:
@@ -2159,11 +2347,21 @@ class Turn:
             if not text or "\n[partial result]" in text:
                 return self.unverified("I couldn't produce a complete draft.")
             problem = self.department.store.claim_gap(text) or claim_gap(text, sources)
+            if problem and self.direct and self.successful == {"aggregate"} and len(sources) == 1:
+                # Unsupported commentary cannot invalidate an independently computed
+                # table. Submit the exact table to the same checks and final reviewer.
+                value = next(iter(sources.values()))
+                table = self.series_table()
+                if (isinstance(value, dict) and value.get("rows") and not value.get("next_page")
+                        and table and text.endswith("\n" + table)):
+                    text = table
+                    problem = self.department.store.claim_gap(text) or claim_gap(text, sources)
+                    diagnostics.context_count("table_reviews")
             if problem:
                 diagnostics.issue("unsupported_answer")
                 decision = delegation.Decision("revise", problem)
             else:
-                data = dict(specialist=review.role, question=self.question, context=delegation.intent(self.context),
+                data = dict(specialist=review.role, question=self.review_question, context=delegation.intent(self.context),
                             goals=review.goals, draft=text, required=required, sources=review.sources,
                             observations={ref: self.department.view[key] for ref, key in review.sources.items()},
                             **self.department.facts)
@@ -2194,8 +2392,8 @@ class Turn:
     def audit_lookup(self, ask, text, sources):
         """Review a single lookup directly, without inventing a team investigation."""
         refs = {f"R{i}": label for i, label in enumerate(self.observations, 1) if label in sources}
-        data = dict(specialist=self.department.role, question=self.question,
-                    context=delegation.intent(self.context), goals={"G1": self.question},
+        data = dict(specialist=self.department.role, question=self.review_question,
+                    context=delegation.intent(self.context), goals={"G1": self.review_question},
                     draft=text, required=list(refs), sources=refs,
                     observations={ref: sources[label] for ref, label in refs.items()},
                     checked_facts=checked_facts(sources))

@@ -15,7 +15,7 @@ import personal
 import planning
 import reasoning
 import worker
-from test_delegation import named_routes, judge, finding, lookup, plan as investigation_plan, ruling
+from test_delegation import named_routes, intent, judge, finding, lookup, plan as investigation_plan, ruling
 from monitor import diagnostics
 
 
@@ -24,10 +24,8 @@ def response(*pieces):
 
 
 def first_read(tool, **arguments):
-    choice = {"choice": tool}
-    if tool in ("aggregate", "spending_overview", "spending"):
-        choice["by_account"] = arguments.get("by_account", False)
-    return structured(choice), structured(arguments)
+    choice = intent(tool, by_account=arguments.get("by_account", False))
+    return structured(json.loads(choice)), structured(arguments)
 
 
 def inspected():
@@ -133,7 +131,7 @@ class Answers(unittest.TestCase):
         self.ollama.assert_called_once()
         request, = self.requests
         self.assertFalse(request["stream"])
-        self.assertEqual(list(request["format"]["properties"]), ["choice", "by_account", "month_scope", "months"])
+        self.assertEqual(list(request["format"]["properties"]), ["group_by", "month_scope", "by_account", "filters", "choice", "months"])
         self.assertIn("category_summary", self.inputs[0]["sources"])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("Private label", str(request))
@@ -196,7 +194,7 @@ class Answers(unittest.TestCase):
         self.assertTrue(all(r["stream"] for r in self.requests if r["think"]))
         self.assertEqual([r["think"] for r in self.requests], [False, True] + [False] * 4 + [True] * 3)
         self.assertEqual([r["options"]["num_predict"] for r in self.requests],
-                         [128, 1536, 384, 384, 512, 512, 2048, 3072, 1536])
+                         [256, 1536, 384, 384, 512, 512, 2048, 3072, 1536])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("propose_target", self.inputs[0]["sources"])
         self.assertNotIn("tools", self.inputs[4])
@@ -253,7 +251,7 @@ class Answers(unittest.TestCase):
             with self.subTest(issue=issue), patch.object(worker, "time", wraps=worker.time) as clock:
                 clock.monotonic.return_value = 0
                 slow = SlowStream()
-                decision = structured({"choice": "spending_overview", "by_account": False})
+                decision = structured(json.loads(intent("spending_overview")))
                 reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), slow,
                                      final("Essential categories total 9,600 RUB."), approval())
                 self.assertIn("9,600", reply)
@@ -271,7 +269,7 @@ class Answers(unittest.TestCase):
     def test_second_limit_withholds_unapproved_report(self):
         def limited():
             return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
-        decision = structured({"choice": "spending_overview", "by_account": False})
+        decision = structured(json.loads(intent("spending_overview")))
         reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), limited(), limited())
         self.assertEqual(len(self.requests), 5)
         self.assertNotIn("fragment", reply)

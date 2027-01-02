@@ -14,7 +14,7 @@ import production
 import relay
 import secretary
 import worker
-from test_delegation import draft_plan, intent, named_routes, scripted, ruling
+from test_delegation import draft_plan, intent, judge, named_routes, scripted, ruling
 
 
 FLO = "What’s the status of flo task?"
@@ -158,9 +158,33 @@ class AgentRequests(unittest.TestCase):
                                   '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
                                   "10 running, 1 pending.", ruling("R1", "R2")]
         self.assertIn("1 pending", self.process("Austin, list all my jobs")["reply"])
+        for request in self.model.call_args_list[2:]:
+            facts = request.args[1]["checked_facts"]["pagination"]
+            self.assertEqual(facts, {"T1": dict(source="jobs", page_sizes=[10, 1], distinct_records=11,
+                                                 terminal_page=2, omitted_rows=0, first_id="1", last_id="11")})
         self.assertEqual([call.kwargs["page"] for call in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list],
                          ["intent", "bind", "verify", "answer", "final"])
+
+    def test_terminal_queue_recheck_uses_the_verified_snapshot_and_requires_approval(self):
+        ids = [str(n) for n in range(8101, 8112)]
+        rows = [f"{n}|PENDING|0:00|cpu|Priority" for n in ids]
+        for verdict in ("approve", "insufficient"):
+            with self.subTest(verdict=verdict):
+                worker.cluster_read.reset_mock()
+                worker.cluster_read.side_effect = ["\n".join(rows), rows[-1]]
+                self.model.reset_mock()
+                self.model.side_effect = [
+                    intent("all:jobs"), "{}",
+                    '{"verdict":"needs_lookup","reason":"Confirm the count.","coverage":{"G1":["R1","R2"]}}',
+                    '{"source":"jobs","after":"none"}', judge("R1", "R2"),
+                    "All pending.", ruling("R1", "R2", result=verdict)]
+                reply = self.process("Austin, show the full queue with all IDs.")["reply"]
+                self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
+                self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
+                                 ["intent", "bind", "verify", "select", "verify", "answer", "final"])
+                for job_id in ids:
+                    self.assertEqual(reply.count(job_id), int(verdict == "approve"))
 
     def test_indirect_queue_request_routes_and_expands_without_a_phrase_match(self):
         worker.cluster_read.side_effect = [
@@ -517,12 +541,15 @@ class AgentRequests(unittest.TestCase):
             ("Lorry, what did I spend at ABC in USD?", dict(merchant="ABC"), "46.90"),
             ("What did I spend at ABC in January 2020 USD?", dict(merchant="ABC",month="2020-01"), "12.34"),
             ("What did I spend at XYZ?", dict(merchant="XYZ"), "No matching")]:
-            self.model.side_effect = scripted("spending", role="Lorry", arguments={"spending":args})
+            self.model.side_effect = scripted("spending", role="Lorry", arguments={"spending":args},
+                                              filters=args.keys() - {"month"},
+                                              month_scope="date_range" if "month" in args else "other")
             self.assertIn(expected, self.process(text)["reply"])
 
     def test_previous_month_and_job_references(self):
         self.route.return_value = "financial_records"
-        self.model.side_effect = scripted("spending", role="Lorry",arguments={"spending":dict(month="2020-02",currency="USD")})
+        self.model.side_effect = scripted("spending", role="Lorry", month_scope="date_range", filters=["currency"],
+                                          arguments={"spending": dict(month="2020-02", currency="USD")})
         self.seed()
         self.process("/month 2020-01 USD")
         self.assertIn("34.56", self.process("And February 2020?")["reply"])

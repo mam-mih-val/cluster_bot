@@ -30,6 +30,47 @@ MONTH_GUIDANCE = (
 )
 
 
+# The lead specifies the dimensions. Only the selected read's binder
+# supplies parameter values, validated against the original owner request.
+FILTERS = ("category", "currency", "merchant", "account", "months")
+GROUPS = ("none", "week", "month", "year")
+DIRECT_GUIDANCE = (
+    " For spending choose aggregate for a time series or peak, spending for one total. "
+    "Set group_by to the requested output interval. Independently set month_scope: "
+    "previous_month for the single preceding calendar month, previous_months for previous months "
+    "without a count, date_range for explicit bounds, specified_months with months for a list "
+    "of named months. Default other (no date bounds), including grouping alone. "
+    "List only filters requested by the owner. A type of purchase or activity is category. "
+    "merchant means a named business, account means a single named account. "
+    "currency for a requested monetary unit in any language, including a spelled-out currency. "
+    "Use by_account=true only for separate figures per account. "
+    "Pool accounts by default. For budget use the currency and months filters only for an explicit "
+    "currency or history length. For other tasks use none, other, false and an empty list. "
+    "Omit the months array except for specified_months."
+)
+
+
+def direct_finance(source, result):
+    """Validate the lead's choice of dimensions before accepting any filter values."""
+    if source not in SPENDING and source != "budget":
+        return {}
+    filters = result.get("filters")
+    grouping = result.get("group_by")
+    mode = result.get("month_scope")
+    months = result.get("months", [])
+    if (not isinstance(filters, list) or any(k not in FILTERS for k in filters)
+            or len(set(filters)) != len(filters) or grouping not in GROUPS
+            or type(result.get("by_account")) is not bool or not isinstance(months, list)
+            or mode not in (*MONTH_SCOPES, "date_range")):
+        raise ValueError("Invalid financial dimensions.")
+    if source == "budget":
+        if set(filters) - {"currency", "months"}:
+            raise ValueError("Unsupported budget filter.")
+        return dict(filters=filters)
+    return dict(compare_accounts=result["by_account"], grouping=grouping, filters=filters,
+                month_scope=mode, months=months)
+
+
 def monthly_series(fields):
     return "month" in fields.get("group_by", {}).get("enum", ())
 

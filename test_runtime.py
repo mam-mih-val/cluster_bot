@@ -68,7 +68,7 @@ class Runtime(unittest.TestCase):
                 ("2025-01-01", "RUB", "old", -22000, "gas")])
         with diagnostics.trace("Lorry", 1):
             reply = self.request("Lorry, please check how much did I spend on gas each month?",
-                                 intent("aggregate"), '{"group_by":"month","category":"gas"}',
+                                 intent("aggregate", filters=["category"]), '{"group_by":"month","category":"gas"}',
                                  judge(),
                                  "Fuel costs varied.", ruling())
         record = diagnostics.snapshot()["last"]
@@ -152,7 +152,8 @@ class Runtime(unittest.TestCase):
         with (patch.object(worker.lorry, "monthly", side_effect=AssertionError("Unrequested forecast")),
               patch.object(personal, "accountant", side_effect=AssertionError("Command dispatch"))):
             reply = self.request("Lorry, check my USD budget with one month of history.",
-                                 *finance_read("budget", "Checked the budget.", '{"currency":"USD","months":1}'))
+                                 *finance_read("budget", "Checked the budget.", '{"currency":"USD","months":1}',
+                                               filters=["currency", "months"]))
         self.assertIn("Checked the budget", reply)
         report = self.model.call_args.args[1]["observations"]["R1"]
         self.assertIn("USD", report)
