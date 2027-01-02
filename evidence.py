@@ -129,18 +129,22 @@ def _cents(value):
 
 def _valid_series(value, arguments):
     filters = ("category", "group_by", "currency", "start", "end", "account", "merchant")
-    if (any(value[k] != arguments.get(k) for k in filters)
+    if (value.get("by_account", False) != arguments.get("by_account", False)
+            or any(value[k] != arguments.get(k) for k in filters)
             or value["operation"] != arguments.get("operation", "sum")):
         return False
     width = {"week": 10, "month": 7, "year": 4}[value["group_by"]]
     seen = set()
     for row in value["rows"]:
         period, currency = row["period"], row["currency"]
-        if (len(period) != width or (period, currency) in seen or _cents(row["amount"]) < 0
+        account = row.get("account")
+        if (account is not None and (not isinstance(account, str) or not account)
+                or bool(account) != bool(value.get("by_account"))
+                or len(period) != width or (period, currency, account) in seen or _cents(row["amount"]) < 0
                 or not re.fullmatch("[A-Z]{3}", currency)
                 or value["currency"] and currency != value["currency"]):
             return False
-        seen.add((period, currency))
+        seen.add((period, currency, account))
         if "change" in row and (value["operation"] != "change" or row["previous_period"] >= period
                                 or _cents(row["amount"]) - _cents(row["previous_amount"]) != _cents(row["change"])):
             return False
@@ -160,6 +164,21 @@ def validate_report(value, arguments):
                     and value["category"] == arguments["category"] and validate_report(whole, arguments))
         if value.get("source") == "spending series":
             return _valid_series(value, arguments)
+        if value.get("source") == "spending totals":
+            defaults = dict(month="", currency="", merchant="", category="all", start=None, end=None, by_account=False)
+            if any(value[k] != arguments.get(k, v) for k, v in defaults.items()):
+                return False
+            seen = set()
+            for row in value["rows"]:
+                key = row["currency"], row["account"]
+                if (key in seen or not re.fullmatch("[A-Z]{3}", row["currency"])
+                        or value["currency"] and row["currency"] != value["currency"]
+                        or row["account"] is not None and (not isinstance(row["account"], str) or not row["account"])
+                        or bool(row["account"]) != value["by_account"]
+                        or type(row["purchases"]) is not int or row["purchases"] < 1 or _cents(row["amount"]) <= 0):
+                    return False
+                seen.add(key)
+            return True
         if value.get("source") in ("monthly spending", "imported ledger"):
             if not isinstance(value["currency"], str):
                 return False
@@ -168,11 +187,15 @@ def validate_report(value, arguments):
                 return False
             if value.get("largest"):
                 _cents(value["largest"]["amount"])
-            if arguments.get("month", value["month"]) != value["month"]:
+            if (arguments.get("month", value["month"]) != value["month"]
+                    or arguments.get("currency", value["currency"]) != value["currency"]
+                    or not set(arguments.get("categories", ())).issubset(value["categories"])):
                 return False
             categories = value["categories"].values()
             total = sum(_cents(row["amount"]) for row in categories)
             needs = sum(_cents(row["amount"]) for row in categories if row["essential"])
+            if arguments.get("by_account") and "accounts" not in value:
+                return False
             if "accounts" in value:
                 grouped = defaultdict(int)
                 for account, spending in value["accounts"].items():
@@ -213,7 +236,7 @@ def page_conflicts(pages):
             if any(page.get(name) != first.get(name) for page in group):
                 return ["Page totals or scope changed during the lookup."]
         if first.get("source") == "spending series":
-            keys = [(row["period"], row["currency"]) for page in group for row in page["rows"]]
+            keys = [(row["period"], row["currency"], row.get("account")) for page in group for row in page["rows"]]
             if len(keys) != len(set(keys)):
                 return ["Duplicate spending periods across pages."]
         if first.get("source") == "imported ledger":
@@ -672,7 +695,11 @@ def claim_gap(text, sources):
         if gap or not mixed:
             return gap
     for label, value in sources.items():
-        if label in ("category", "spending") and isinstance(value, str):
+        if isinstance(value, dict) and value.get("source") == "spending totals":
+            if value["month"]:
+                periods.add(value["month"])
+            amounts.update((Decimal(_cents(row["amount"])) / 100, row["currency"]) for row in value["rows"])
+        elif label in ("category", "spending") and isinstance(value, str):
             amounts.update(money_mentions(value))
             periods.update(re.findall(r"\b\d{4}-\d\d\b", value))
         elif isinstance(value, dict) and "category_detail" in value and "whole_month" in value:

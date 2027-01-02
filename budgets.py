@@ -8,6 +8,7 @@ import os
 TARGETS = {
     "route": (128, 128),
     "intent": (128, 128),
+    "progress": (128, 128),
     "access": (384, 512),
     "goal": (1536, 2048),
     "select": (2048, 2048),

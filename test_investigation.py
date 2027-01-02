@@ -42,8 +42,8 @@ class Investigation(unittest.TestCase):
                     self.assertIn("transfer · Alex Smith", value)
                 return finding(ref)
             return next(responses)
-        responses = iter([intent("research"), plan("Check housing", "category_summary", "trace"),
-                          '{"category":"housing"}',
+        responses = iter([intent("divide"), plan("Check housing", "category_summary", "trace"),
+                          '{"category":"housing"}', intent("next"),
                           '{"category":"housing"}',
                           judge("R1", "R2"), "Check transfer #2.", ruling("R1", "R2")])
         self.assertEqual(self.query(inspect), "Luv · Check transfer #2.")
@@ -65,7 +65,7 @@ class Investigation(unittest.TestCase):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
             model.side_effect = [intent("trace"), '{"category":"housing"}',
-                                 finding(), judge(), "Check candidate #4030.", ruling()]
+                                 judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
             self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])

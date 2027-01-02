@@ -519,7 +519,7 @@ Every plain-language message goes to the same Luv decision, including
 names, greetings, follow-ups and messages that quote commands. The relay
 passes the message unchanged with any pending question as a hint. Luv sees
 the same allowed sources for every wording. The local model chooses a
-source, a specific team, a preview, conversation, feedback or clarification.
+source, a division of work, a preview, conversation, feedback or clarification.
 For example, `financial_records` sends the original question to Lorry.
 Invalid or missing choices stop the request. Check `/trace` for the outcome.
 
@@ -543,13 +543,16 @@ sets goals and chooses tools, assignments, dependencies, comparison
 dimensions and pagination. Registering a tool never runs it. An invalid
 or missing decision cannot launch a default lookup.
 
-With delegation enabled, Lorry starts a new request with one model choice
-in `intent`. The model can choose a read, a deeper investigation, a draft,
-a specific clarification or conversation. A single read uses the original
-question as its goal. The assigned assistant binds only that tool's inputs.
-Choosing a draft opens a separate `access` check for an explicit proposal.
-A read plan cannot select a draft. Only a confirmed slash command can
-save a change.
+With delegation enabled, Austin, Jane and Lorry first decide whether one
+authorized tool can answer the question. The `intent` call can choose a
+single read, a complete paged list, a count, `divide`, a specific question
+for the owner or conversation. A direct lookup uses the original question
+or assigned objective as its goal. Only the chosen tool's inputs are bound.
+A saved investigation needs fresh evidence and can use this same path.
+If required sources already rule out a single read, planning starts with
+the necessary assignments. A draft requires a separate `access` check
+for an explicit proposal. Read plans and joint checks cannot select a
+draft. Only a confirmed slash command can save a change.
 
 For “Lorry, please check the budget”, Lorry can choose `budget` for
 income, spending and historical averages, `plan` for saved targets
@@ -560,9 +563,11 @@ each currency separately. The direct `/budget` command keeps its combined
 report including the forecast.
 
 The `spending` read can pool all imported accounts and filter by category,
-merchant, currency or month. It returns separate totals per currency.
-The `aggregate` read produces a series by week, month or year. Both exclude
-transfers and credits. Previous calendar months end on the last day of
+merchant, currency, month or inclusive date interval. It returns separate
+totals per currency with purchase counts and the filters used. The
+`aggregate` read produces a series by week, month or year. Both exclude
+transfers and credits. These tools and `spending_overview` support
+`by_account` for separate figures in one read. Previous calendar months end on the last day of
 the preceding month.
 
 Specialists call read functions directly. The worker validates each
@@ -607,9 +612,18 @@ quoted accounts are present. A zero means no matching imported spending.
 The statements themselves may be incomplete.
 
 The worker permits one correction to a rejected scope or binding. A
-binding retry exposes only the assigned tool's fields. A missing input
-can prompt a focused question, such as which merchant to check. No
-proposed read, draft or clarification can authorize a write.
+binding retry exposes only the assigned tool's fields. After two rejected
+bindings the lead can select a different authorized read when it preserves
+required scope, or ask for a missing input. No proposed read, draft or
+clarification can authorize a write.
+
+For flexible plans the `progress` call reviews the evidence before the
+next assignment. It can keep the step, change its tool or send the work
+to review early if only optional checks remain. Failed prerequisites
+block their dependents. Independent checks can still run, and the lead
+withholds approval when a required result is missing. A recoverable gap,
+such as a missing month, can reopen a specific lookup within the same
+two-round review budget.
 
 When the plan requests every page, the worker follows
 consecutive pages of a structured result with the same filters. Each page
@@ -627,8 +641,8 @@ every change. Context and reply size can further limit long listings.
 #### Assistants and final approval
 
 Read-only questions use the same local model in separate calls.
-The worker assigns checks before fetching records. A one-source
-lookup goes through the same review as a comparison.
+The worker assigns checks before fetching records. Both direct and
+divided work require evidence review and final approval.
 
 | Lead | Examples of separate assignments |
 | --- | --- |
@@ -636,11 +650,12 @@ lookup goes through the same review as a comparison.
 | Jane | Identify requests in email, check task deadlines, compare calendar times |
 | Lorry | Check imported transactions, compare monthly spending, reconcile possible payments |
 
-1. The lead assigns a check for each goal. For complex work, the `goal`
-   call defines up to five goals, the intent, assignments and up to three
-   possible causes. Lorry uses this call for `research` and resumed
-   investigations. A single finance read skips it.
-2. Each `assistant` call sees the question, its assigned focus, limited
+1. A lead that chooses `divide` uses `goal` to define up to five goals,
+   the intent, assignments and up to three possible causes. Investigating
+   a cause uses the same tools and review loop as any other question.
+2. A direct lookup goes straight to evidence review unless an analyst
+   can request a relevant follow-up. For divided work, each `assistant`
+   call sees the question, its assigned focus, limited
    context and its own observations. Pages stay with their assignment.
    The assistant supplies a short finding, uncertainty and citations.
    Other reports and private chat history stay outside this call.
@@ -703,10 +718,10 @@ inference. Other job queries still depend on Slurm and recorded run data.
 
 Exact slash commands and worker-generated receipts stay deterministic.
 Use `/jobs` or `/flo status` for a quick status without Ollama. A single
-plain-English lookup typically takes six calls including Luv’s routing
+plain-English lookup typically takes five calls including Luv’s routing
 decision, plus one for binding if it needs inputs. Jane adds a scope
-check before planning. Lorry’s initial choice, the analyst and the binder
-run with thinking off.
+check before planning. The initial choice, progress check, analyst and
+binder run with thinking off.
 The [specialist token budgets](#specialist-token-budgets)
 allow more space for analysis on larger windows. Check `/health jane` in
 split mode for timings, verdicts and reductions in output limits.
@@ -776,9 +791,9 @@ checks in short-lived context for follow-ups. It rechecks the source for facts.
   imported transactions by currency, date, merchant, category and amount.
   Totals cover all matching rows. A page holds ten rows.
 - “Jane and Austin, check my calendar for tomorrow and my Slurm queue.”
-  The router can request a joint read when you name multiple specialists
-  or their data sources. Each receives the original question without chat
-  history and returns an answer with structured evidence. Each source ID
+  Luv can divide work across specialists and local inspections. Each
+  specialist receives the original question and a focused objective
+  without chat history and returns an answer with structured evidence. Each source ID
   belongs to one specialist. The report links goals to successful reads
   and includes the review verdict, time, failures and outstanding checks.
   Depending on the source, it can also include date ranges, currencies,
@@ -797,6 +812,19 @@ Jane can check the calendar and Austin can inspect the cluster. A queue
 snapshot alone may leave the finishing time unknown. Ask for mail explicitly
 to include a Gmail review.
 
+Luv can assign two to six distinct read-only sources in a single plan.
+For example, “Check Lorry's health and my spending” combines a local
+health check and a ledger lookup. Each branch needs its own citations.
+
+For “Use my calendar trip dates to total my spending”, Luv can make
+Lorry's assignment depend on Jane's calendar check. Jane must return one
+verified event from a complete calendar result. The worker converts its
+end to the last included local date and passes only the inclusive dates
+to Lorry. The ledger tools are restricted to that interval. Ambiguous,
+missing or stale dates block the lookup. If a recheck changes the dates,
+the worker discards the old totals. This is the only supported transfer of
+evidence between specialists.
+
 By default independent specialists start in parallel in both worker modes.
 Each gets its own read-only turn. With `SERIAL_INFERENCE=true` only one
 worker model call runs at once. Set `TEAM_PARALLEL=false` to run entire
@@ -806,9 +834,9 @@ and specialist services use matching report formats.
 Luv accepts reports tied to the requested role, job and check. A
 specialist can request a peer check, or Luv can request one when
 reconciling results. A joint request gets **one extra consultation total**.
-The recipient gets the owner's original question and a fixed focus on
-timing, coverage, current status or financial totals. No peer answers,
-free-form model instructions or proposed commands go to that specialist.
+The recipient keeps the original question and assigned objective, with
+a fixed focus on timing, coverage, current status or financial totals.
+Peer answers and proposed commands stay outside that specialist's turn.
 The new report replaces the earlier one. A recheck cannot delegate again.
 
 The coordinator treats reports older than five minutes from consultation
@@ -1708,7 +1736,8 @@ only the Ollama image does not configure the worker.
 
 | Stage | 16K target | 32K target | Override in worker.env |
 | --- | ---: | ---: | --- |
-| Lorry’s initial choice | 128 | 128 | `AGENT_INTENT_TOKENS` |
+| Specialist's initial choice | 128 | 128 | `AGENT_INTENT_TOKENS` |
+| Reassess the next step | 128 | 128 | `AGENT_PROGRESS_TOKENS` |
 | Plan goals | 1,536 | 2,048 | `AGENT_GOAL_TOKENS` |
 | Select a tool during review | 2,048 | 2,048 | `AGENT_SELECT_TOKENS` |
 | Bind inputs for the selected tool | 384 | 512 | `AGENT_BIND_TOKENS` |

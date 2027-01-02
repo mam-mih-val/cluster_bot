@@ -13,7 +13,7 @@ import planning
 import production
 import reasoning
 import worker
-from test_delegation import draft_plan, finance_read, named_routes, finding, judge, lead, reviewed, ruling
+from test_delegation import draft_plan, intent, finance_read, named_routes, finding, judge, lead, reviewed, ruling
 
 
 def choose(tool, summary=""):
@@ -66,17 +66,17 @@ class Conversations(unittest.TestCase):
 
     def test_memory_is_scoped_persisted_and_only_written_on_delivery(self):
         self.route.return_value = "mail_calendar_tasks"
-        self.process("Jane, help me prioritize my physics seminar", '{"access":"tasks"}', lead(intent="clarify"))
+        self.process("Jane, help me prioritize my physics seminar", '{"access":"tasks"}', intent("clarify_source"))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Jane chat")
         self.assertIn("goal", worker.previous_read("Jane"))
-        self.process("Jane, yes, it is", '{"access":"tasks"}', lead(intent="clarify"))
+        self.process("Jane, yes, it is", '{"access":"tasks"}', intent("clarify_source"))
         self.assertIn("physics", str(self.model.call_args_list[1].args[1]["context"]))
         self.route.return_value = "cluster_projects"
-        self.process("Austin, tell me about Slurm", lead(intent="clarify"))
+        self.process("Austin, tell me about Slurm", intent("clarify_source"))
         self.assertNotIn("physics", str(self.model.call_args.args[1]))
         self.send.return_value = {"accepted": False}
         self.route.return_value = "mail_calendar_tasks"
-        self.process("Jane, I changed my mind", '{"access":"tasks"}', lead(intent="clarify"))
+        self.process("Jane, I changed my mind", '{"access":"tasks"}', intent("clarify_source"))
         self.assertEqual(len(worker.load()["chats"]["Jane"]), 2)
         self.send.return_value = {"accepted": True}
         self.process("/clear")
@@ -96,13 +96,13 @@ class Conversations(unittest.TestCase):
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
             scope = json.loads(lead("jobs", "job"))
             scope["scope"]["steps"][1]["after"] = "T1"
-            reply = self.process("Austin, anything still waiting?", json.dumps(scope), "{}",
+            reply = self.process("Austin, anything still waiting?", intent("divide"), json.dumps(scope), "{}", intent("next"),
                                  '{"job_id":"123_4"}', finding("R1"),
                                  finding("R2"), judge("R1", "R2"), "123_4 has now started.", ruling("R1", "R2"))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["sources"])
-            self.assertIn("123_4", str(self.model.call_args_list[2].args[1]["observations"]["jobs"]))
+            self.assertIn("123_4", str(self.model.call_args_list[4].args[1]["observations"]["jobs"]))
 
 
 class EvidenceCoverage(unittest.TestCase):

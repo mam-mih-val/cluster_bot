@@ -13,7 +13,7 @@ import personal
 import production
 import reasoning
 import worker
-from test_delegation import named_routes, finding, scripted, plan as investigation_plan, ruling
+from test_delegation import named_routes, intent, scripted, ruling
 
 
 class InvestigationMemory(unittest.TestCase):
@@ -32,12 +32,12 @@ class InvestigationMemory(unittest.TestCase):
         self.model.reset_mock()
         self.route.return_value = "resume:Austin" if route else "cluster_projects"
         self.model.side_effect = [
-            investigation_plan("Explain delay", "jobs"), '{}', finding(),
+            intent("jobs"), '{}',
             json.dumps(dict(verdict=verdict, coverage={"G1": ["R1"] if verdict == "complete" else []},
                             reason="Missing accounting records." if verdict == "partial" else "Checked.")),
         ] + (["The queue was checked.", ruling()] if verdict == "complete" else [])
         worker.process(dict(id=uid, prompt=question, lease="test"))
-        self.assertEqual(self.model.call_count, (6 if verdict == "complete" else 4))
+        self.assertEqual(self.model.call_count, (5 if verdict == "complete" else 3))
         return self.model.call_args_list[0].args[1]
 
     def test_restart_and_fresh_evidence_on_follow_up(self):
@@ -96,13 +96,13 @@ class InvestigationMemory(unittest.TestCase):
             self.model.reset_mock()
             self.route.return_value = "resume:" + role
             self.model.side_effect = (['{"access":"tasks"}'] if role == "Jane" else []) + [
-                investigation_plan("Clarify", intent="clarify")]
+                intent("clarify_source")]
             worker.process(dict(id=2, prompt=role + ", continue", lease="test"))
             data = self.model.call_args.args[1]
             self.assertNotIn(forbidden, data["sources"])
-            self.assertNotIn(forbidden, data["proposals"])
+            self.assertNotIn(forbidden, data["options"])
             self.assertIn("source", data["outstanding"])
-            self.assertNotIn("finish", self.model.call_args.args[2]["properties"]["scope"]["properties"]["intent"]["enum"])
+            self.assertNotIn("finish", self.model.call_args.args[2]["properties"]["choice"]["enum"])
 
 
 class Handoff(unittest.TestCase):

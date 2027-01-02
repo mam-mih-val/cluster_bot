@@ -48,6 +48,8 @@ INTENTS = [
                        end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
     ("Lorry", "Check my spendings on gas across all of the rub accounts.",
      "spending", dict(category="gas", currency="RUB")),
+    ("Lorry", "Show monthly gas costs for each RUB account separately.",
+     "aggregate", dict(category="gas", group_by="month", currency="RUB", by_account=True)),
     ("Lorry", "What were my spendings on gas in the previous months?",
      "aggregate", dict(category="gas", group_by="month",
                        end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
@@ -140,6 +142,8 @@ def evaluate_intents():
                 key, args, steps = first_decision(question, uid, role)
                 if key == "unavailable":
                     raise SystemExit("Evaluation unavailable. Check the local Ollama URL and model.")
+                if args.get("by_account") is False:
+                    args.pop("by_account")
                 if args.get("page") == 1:
                     args.pop("page")
                 if key == "aggregate" and args.get("operation") == "sum":
@@ -217,7 +221,8 @@ def evaluate(collect=None):
                     "direct_category", "named_budget", "gas_series", "merchant_series", "compound",
                     "historical_run", "refreshed_failure", "queue_indirect", "queue_ru", "joint"):
                 counts = trace.get("context_counts", {})
-                checks["delegated"] = counts.get("assistant_reports", 0) >= (2 if case in ("compound", "joint") else 1)
+                inspected = counts.get("assistant_reports", 0) + counts.get("direct_checks", 0)
+                checks["delegated"] = inspected >= (2 if case in ("compound", "joint") else 1)
                 checks["approved"] = counts.get("final_approve", 0) >= (3 if case == "joint" else 1)
             if calls is not None:
                 checks["calls"] = trace["calls"] == calls

@@ -14,7 +14,7 @@ import production
 import relay
 import secretary
 import worker
-from test_delegation import draft_plan, named_routes, finding, scripted, plan as investigation_plan, ruling
+from test_delegation import draft_plan, intent, named_routes, scripted, ruling
 
 
 FLO = "What’s the status of flo task?"
@@ -146,36 +146,35 @@ class AgentRequests(unittest.TestCase):
         self.model.side_effect = [""]
         reply = self.process("Austin, investigate the delay")["reply"]
         self.assertNotIn("Priority", reply)
-        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["goal"])
+        self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list], ["intent"])
         worker.cluster_read.assert_not_called()
 
     def test_all_jobs_reads_more_than_the_snapshot(self):
         worker.cluster_read.side_effect = [
             "\n".join(f"{i}|RUNNING|1:00|cpu|None" for i in range(1, 12)),
             "11|PENDING|0:00|cpu|Priority"]
-        self.model.side_effect = [investigation_plan("Check the full queue", "jobs", pages=True),
-                                  '{}', finding("R1", "R2"),
+        self.model.side_effect = [intent("all:jobs"),
+                                  '{}',
                                   '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
                                   "10 running, 1 pending.", ruling("R1", "R2")]
         self.assertIn("1 pending", self.process("Austin, list all my jobs")["reply"])
         self.assertEqual([call.kwargs["page"] for call in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([call.kwargs["stage"] for call in self.model.call_args_list],
-                         ["goal", "bind", "assistant", "verify", "answer", "final"])
+                         ["intent", "bind", "verify", "answer", "final"])
 
     def test_indirect_queue_request_routes_and_expands_without_a_phrase_match(self):
         worker.cluster_read.side_effect = [
             "\n".join(f"{i}|PENDING|0:00|cpu|Priority" for i in range(100, 111)),
             "110|PENDING|0:00|cpu|Priority"]
         self.model.side_effect = [
-            investigation_plan("Read the whole queue", "jobs", pages=True), "{}",
-            finding("R1", "R2"),
+            intent("all:jobs"), "{}",
             '{"verdict":"complete","reason":"Both pages.","coverage":{"G1":["R1","R2"]}}',
             "100 through 110 are pending.", ruling("R1", "R2")]
         reply = self.process("Walk me through everything waiting to run from top to bottom.")["reply"]
         self.assertIn("110", reply)
         self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
         self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
-                         ["goal", "bind", "assistant", "verify", "answer", "final"])
+                         ["intent", "bind", "verify", "answer", "final"])
         self.chat.assert_not_called()
 
     def test_flo_diagnosis_pins_historical_run_and_refreshes_followup(self):
@@ -189,12 +188,12 @@ class AgentRequests(unittest.TestCase):
                 db.execute("UPDATE chains SET detail=? WHERE run='older'", (stage + " · SSH timeout",))
             self.model.reset_mock()
             self.model.side_effect = [
-                investigation_plan("Identify failed stage", "flo_status"),
-                '{"previous":"yes"}' if stage == "calibrate" else '{"run":"older"}', finding(),
+                intent("flo_status"),
+                '{"previous":"yes"}' if stage == "calibrate" else '{"run":"older"}',
                 '{"verdict":"complete","reason":"Stage recorded.","coverage":{"G1":["R1"]}}',
                 f"The {stage} step timed out.", ruling()]
             self.assertIn(stage, self.process(question)["reply"])
-            selector = self.model.call_args_list[-4].args[1]
+            selector = self.model.call_args_list[-3].args[1]
             self.assertIn(f"demo/older · failed · {stage}", selector["observations"]["R1"])
             self.assertNotIn("current_flo", selector["context"])
             self.assertEqual(len(self.model.call_args_list[-2].args[1]["support"]["G1"]), 1)

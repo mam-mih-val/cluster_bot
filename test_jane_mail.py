@@ -12,7 +12,7 @@ import reasoning
 import routing
 import secretary
 import worker
-from test_delegation import named_routes, finding, judge, plan, ruling
+from test_delegation import named_routes, intent, judge, ruling
 
 
 QUESTION = "Investigate my email about the session."
@@ -84,8 +84,8 @@ class JaneMail(unittest.TestCase):
 
     def test_contradictory_title_and_approving_reviewer_cannot_confirm_cancellation(self):
         turn = self.turn()
-        answers = [plan("Identify meeting status", "mail_review"), self.extraction(),
-                   finding(), judge(), "Meeting confirmed.", "Meeting confirmed.", ruling()]
+        answers = [intent("mail_review"), self.extraction(),
+                   judge(), "Meeting confirmed.", "Meeting confirmed.", ruling()]
         with patch.object(worker, "personal_model", side_effect=answers):
             text, status = worker.run_specialist(turn, think=False)
         value = turn.observations["mail_review"]
@@ -101,8 +101,8 @@ class JaneMail(unittest.TestCase):
 
     def test_filtered_excerpts_reach_verifier_but_not_local_history(self):
         self.msg["text"] += " Code 415993. See https://private.example and sam@example.test."
-        answers = [json.dumps(dict(access="mail",mail_request=QUESTION)), plan("Check session", "mail_review"), self.extraction(),
-                   finding(), judge(), "Sam's session was cancelled.", ruling()]
+        answers = [json.dumps(dict(access="mail",mail_request=QUESTION)), intent("mail_review"), self.extraction(),
+                   judge(), "Sam's session was cancelled.", ruling()]
         with patch.object(worker, "personal_model", side_effect=answers) as model:
             worker.process(dict(id=5, prompt="Jane, " + QUESTION, lease="fixture"))
         self.assertIn("Sam's session was cancelled.", self.send.call_args.args[1]["reply"])

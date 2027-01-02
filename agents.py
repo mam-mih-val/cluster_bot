@@ -338,17 +338,19 @@ class Handler(LocalHandler):
                 scope = tuple(payload.get("scope", ()))
                 end = payload.get("deadline", time.monotonic() + worker.AGENT_TURN_SECONDS)
                 if (not isinstance(text, str) or type(uid) is not int
-                        or set(payload) - {"consultation", "id", "focus", "scope", "deadline"}
+                        or set(payload) - {"consultation", "id", "focus", "scope", "deadline", "assignment"}
                         or type(end) not in (int, float) or not 0 < end < math.inf
                         or focus not in ("", *teamwork.PURPOSES[self.server.role])
-                        or scope not in worker.luv.TEAMS.values() or self.server.role not in scope):
+                        or not worker.luv.valid_scope(scope) or self.server.role not in scope
+                        or not teamwork.valid_assignment(self.server.role, scope, payload.get("assignment"))):
                     return self.send_error(400)
                 if not self.server.lock.acquire(blocking=False):
                     return self.respond({"answer": "Busy. Try again shortly.", "verified": False})
                 token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
                 try:
                     with self.trace(uid):
-                        return self.respond(worker.consult(self.server.role, text, uid, focus=focus, scope=scope))
+                        return self.respond(worker.consult(self.server.role, text, uid, focus=focus, scope=scope,
+                                                           assignment=payload.get("assignment")))
                 except reasoning.BudgetExpired:
                     return self.send_error(408)
                 finally:
@@ -437,10 +439,10 @@ def run(job, busy):
         finally:
             delegated.pop(job["id"], None)
 
-    def read_specialist(role, text, uid, *, focus="", scope=()):
+    def read_specialist(role, text, uid, *, focus="", scope=(), assignment=None):
         with diagnostics.specialist():
             return request(role, {"consultation": text, "id": uid, "focus": focus, "scope": scope,
-                                  "deadline": reasoning.deadline.get()})
+                                  "deadline": reasoning.deadline.get(), "assignment": assignment})
 
     prompt = job["prompt"]
     if query := routing.diagnostics_request(job["prompt"]):

@@ -1215,10 +1215,10 @@ def lorry_tools(turn, con, job_id, reference):
                   read_plan, month=tools.MONTH, currency=tools.CURRENCY)
     investigation.add_tools(turn, con)
 
-    def spending(month="", currency="", merchant="", category="all"):
+    def spending(month="", currency="", **filters):
         if currency and month:
             reference["month"] = currency
-        return lorry.spending_total(con, month=month, currency=currency, merchant=merchant, category=category)
+        return lorry.spending_total(con, month=month, currency=currency, **filters)
 
     def payments(payee, amount, currency="", due=None):
         cents = tools.to_cents(amount)
@@ -1227,8 +1227,10 @@ def lorry_tools(turn, con, job_id, reference):
         return lorry.payment_report(con, payee, cents, currency, due)
 
     turn.register("spending", "One spending total per currency across all accounts, excluding transfers. Optional category, "
-                  "currency, month (default all recorded history) and merchant substring.",
+                  "currency, month or inclusive ISO start/end (default all history), and merchant substring. "
+                  "Set by_account=true for separate account totals.",
                   spending, month=tools.MONTH, currency=tools.CURRENCY, merchant=tools.TEXT,
+                  start=tools.DAY, end=tools.DAY, by_account=dict(type="boolean"),
                   category=dict(type="string", enum=sorted(lorry.CATEGORIES | {"all"})))
     turn.register("payments", "Find payments for an explicit payee and amount, optionally a day of month.",
                   payments, payee=dict(tools.TEXT, required=True), amount=dict(tools.AMOUNT, required=True),
@@ -1340,7 +1342,7 @@ def agent_request(voice, request, job_id, reference=None, *, memory=None, contin
             scope = turn.context.get("read_scope", {})
             if (retain and LIMIT and turn.review and not turn.actions and not turn.receipt and status != "chat"
                     and (scope.get("intent") != "lookup" or len(scope.get("steps", [])) > 1
-                         or "investigation" in turn.context)):
+                         or status == "partial" or "investigation" in turn.context)):
                 reference["investigation"] = evidence.checkpoint(turn, status, answer)
             draft_question = "propose_target" in turn.attempted and turn.receipt.endswith("?")
             if retain and (status == "clarify" or draft_question):
@@ -1469,9 +1471,10 @@ def independent_read(job, reference):
     return cluster_read(cmd[1:])
 
 
-def consult(voice, text, job_id, *, focus="", scope=()):
+def consult(voice, text, job_id, *, focus="", scope=(), assignment=None):
     """Run only the original request, optionally emphasizing a fixed read-only check."""
-    if tuple(scope) not in luv.TEAMS.values() or voice not in scope or focus not in ("", *teamwork.PURPOSES[voice]):
+    if (not luv.valid_scope(scope) or voice not in scope or voice not in routing.ROLES
+            or focus not in ("", *teamwork.PURPOSES[voice]) or not teamwork.valid_assignment(voice, scope, assignment)):
         raise ValueError("Out-of-scope consultation")
     reasoning.seconds_left()
     started = datetime.now().astimezone().isoformat(timespec="seconds")
@@ -1479,6 +1482,22 @@ def consult(voice, text, job_id, *, focus="", scope=()):
         turn = prepare_turn(voice, intake.Request(text), job_id, {}, resources, consultation=True)
         if turn is None or turn.actions or turn.receipt or turn.stops:
             raise ValueError("Only read-only consultations are permitted")
+        if assignment:
+            turn.context["objective"] = assignment["objective"]
+            turn.planner += "Cover context.objective within the original request and authorized sources. "
+            if assignment.get("provide_period"):
+                if "calendar" not in turn.tools:
+                    raise ValueError("Calendar access required")
+                turn.requirements["calendar"] = {"calendar"}
+                turn.instructions += " Establish the dates of one unambiguous calendar event."
+            if period := assignment.get("period"):
+                turn.context["period"] = period
+                turn.tools = {k: v for k, v in turn.tools.items() if period.keys() <= turn.parameters[k].keys()}
+                if not turn.tools:
+                    raise ValueError("No period-scoped capability")
+                for name in turn.tools:
+                    for field, day in period.items():
+                        turn.restrict(name, field, [day])
         if focus:
             turn.context["follow_up"] = focus
             turn.instructions += " " + teamwork.FOCUS[focus]
@@ -1487,6 +1506,9 @@ def consult(voice, text, job_id, *, focus="", scope=()):
         turn.requirements[voice] = set(turn.tools)
         answer, status = run_specialist(turn, think=AUSTIN_THINKING if voice == "Austin" else PERSONAL_THINKING)
         result = evidence.report(turn, status, answer)
+        if assignment and assignment.get("provide_period") and result["verified"]:
+            if period := teamwork.calendar_period(turn):
+                result["evidence"]["period"] = period
         if turn.department:
             result["score"] = turn.department.score
         # A slow planner or writer must not make an old observation appear fresh.
@@ -1497,12 +1519,13 @@ def consult(voice, text, job_id, *, focus="", scope=()):
         return result
 
 
-def collaborate(roles, text, job_id, read, *, reviews=None):
+def collaborate(roles, text, job_id, read, *, reviews=None, assignments=None, local=None):
     end = time.monotonic() + AGENT_TURN_SECONDS
     token = reasoning.deadline.set(min(end, reasoning.deadline.get() or end))
     try:
         return teamwork.run(roles, text, job_id, read, personal_model, signed, TEAM_PARALLEL,
-                            audit_final=AGENT_SUPERVISION and AGENT_DELEGATION, reviews=reviews)
+                            audit_final=AGENT_SUPERVISION and AGENT_DELEGATION, reviews=reviews,
+                            assignments=assignments, local=local)
     finally:
         reasoning.deadline.reset(token)
 
@@ -1531,7 +1554,7 @@ def inspect_team(item, health):
 
 
 def coordinate_request(job, original, read_specialist, reviews, health):
-    """One model decision for every message outside the command protocol."""
+    """Luv owns intake and authorizes any further planning outside the command protocol."""
     for key in ("route", "feedback_vote", "read_only"):
         job.pop(key, None)
     job.update(voice=None, prompt=original)
@@ -1562,15 +1585,31 @@ def coordinate_request(job, original, read_specialist, reviews, health):
     if selected in ("conversation_only", "laptop_checks"):
         job.update(voice=None, prompt=original, route=source)
         return
+
+    def inspect(item):
+        if reading := SHORTCUTS.get("/" + item.tool):
+            return read_tool(reading.__name__)
+        return inspect_team(item, health)
+
     if isinstance(selected, luv.Inspection):
         job.update(voice=None, read_only=True)
-        if reading := SHORTCUTS.get("/" + selected.tool):
-            reviews["Luv"] = luv.Review(tools=[selected.tool])
-            return read_tool(reading.__name__)
-        return inspect_team(selected, health)
-    if isinstance(selected, tuple):
+        reviews["Luv"] = luv.Review(tools=[selected.tool])
+        return inspect(selected)
+    if selected == "divide":
         job.update(voice=None, read_only=True, route=source)
-        return collaborate(selected, original, job["id"], read_specialist, reviews=reviews)
+        activity.mark("Luv", "goal")
+        plan = luv.divide(personal_model, original, (cmd[1:] for cmd in SHORTCUTS))
+        if plan is None:
+            diagnostics.issue("invalid_division")
+            reviews["Luv"] = luv.Review(decisions=["invalid plan"], approved=False)
+            return "I couldn't validate the assignments. No records were read."
+        assignments, inspections = plan
+        local = {key: (lambda item=item: inspect(item)) for key, item in inspections.items()}
+        roles = [role for role in routing.ROLES if role in assignments]
+        if local:
+            roles.append("Luv")
+        return collaborate(roles, original, job["id"], read_specialist, reviews=reviews,
+                           assignments=assignments, local=local)
     job.update(voice=selected, read_only=source != "cluster_preview", route=source)
 
 

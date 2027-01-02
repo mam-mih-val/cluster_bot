@@ -16,7 +16,7 @@ import reasoning
 import secretary
 import worker
 from test_delegation import (draft_plan, finance_read, intent, named_routes, lead, reviewed,
-                             finding, judge, lookup, plan as investigation_plan, ruling)
+                             finding, judge, lookup, ruling)
 
 
 def decision(tool, summary="", **fields):
@@ -69,14 +69,14 @@ class Runtime(unittest.TestCase):
         with diagnostics.trace("Lorry", 1):
             reply = self.request("Lorry, please check how much did I spend on gas each month?",
                                  intent("aggregate"), '{"group_by":"month","category":"gas"}',
-                                 finding(), judge(),
+                                 judge(),
                                  "Fuel costs varied.", ruling())
         record = diagnostics.snapshot()["last"]
         self.assertEqual([t[0] for t in record["checks"]], ["aggregate"])
         self.assertFalse(record["issue"])
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls],
-                         ["intent", "bind", "assistant", "verify", "answer", "final"])
+                         ["intent", "bind", "verify", "answer", "final"])
         self.assertNotIn("arguments", calls[0].args[2]["properties"])
         self.assertNotIn("tools", calls[1].args[1])
         self.assertEqual(calls[1].args[2]["required"], ["group_by", "category"])
@@ -131,10 +131,10 @@ class Runtime(unittest.TestCase):
                             ({}, "category_summary.category missing")]:
             bad = json.dumps(args)
             with diagnostics.trace("Lorry", 12):
-                reply = self.request(prompt, intent("category_summary"), json.dumps(args), bad)
+                reply = self.request(prompt, intent("category_summary"), json.dumps(args), bad, intent("clarify"))
             self.assertIn("Which spending category", reply)
             self.assertNotIn("Local model invalid", reply)
-            self.assertEqual(self.model.call_args.args[2]["required"], ["category"])
+            self.assertEqual(self.model.call_args_list[-2].args[2]["required"], ["category"])
             state = diagnostics.snapshot()
             self.assertFalse(state["last"].get("checks"))
             with patch.object(agents, "request", return_value=dict(state, storage="readable")):
@@ -200,18 +200,17 @@ class Runtime(unittest.TestCase):
             db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
         self.request("Lorry, how much did I earmark for the third month of 2028?",
                      intent("plan"), '{"month":"2028-03","currency":"RUB"}',
-                     finding(), judge(), "55,500 RUB.", ruling())
+                     judge(), "55,500 RUB.", ruling())
         report = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(report["month"], "2028-03")
         self.assertIn("55,500.00", report["report"])
 
-    def test_bad_plan_after_repair_requests_clarification_without_reading(self):
+    def test_bad_plan_after_repair_fails_closed_without_reading(self):
         self.route.return_value = "cluster_projects"
         bad = lead()
         with patch.object(worker, "cluster_read") as read:
-            answer = self.request("Austin, what is waiting to run?", bad, bad)
-        self.assertIn("Which single lookup", answer)
-        self.assertEqual(self.send.call_args.args[1]["follow"], "Austin chat")
+            answer = self.request("Austin, what is waiting to run?", intent("divide"), bad, bad)
+        self.assertIn("No records were read", answer)
         read.assert_not_called()
 
     def test_finance_drafts_cannot_be_selected_by_a_read_plan(self):
@@ -220,7 +219,7 @@ class Runtime(unittest.TestCase):
         question = "How are my finances?"
         forged = lead(intent="propose_target")
         with diagnostics.trace("Lorry", 15):
-            reply = self.request(question, intent("research"), forged, forged)
+            reply = self.request(question, intent("divide"), forged, forged)
         self.assertIn("No records were read", reply)
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls], ["intent", "goal", "goal"])
@@ -458,14 +457,17 @@ class Runtime(unittest.TestCase):
     @patch.object(worker, "TEAM_PARALLEL", False)
     def test_joint_checks_are_read_only_and_only_deliver_once(self):
         review = json.dumps(dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Checked."))
-        self.route.return_value = "team:Jane+Lorry"
-        self.request("Jane and Lorry, check my tasks and my spending", '{"access":"tasks"}',
-                     investigation_plan("Check tasks", "tasks"), "{}",
-                     finding(), review, "No tasks.", ruling(),
-                     intent("spending_overview"), "{}", finding(), review, "One debit.", ruling(), json.dumps(dict(shared_period="none", decision="combine", follow_up="none",
+        self.route.return_value = "divide"
+        split = json.dumps(dict(assignments=[
+            dict(source="mail_calendar_tasks", objective="Check tasks", after="none"),
+            dict(source="financial_records", objective="Check spending", after="none")]))
+        self.request("Jane and Lorry, check my tasks and my spending", split, '{"access":"tasks"}',
+                     intent("tasks"), "{}",
+                     review, "No tasks.", ruling(),
+                     intent("spending_overview"), "{}", review, "One debit.", ruling(), json.dumps(dict(shared_period="none", decision="combine", follow_up="none",
                          citations={"Jane": ["R1"], "Lorry": ["R1"]}, summary="Both checked.")), ruling("Jane", "Lorry"))
         roles = []
-        for call in self.model.call_args_list[1:-2]:
+        for call in self.model.call_args_list[2:-2]:
             data = call.args[1]
             self.assertNotIn("propose_target", data.get("tools", {}))
             self.assertEqual(data["context"].get("recent_exchanges", []), [])
@@ -509,8 +511,8 @@ class Runtime(unittest.TestCase):
         self.assertEqual(turn.run(self.model, think=False), ("Covered", "finish"))
         self.assertEqual(self.model.call_args_list[1].args[1]["outstanding"], ["b"])
         with patch.object(worker, "cluster_read") as read:
-            self.request("Austin, inspect the delay", lead("job"), '{"job_id":"4; command"}',
-                         decision("jobs", arguments={"page": True}))
+            self.request("Austin, inspect the delay", intent("job"), '{"job_id":"4; command"}',
+                         decision("jobs", arguments={"page": True}), intent("clarify"))
             read.assert_not_called()
 
         for voice, question, tool, args in [

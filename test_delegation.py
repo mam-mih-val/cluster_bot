@@ -30,11 +30,11 @@ def draft_plan(name):
 
 
 def finance_read(tool, answer, *bindings):
-    return [intent(tool), *bindings, finding(), judge(), answer, ruling()]
+    return [intent(tool), *bindings, judge(), answer, ruling()]
 
 
 def reviewed(tool, answer, *bindings):
-    return [lead(tool), *bindings, finding(), judge(), answer, ruling()]
+    return [intent(tool), *bindings, judge(), answer, ruling()]
 
 
 SOURCES = {"Lorry": "financial_records", "Jane": "mail_calendar_tasks", "Austin": "cluster_projects"}
@@ -51,7 +51,9 @@ def scripted(*sources, role="Austin", arguments=None, answer=None):
         if stage == "route":
             return json.dumps(dict(source=SOURCES[role]))
         if stage == "intent":
-            return intent(sources[0] if len(sources) == 1 else "research")
+            return intent(sources[0] if len(sources) == 1 else "divide")
+        if stage == "progress":
+            return intent("next")
         if stage == "goal":
             return lead(*sources)
         if stage == "bind":
@@ -61,6 +63,9 @@ def scripted(*sources, role="Austin", arguments=None, answer=None):
         if stage == "verify":
             return judge(*data["sources"])
         if stage == "answer":
+            for value in data["observations"].values():
+                if isinstance(value, dict) and value.get("source") == "spending totals" and not answer:
+                    return ", ".join(f"{r['amount']} {r['currency']}" for r in value["rows"]) or "No matching purchases."
             return answer or "\n".join(map(str, data["observations"].values()))
         if stage == "final":
             return ruling(*data["required"])
@@ -195,12 +200,12 @@ class Departments(unittest.TestCase):
         quota = Mock(return_value="exceeded")
         turn.register("jobs", "Queue", jobs)
         turn.register("quota", "Quota", quota)
-        ask = Mock(side_effect=[plan("Find cause", "jobs"), finding(), judge(),
+        ask = Mock(side_effect=[intent("divide"), plan("Find cause", "jobs"), finding(), judge(),
                                 "Initial guess", ruling(result="investigate", reason="Check quota"),
                                 json.dumps(dict(source="quota", after="none")), finding("R2"), judge("R1", "R2"), "Quota exceeded.",
                                 ruling("R1", "R2")])
         self.assertEqual(turn.run(ask, think=False), ("Quota exceeded.", "finish"))
-        self.assertEqual(ask.call_args_list[5].args[1]["gap"], "Check quota")
+        self.assertEqual(ask.call_args_list[6].args[1]["gap"], "Check quota")
         self.assertEqual(set(ask.call_args_list[-2].args[1]["assistant_reports"]), {"T1", "T2"})
         self.assertNotIn("assistant_reports", ask.call_args.args[1])
         self.assertNotIn("Initial guess", str(ask.call_args))

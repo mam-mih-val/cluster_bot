@@ -28,7 +28,7 @@ def first_read(tool, **arguments):
 
 
 def inspected():
-    return structured(json.loads(finding())), structured(json.loads(judge()))
+    return (structured(json.loads(judge())),)
 
 
 def compare_plan():
@@ -100,7 +100,7 @@ class Answers(unittest.TestCase):
         answer = self.process("Lorry, how much have I spent on living expenses this month?", *first_read("spending_overview"),
                               *inspected(), final("Essential categories total 9,600 RUB. Check #2."), approval())
         self.assertIn("9,600", answer)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True, True, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, True, True, True])
         self.assertTrue(all(r["options"]["num_ctx"] == 16384 for r in self.requests))
         self.assertNotIn("format", self.requests[-2])
         self.assertNotIn("tools", self.inputs[-1])
@@ -171,7 +171,7 @@ class Answers(unittest.TestCase):
         reply = self.process("Lorry, what does everyday life cost me?", *first_read("spending_overview"),
                              *inspected(), final("Essential categories total 9,600 RUB."), approval())
         self.assertIn("9,600", reply)
-        self.assertEqual([r["think"] for r in self.requests], [False, False, False, True, True, True])
+        self.assertEqual([r["think"] for r in self.requests], [False, False, True, True, True])
         self.assertEqual(self.inputs[1]["task_id"], "T1")
         self.assertNotIn("tools", self.inputs[-1])
         self.assertEqual(self.inputs[-2]["observations"]["spending_overview"]["total"], "9,800.00")
@@ -181,7 +181,7 @@ class Answers(unittest.TestCase):
         data["goals"].append("Check February")
         verify = final(json.dumps({"verdict": "complete", "coverage": {"G1": ["R1"], "G2": ["R2"]},
                                    "reason": "Both monthly totals checked."}))
-        reply = self.process("Lorry, compare spending in January and February 2025", structured({"choice": "research"}), final(json.dumps(data)),
+        reply = self.process("Lorry, compare spending in January and February 2025", structured({"choice": "divide"}), final(json.dumps(data)),
                              structured({"month": "2025-01"}), structured({"month": "2025-02"}),
                              structured(json.loads(finding("R1"))), structured(json.loads(finding("R2"))), verify,
                              final("No imported spending in either month."), final(ruling("R1", "R2")))
@@ -201,7 +201,7 @@ class Answers(unittest.TestCase):
     def test_goal_limit_recovers_once_and_keeps_review(self):
         truncated = response({"done": True, "done_reason": "length", "eval_count": 1536,
                               "message": {"content": "discarded fragment"}})
-        reply = self.process("Lorry, compare spending in January and February 2025", structured({"choice": "research"}), truncated,
+        reply = self.process("Lorry, compare spending in January and February 2025", structured({"choice": "divide"}), truncated,
                              structured(compare_plan()), structured({"month": "2025-01"}),
                              structured({"month": "2025-02"}), structured(json.loads(finding("R1"))), structured(json.loads(finding("R2"))),
                              final(judge("R1", "R2")), final("Both months checked."), final(ruling("R1", "R2")))
@@ -253,9 +253,9 @@ class Answers(unittest.TestCase):
                                      final("Essential categories total 9,600 RUB."), approval())
                 self.assertIn("9,600", reply)
                 self.assertTrue(slow.closed)
-                self.assertEqual(self.inputs[4], self.inputs[5])
+                self.assertEqual(self.inputs[3], self.inputs[4])
                 self.assertNotIn("private", str(self.inputs[-1]))
-                self.assertEqual([r["think"] for r in self.requests], [False, False, False, True, True, False, True])
+                self.assertEqual([r["think"] for r in self.requests], [False, False, True, True, False, True])
                 trace = diagnostics.snapshot()["last"]
                 self.assertEqual(len(trace["checks"]), 1)
                 self.assertEqual(trace["issue"], issue)
@@ -268,7 +268,7 @@ class Answers(unittest.TestCase):
             return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
         decision = structured({"choice": "spending_overview"})
         reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), limited(), limited())
-        self.assertEqual(len(self.requests), 6)
+        self.assertEqual(len(self.requests), 5)
         self.assertNotIn("fragment", reply)
         self.assertNotIn("9,600", reply)
 

@@ -1,12 +1,13 @@
 """Luv's read-only management tools and local, content-free performance history."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
-from itertools import combinations
 import json
 import sqlite3
 import time
 
 import conversation
+import delegation
+from supervisor import record
 import routing
 
 
@@ -23,8 +24,6 @@ SPECIALISTS = {
     "mail_calendar_tasks": "Jane",
     "cluster_projects": "Austin",
 }
-TEAMS = {"team:" + "+".join(team): team for size in (2, 3)
-         for team in combinations(routing.ROLES, size)}
 GUIDANCE = (
     "Which source is needed to answer the owner's request? Return one JSON field named source. "
     "Use the meaning of the current request in any language. "
@@ -33,7 +32,8 @@ GUIDANCE = (
     "calendar, reminders and tasks. cluster_projects covers Slurm, Git, builds, logs, FLO and reports. "
     "Choose the relevant source even when a detail like a date is missing. The specialist can clarify. "
     "Interpret all names yourself. A name can be an address, a subject, a quotation or a negation. "
-    "For independent checks across domains choose the exact team combination requested. "
+    "Use one specialist when it owns all the checks, even if it needs several tools. "
+    "Choose divide for multiple domains, dependencies across specialists, or management plus a specialist. "
     "Never include a domain the owner did not request. For continuing a saved investigation "
     "use resume:Name. For an explicit cluster change use cluster_preview, never for status or advice. "
     "For a standalone owner rating emoji use feedback. Use capabilities:Name for a specialist's tools. "
@@ -62,7 +62,7 @@ class Inspection:
 
 def sources(shortcuts):
     """Every owner message gets the same destinations regardless of its wording."""
-    choices = {**SPECIALISTS, **TEAMS, "cluster_preview": "Austin", "feedback": "feedback"}
+    choices = {**SPECIALISTS, "divide": "divide", "cluster_preview": "Austin", "feedback": "feedback"}
     for name in routing.ROLES:
         choices["resume:" + name] = name
         choices["capabilities:" + name] = Inspection("capabilities", name)
@@ -76,19 +76,66 @@ def sources(shortcuts):
 
 
 def select(ask, data, choices):
-    schema = {"type": "object", "required": ["source"], "additionalProperties": False,
-              "properties": {"source": {"type": "string", "enum": list(choices)}}}
     data = dict(data, specialists=SPECIALISTS, sources=list(choices))
-    raw = ask(PERSONA + GUIDANCE, data, schema, think=False, stage="route")
-    if not raw:
-        return "unavailable"
     try:
-        result = json.loads(raw)
-        if isinstance(result, dict) and result.keys() == {"source"} and result["source"] in choices:
-            return result["source"]
-    except (TypeError, ValueError, RecursionError):
-        pass
-    return "invalid"
+        return delegation.choose(ask, PERSONA + delegation.OBJECTIVE + GUIDANCE, data, choices,
+                                 field="source", stage="route") or "unavailable"
+    except ValueError:
+        return "invalid"
+
+
+def valid_scope(roles):
+    return (len(roles) >= 2 and tuple(roles) == tuple(r for r in (*routing.ROLES, "Luv") if r in roles))
+
+
+def divide(ask, question, shortcuts):
+    """A bounded graph of read-only branches. Only the runtime supplies dependency values."""
+    catalog = {k: v for k, v in sources(shortcuts).items() if k in SPECIALISTS or isinstance(v, Inspection)}
+    item = record(source=dict(type="string", enum=list(catalog)),
+                  objective=dict(type="string", minLength=1, maxLength=200),
+                  after=dict(type="string", enum=["none", "calendar_dates"]))
+    schema = record(assignments=dict(type="array", items=item, minItems=2, maxItems=6))
+    prompt = PERSONA + (
+        "Divide the original request into distinct read-only checks. Choose each source at most once. "
+        "Give each a concrete objective including the evidence needed. Do not add tasks or permissions. "
+        "Use after=none for independent work. Only when financial_records requires dates established "
+        "by mail_calendar_tasks, set after=calendar_dates on financial_records. Never guess dates."
+    )
+    raw = ask(prompt, dict(question=question, context={}, observations={}, specialists=SPECIALISTS,
+                           sources=list(catalog)), schema, think=False, stage="goal")
+    try:
+        plan = json.loads(raw)
+        if not isinstance(plan, dict) or plan.keys() != {"assignments"}:
+            return None
+        steps = plan["assignments"]
+        if not isinstance(steps, list) or not 2 <= len(steps) <= 6:
+            return None
+        assignments, local = {}, {}
+        for step in steps:
+            if not isinstance(step, dict) or step.keys() != {"source", "objective", "after"}:
+                return None
+            key, task, after = step["source"], step["objective"], step["after"]
+            if (key not in catalog or key in local or not isinstance(task, str)
+                    or not task.strip() or len(task) > 200 or not task.isprintable()
+                    or after not in ("none", "calendar_dates")
+                    or after != "none" and key != "financial_records"):
+                return None
+            if key in SPECIALISTS:
+                role = SPECIALISTS[key]
+                if role in assignments:
+                    return None
+                assignments[role] = dict(objective=task)
+                if after == "calendar_dates":
+                    assignments[role]["needs_period"] = True
+            else:
+                local[key] = catalog[key]
+        if assignments.get("Lorry", {}).get("needs_period"):
+            if "Jane" not in assignments:
+                return None
+            assignments["Jane"]["provide_period"] = True
+        return assignments, local
+    except (ValueError, TypeError, RecursionError):
+        return None
 
 
 def command(text):
@@ -163,7 +210,7 @@ class Performance:
                 db.execute("""INSERT OR IGNORE INTO reviews(job,role,created,approved,trace,attributable)
                               VALUES(?,?,?,?,?,?)""",
                            (job, role, int(time.time()), item.approved, json.dumps(summary),
-                            role == "Luv" or len(reviews) == 2))
+                            role == "Luv" or (len(reviews) == 2 and route != "divide")))
             db.execute("""DELETE FROM reviews WHERE job IN
                        (SELECT DISTINCT job FROM reviews ORDER BY job DESC LIMIT -1 OFFSET 500)""")
 

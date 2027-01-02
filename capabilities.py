@@ -131,7 +131,7 @@ SERIES_SIZE = 36
 
 
 def aggregate(con, *, group_by, category, operation="sum", start=None, end=None, currency=None,
-              account=None, merchant=None, page=1):
+              account=None, merchant=None, page=1, by_account=False):
     """Group debits in integer cents. Preserve the difference between zero and no coverage."""
     first, last = interval(start, end, date.min, date.max)
     if merchant:
@@ -140,31 +140,33 @@ def aggregate(con, *, group_by, category, operation="sum", start=None, end=None,
     # Compute windows before paging so changes and ties at the peak survive page boundaries.
     rows = con.execute(f"""
         WITH totals AS (
-            SELECT {PERIODS[group_by]} AS period, currency,
+            SELECT {PERIODS[group_by]} AS period, currency, CASE WHEN :split THEN account END AS ledger,
                 sum(CASE WHEN cents<0 AND category!='transfer' AND (:category='all' OR category=:category)
                          {match} THEN -cents ELSE 0 END) AS amount
             FROM entries WHERE day BETWEEN :first AND :last
                 AND (:currency IS NULL OR currency=:currency) AND (:account IS NULL OR account=:account)
-            GROUP BY period, currency
+            GROUP BY period, currency, ledger
         ), series AS (
-            SELECT *, max(amount) OVER (PARTITION BY currency) AS peak,
+            SELECT *, max(amount) OVER (PARTITION BY currency, ledger) AS peak,
                    lag(period) OVER timeline AS previous_period, lag(amount) OVER timeline AS previous_amount
-            FROM totals WINDOW timeline AS (PARTITION BY currency ORDER BY period)
+            FROM totals WINDOW timeline AS (PARTITION BY currency, ledger ORDER BY period)
         )
-        SELECT period,currency,amount,previous_period,previous_amount FROM series
+        SELECT period,currency,ledger,amount,previous_period,previous_amount FROM series
         WHERE :operation!='peak' OR amount=peak
-        ORDER BY period DESC,currency LIMIT :size OFFSET :offset""",
+        ORDER BY period DESC,currency,ledger LIMIT :size OFFSET :offset""",
         dict(category=category, first=first.isoformat(), last=last.isoformat(), currency=currency, account=account,
-             operation=operation, size=SERIES_SIZE+1, offset=(page-1)*SERIES_SIZE))
+             operation=operation, split=by_account, size=SERIES_SIZE+1, offset=(page-1)*SERIES_SIZE))
     result = []
-    for period, cur, amount, previous, prior in rows:
+    for period, cur, ledger, amount, previous, prior in rows:
         row = dict(period=period, currency=cur, amount=lorry.fmt(amount))
+        if by_account:
+            row["account"] = ledger
         if operation == "change" and previous:
             row.update(previous_period=previous, previous_amount=lorry.fmt(prior), change=lorry.fmt(amount-prior))
         result.append(row)
     return page_of(result, page, "spending series", size=SERIES_SIZE, group_by=group_by,
                    category=category, operation=operation, currency=currency, account=account, merchant=merchant,
-                   start=start, end=end, scope="Imported debits excluding transfers. Weeks start Monday. "
+                   start=start, end=end, by_account=by_account, scope="Imported debits excluding transfers. Weeks start Monday. "
                    "Zero means no matches. Missing periods are unknown. Changes use the previous recorded "
                    "period in that currency. Statements and boundary periods may be incomplete.")
 
@@ -180,7 +182,8 @@ def series_summary(data):
         lines.append("Filtered by " + " and ".join(k for k in ("account", "merchant") if data[k]))
     for row in data["rows"]:
         change = f' (change {row["change"]} since {row["previous_period"]})' if "change" in row else ""
-        lines.append(f'{row["period"]} · {row["amount"]} {row["currency"]}{change}')
+        account = f' · {row["account"]}' if row.get("account") else ""
+        lines.append(f'{row["period"]}{account} · {row["amount"]} {row["currency"]}{change}')
     if data["next_page"]:
         lines.append(f'More periods on page {data["next_page"]}.')
     return "\n".join([*lines, data["scope"]])
@@ -290,21 +293,22 @@ def finance(turn, con, *, proposals=True):
                   "Spending by month, week or year across all accounts, each currency separately. "
                   "Choose group_by and category (all = all spending excluding transfers). "
                   "Default sum per period, change for trends, peak for highest periods. Optional inclusive ISO "
-                  "start/end, currency, exact account and merchant substring. Omit account to pool accounts. "
+                  "start/end, currency, exact account and merchant substring. Accounts are pooled by default. "
+                  "Set by_account=true to split each period by account. "
                   f"For previous calendar months use end={prior_month_end} and omit start unless specified.",
                   lambda **args: aggregate(con, **args),
                   group_by=dict(type="string", enum=list(PERIODS), required=True),
                   category=dict(type="string", enum=sorted(lorry.CATEGORIES | {"all"}), required=True),
                   operation=dict(type="string", enum=["sum", "change", "peak"]),
-                  currency=CURRENCY, start=DAY, end=DAY, account=TEXT, merchant=TEXT, page=PAGE)
+                  currency=CURRENCY, start=DAY, end=DAY, account=TEXT, merchant=TEXT, page=PAGE,
+                  by_account=dict(type="boolean"))
     turn.short_reports["aggregate"] = series_summary
     turn.register("spending_overview",
-                  "Broad living expenses, category totals and essentials. Defaults to this month. Optional YYYY-MM.",
-                  lambda month=None, **args: spending_overview(
-                      con, month=month,
-                      categories=turn.comparison_categories, by_account=turn.compare_accounts, **args),
-                  currency=CURRENCY,
-                  month=MONTH)
+                  "Monthly category totals and essentials. Defaults to this month. Optional YYYY-MM. "
+                  "Set by_account=true for a breakdown by account. Category includes zero activity.",
+                  lambda category=None, categories=(), **args: spending_overview(
+                      con, categories=categories or ([category] if category else ()), **args),
+                  currency=CURRENCY, month=MONTH, category=CATEGORY, by_account=dict(type="boolean"))
     turn.register("payment_matches",
                   "Check a past payment across categories and transfers. Give amount in currency units. "
                   "For a specific date supply day (YYYY-MM-DD) to compare exact debits within 3 days. "

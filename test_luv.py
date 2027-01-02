@@ -15,7 +15,7 @@ import activity
 import agents
 import relay
 import worker
-from test_delegation import intent, finding, judge, lead, ruling, scripted
+from test_delegation import intent, judge, ruling, scripted
 from test_teamwork import decision, result, QUESTION, ROLES
 
 
@@ -60,12 +60,12 @@ class Luv(unittest.TestCase):
         question = "What were my spendings on gas in the previous months?"
         self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate"),
                                   json.dumps(dict(group_by="month", category="gas", end=previous.isoformat())),
-                                  finding(), judge(), "Here are your monthly totals.", ruling()]
+                                  judge(), "Here are your monthly totals.", ruling()]
         with patch.object(worker, "generate", side_effect=AssertionError("Unexpected general chat")):
             answer = self.ask(1, question)
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls],
-                         ["route", "intent", "bind", "assistant", "verify", "answer", "final"])
+                         ["route", "intent", "bind", "verify", "answer", "final"])
         self.assertEqual(calls[0].args[1]["request"], question)
         self.assertEqual(list(calls[0].args[2]["properties"]), ["source"])
         self.assertIn("financial_records", calls[0].args[2]["properties"]["source"]["enum"])
@@ -87,7 +87,7 @@ class Luv(unittest.TestCase):
         self.assertIn("Lorry · aggregate", trace)
         self.assertEqual(trace.count("🤡"), 2)
         self.assertNotIn("gas", trace)
-        self.assertEqual(self.model.call_count, 8)
+        self.assertEqual(self.model.call_count, 7)
 
     def test_named_requests_are_decided_by_luv(self):
         self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
@@ -156,20 +156,20 @@ class Luv(unittest.TestCase):
         def checked(uid, question, source, fields, answer):
             self.model.reset_mock()
             self.model.side_effect = ['{"source":"financial_records"}', intent(source), json.dumps(fields),
-                                      finding(), judge(), answer, ruling()]
+                                      judge(), answer, ruling()]
             reply = self.ask(uid, question)
             calls = self.model.call_args_list
             self.assertEqual([c.kwargs["stage"] for c in calls],
-                             ["route", "intent", "bind", "assistant", "verify", "answer", "final"])
+                             ["route", "intent", "bind", "verify", "answer", "final"])
             self.assertFalse(calls[1].kwargs["think"])
             schema = calls[1].args[2]
             self.assertEqual(list(schema["properties"]), ["choice"])
             self.assertNotIn("propose_target", str(calls[1]))
             self.assertNotIn("propose_category", str(calls[1]))
             self.assertEqual(calls[2].args[1]["assignment"], source)
-            self.assertEqual(calls[4].args[1]["goals"], {"G1": question})
+            self.assertEqual(calls[3].args[1]["goals"], {"G1": question})
             self.assertEqual(reply, "Luv · " + calls[-1].args[1]["draft"])
-            return reply, calls[4].args[1]["observations"]["R1"]
+            return reply, calls[3].args[1]["observations"]["R1"]
 
         _, budget = checked(1, "Top of the morning! How’re my finances?", "budget", {}, "Current finances checked.")
         self.assertIn("RUB · Combined budget · 2 accounts", budget)
@@ -184,7 +184,7 @@ class Luv(unittest.TestCase):
         reply, total = checked(3, "Check my spendings on gas across all of the rub accounts.",
                                "spending", dict(category="gas", currency="RUB"), "Gas totaled 72.34 RUB.")
         self.assertIn("72.34 RUB", reply)
-        self.assertIn("72.34 RUB · 4 purchases", total)
+        self.assertEqual(total["rows"], [dict(amount="72.34", currency="RUB", account=None, purchases=4)])
         self.assertNotIn("USD", total)
 
     def test_laptop_check_is_scoped_to_device_readings(self):
@@ -212,7 +212,7 @@ class Luv(unittest.TestCase):
         self.react(5, 100, "👍")
         self.assertEqual(self.ask(6, "/scores").count("0/100 (1 rated)"), 2)
         self.ask(7, "Luv, check the queue again")
-        goal = next(c.args[1] for c in reversed(calls) if c.kwargs["stage"] == "goal")
+        goal = next(c.args[1] for c in reversed(calls) if c.kwargs["stage"] == "intent")
         self.assertEqual(goal["performance"]["owner_score"], 0)
         self.assertNotIn("performance", calls[-1].args[1])
         self.react(8, 100, "❤️")
@@ -261,7 +261,7 @@ class Luv(unittest.TestCase):
         self.assertEqual(next_job["feedback"], [[1, 3, "❤"]])
 
     def test_one_revision_and_no_unapproved_draft(self):
-        self.model.side_effect = ['{"source":"cluster_projects"}', lead("jobs"), "{}", finding(), judge(),
+        self.model.side_effect = ['{"source":"cluster_projects"}', intent("jobs"), "{}", judge(),
                                   "Rejected draft", ruling(score=25), "Better answer", ruling(score=90)]
         previews = []
         status = activity.Status(1)
@@ -282,7 +282,7 @@ class Luv(unittest.TestCase):
         self.assertEqual(self.read.call_count, 1)
         self.assertIn("revise → approve", self.ask(2, "/trace"))
         self.assertIn("model 90/100", self.ask(3, "/scores"))
-        self.model.side_effect = ['{"source":"cluster_projects"}', lead("jobs"), "{}", finding(), judge(),
+        self.model.side_effect = ['{"source":"cluster_projects"}', intent("jobs"), "{}", judge(),
                                   "Rejected draft", ruling(score=True)]
         self.assertNotIn("Rejected draft", self.ask(4, "Luv, check my queue"))
         self.assertIn("incomplete", self.ask(5, "/trace"))
@@ -325,6 +325,10 @@ class Luv(unittest.TestCase):
         for role in ROLES:
             self.assertIn("owner unrated", book.scores(role))
         self.assertIn("Jane:timing", book.trace())
+        # A management lookup plus one specialist is still a joint answer.
+        book.save(2, {role: reviews[role] for role in ("Luv", "Lorry")}, route="divide")
+        book.sync([[2, 3, "👍"]])
+        self.assertIn("owner unrated", book.scores("Lorry"))
 
     def test_missing_reviewer_and_rejected_lease(self):
         with patch.object(agents, "RUN", self.root):

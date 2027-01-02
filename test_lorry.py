@@ -34,7 +34,7 @@ class Lorry(unittest.TestCase):
         reply = "Housing averaged 200.00 RUB in the previous two recorded months."
         with patch.object(worker, "personal_model", side_effect=finance_read("category_summary", reply, '{"category":"housing"}')) as model:
             self.assertEqual(worker.agent_request("Lorry", worker.intake.Request(question), 1), reply)
-            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["intent", "bind", "assistant", "verify", "answer", "final"])
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["intent", "bind", "verify", "answer", "final"])
         answer = lorry.category_report(self.con, "housing", None, "RUB", "2026-12")
         self.assertIn("Budget average · 200.00", answer)
         self.assertIn("Months with charges · 1 · Average 400.00", answer)

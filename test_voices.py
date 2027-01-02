@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import worker
 import relay
 import production
-from test_delegation import intent, lead, scripted
+from test_delegation import intent, scripted
 
 
 class IsolatedWorker(unittest.TestCase):
@@ -56,7 +56,7 @@ class Voices(IsolatedWorker):
                     self.assertEqual(data["request"], text)
                     self.assertEqual(data["pending"], "/build")
                     self.assertEqual(schema, model.call_args_list[0].args[2])
-                    self.assertTrue(set(worker.luv.TEAMS) <= set(data["sources"]))
+                    self.assertIn("divide", data["sources"])
                     self.assertTrue(set(worker.luv.SPECIALISTS) <= set(data["sources"]))
 
     def test_model_alone_selects_the_service_even_with_a_name_or_followup(self):
@@ -179,15 +179,15 @@ class Voices(IsolatedWorker):
                             self.assertEqual(data["question"], text)
                             self.assertTrue(set(choices) <= data["sources"].keys())
                             if choice == "clarify":
-                                return intent("clarify_source") if role == "Lorry" else lead(intent="clarify")
+                                return intent("clarify_source")
                             if choice == "invalid":
-                                return intent("/clear") if role == "Lorry" else lead("/clear")
+                                return intent("/clear")
                         return decide(system, data, schema, **options)
 
                     model.side_effect = respond
                     _, status = worker.run_specialist(turn, think=False)
                     self.assertEqual(reads, [choice] if choice in choices else [])
-                    expected = "invalid" if role == "Lorry" and choice == "invalid" else "clarify"
+                    expected = "invalid" if choice == "invalid" else "clarify"
                     self.assertEqual(status, "finish" if choice in choices else expected)
 
     def test_lorry_tool_selection(self):
@@ -229,8 +229,8 @@ class Voices(IsolatedWorker):
                 with patch.object(worker.intake, "jane_scope",return_value=worker.routing.JaneRequest({"tasks"})):
                     worker.agent_request(name, worker.intake.Request(name + ", show me updates"), 1)
                 payload = json.loads(client.open.call_args.args[0].data)
-                self.assertEqual(payload["think"], name != "Lorry")
-                self.assertIn("choice" if name == "Lorry" else "goals", payload["format"]["properties"])
+                self.assertEqual(payload["think"], False)
+                self.assertIn("choice", payload["format"]["properties"])
 
     def test_missing_run_needs_a_new_model_decision_and_approval(self):
         with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),

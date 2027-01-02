@@ -854,33 +854,31 @@ def category_report(con, category, period, currency, now, *, concise=False):
     return "\n".join(lines + (["Recent matching charges"] + recent if recent else ["No matching charges."]))
 
 
-def spending_total(con, *, month="", currency="", merchant="", category="all"):
-    """Pool imported accounts, keeping each currency separate even without a currency filter."""
+def spending_total(con, *, month="", currency="", merchant="", category="all",
+                   start=None, end=None, by_account=False):
+    """Return the exact filters and independently grouped totals in currency units."""
+    if month and (start or end):
+        raise ValueError("Choose a month or an interval.")
     if merchant:
         con.create_function("matches_merchant", 1, lambda s: merchant.casefold() in (s or "").casefold())
     match = " AND matches_merchant(description)" if merchant else ""
     rows = con.execute(f"""
-        SELECT currency, -sum(cents), count(*) FROM entries
-        WHERE cents < 0 AND category != 'transfer'
+        SELECT currency, CASE WHEN :split THEN account END AS ledger, -sum(cents), count(*)
+        FROM entries WHERE cents < 0 AND category != 'transfer'
           AND (:currency = '' OR currency = :currency)
           AND (:category = 'all' OR category = :category)
-          AND (:month = '' OR substr(day,1,7) = :month) {match}
-        GROUP BY currency ORDER BY currency""",
-        dict(currency=currency, category=category, month=month))
-    scope = f"{month or 'All recorded months'} · all imported accounts excluding transfers"
-    if category != "all":
-        scope += f" · {category}"
-    if merchant:
-        scope += f" · descriptions containing “{merchant}”"
-    totals = [f"Spending {fmt(amount)} {cur} · {count} {'purchase' if count == 1 else 'purchases'}"
-              for cur, amount, count in rows]
-    if not totals:
-        if not con.execute("SELECT 1 FROM entries LIMIT 1").fetchone():
-            return "No statements loaded. Send /lorry to import one."
-        if currency:
-            scope += f" · {currency}"
-        return scope + " · No matching purchases in the imported entries."
-    return "\n".join([scope, *totals])
+          AND (:month = '' OR substr(day,1,7) = :month)
+          AND (:start IS NULL OR day >= :start) AND (:end IS NULL OR day <= :end) {match}
+        GROUP BY currency, ledger ORDER BY currency, ledger""",
+        dict(currency=currency, category=category, month=month, start=start, end=end, split=by_account))
+    totals = [dict(currency=cur, account=account, amount=fmt(amount), purchases=count)
+              for cur, account, amount, count in rows]
+    if not totals and not con.execute("SELECT 1 FROM entries LIMIT 1").fetchone():
+        return {"needs": "Import a statement first."}
+    return dict(source="spending totals", category=category, currency=currency, month=month,
+                start=start, end=end, merchant=merchant, by_account=by_account, rows=totals,
+                scope="Imported purchases excluding transfers and credits. Missing imports are possible.",
+                status="ok" if totals else "empty")
 
 
 def chat_history(con):

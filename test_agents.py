@@ -160,17 +160,21 @@ class Split(unittest.TestCase):
                     if "page" in properties:
                         answer = {}
                     if "finding" in properties:
-                        if checking.is_set():
-                            finish_check.wait(15)
                         answer = dict(finding="Checked.", uncertainty="", citations=["R1"])
                     if "ruling" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         answer = dict(ruling="approve", score=90, citations=data["required"], reason="Checked.")
+                    if "assignments" in properties:
+                        answer = dict(assignments=[
+                            dict(source="mail_calendar_tasks", objective="Check tasks", after="none"),
+                            dict(source="financial_records", objective="Check spending", after="none")])
                     if "verdict" in properties:
+                        if checking.is_set():
+                            finish_check.wait(15)
                         answer = dict(verdict="complete", coverage={"G1": ["R1"]}, reason="Source checked.")
                     if "source" in properties and "enum" in properties["source"]:
                         text = json.loads(payload["messages"][1]["content"])["request"]
-                        answer = dict(source="team:Jane+Lorry" if text == "Jane and Lorry, check my tasks and my spending." else "financial_records")
+                        answer = dict(source="divide" if text == "Jane and Lorry, check my tasks and my spending." else "financial_records")
                     if "decision" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
@@ -297,11 +301,11 @@ class Split(unittest.TestCase):
         with closing(relay.db()) as db:
             for _ in range(90):
                 row = db.execute("SELECT id,reply,preview,mid FROM jobs WHERE id=15").fetchone()
-                if row[2] and "ledger" in row[2]:
+                if row[2] and "findings cover" in row[2]:
                     break
                 time.sleep(.1)
             self.assertEqual(row[2], "Luv asked Lorry to investigate.\n"
-                             "Lorry’s assistant is reviewing the results from the ledger.")
+                             "Lorry is checking whether the findings cover your question.")
             asyncio.run(relay.publish(telegram, 7, *row))
             finish_check.set()
             final = reply(15)

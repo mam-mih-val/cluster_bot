@@ -79,6 +79,7 @@ class AustinReads(unittest.TestCase):
                 self.assertEqual(data["draft"], answer)
             step = dict(source="build_log", after="none", all_pages=False)
             return json.dumps({
+                "intent": dict(choice="divide"),
                 "goal": dict(goals=["Find the build error"],
                              scope=dict(intent="investigate", steps=[step], months=[])),
                 "select": dict(tool="finish"),
