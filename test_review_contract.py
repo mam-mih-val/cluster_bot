@@ -162,7 +162,10 @@ class CurrencyCoverage(unittest.TestCase):
         for name in ("Savings", "Unknown"):
             case = turn("Lorry", question.replace("Savings", name))
             capabilities.finance(case, db, proposals=False)
-            scope = json.loads(plan("Compare spending", "spending_overview", intent="compare"))["scope"]
+            scope = json.loads(plan("Compare spending", "spending_overview", "spending_overview",
+                                    intent="compare"))["scope"]
+            for step, period in zip(scope["steps"], ("2025-01", "2025-02")):
+                step["focus"] = period
             scope.update(months=["2025-01","2025-02"], accounts=["Main",name], categories=["housing","groceries"])
             case.validate_assignments(scope, list(case.tools))
             for period in ("2025-01", "2025-02"):

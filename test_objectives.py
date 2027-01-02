@@ -50,6 +50,54 @@ class Objectives(unittest.TestCase):
         self.assertEqual(status, expected, (answer, self.stages, turn.remaining()))
         return turn
 
+    def test_monthly_scope_repairs_a_single_total_before_reading(self):
+        with closing(personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,'RUB','main','sample',?,'gas')""",
+                           [("2026-12-01", -555), ("2027-01-01", -9900)])
+        question = "Hey! What are my last months spending on gas?"
+        six = [f"2026-{i:02d}" for i in range(7, 13)]
+        # Reproduce an incompatible direct plan. The model gets one fast chance
+        # to revisit its assumptions, without an unscoped read or a long recheck.
+        wrong = dict(choice="spending", by_account=False, month_scope="specified_months", months=six)
+        corrected = dict(choice="aggregate", by_account=False, month_scope="previous_months")
+        pooled = Mock(side_effect=AssertionError("A pooled total cannot answer the monthly question."))
+        with patch.object(worker, "datetime", wraps=worker.datetime) as clock:
+            clock.now.return_value = clock(2027, 1, 2)
+            turn = self.check(question, [json.dumps(wrong), json.dumps(corrected), '{"category":"gas"}',
+                                         judge(), "Monthly totals.", ruling()], adapters={"spending": pooled})
+        self.assertEqual(self.stages, ["intent", "intent", "bind", "verify", "answer", "final"])
+        retry, binder = self.model.call_args_list[1:3]
+        self.assertFalse(retry.kwargs["think"])
+        self.assertEqual(retry.args[1]["question"], question)
+        self.assertNotIn("spending", retry.args[2]["properties"]["choice"]["enum"])
+        self.assertNotIn("draft", retry.args[2]["properties"]["choice"]["enum"])
+        self.assertNotIn("2026-07", str(retry.args[1]))
+        self.assertEqual(binder.args[1]["fixed_arguments"], dict(group_by="month", end="2026-12-31"))
+        self.assertFalse({"start", "end", "group_by"} & binder.args[2]["properties"].keys())
+        self.assertEqual(turn.successful, {"aggregate"})
+        self.assertFalse(turn.required_months)
+        self.assertIn("2025-01 · 40.00 RUB", self.answer)
+        self.assertIn("2026-12 · 5.55 RUB", self.answer)
+        self.assertNotIn("2027-01", self.answer)
+        self.assertNotIn("2026-07", self.answer)
+
+    def test_calendar_scope_comes_from_model_not_prompt_words(self):
+        question = "Could you check fuel costs?"
+        for scope, tool, expected in [
+                (dict(month_scope="previous_month"), "spending", dict(month="2025-02")),
+                (dict(month_scope="previous_months"), "aggregate", dict(group_by="month", end="2025-02-28")),
+                (dict(month_scope="specified_months", months=MONTHS), "aggregate",
+                 dict(group_by="month", start="2025-01-01", end="2025-02-28"))]:
+            with self.subTest(scope=scope), patch.object(worker, "datetime", wraps=worker.datetime) as clock:
+                self.model.reset_mock()
+                clock.now.return_value = clock(2025, 3, 1)
+                choice = json.dumps(dict(choice=tool, by_account=False, **scope))
+                turn = self.check(question, [choice, '{"category":"gas"}', judge(), "Checked.", ruling()])
+                label, = turn.observations
+                self.assertEqual(json.loads(label.partition(" ")[2]), dict(category="gas", **expected))
+                self.assertEqual(self.stages, ["intent", "bind", "verify", "answer", "final"])
+
     def test_direct_grouped_read_keeps_evidence_and_final_review(self):
         turn = self.check("How much did each RUB account spend on gas in January 2025?", [
             intent("spending_overview", by_account=True), '{"month":"2025-01","currency":"RUB","category":"gas"}',
@@ -84,11 +132,18 @@ class Objectives(unittest.TestCase):
         self.assertTrue(turn.remaining())
 
     def test_missing_month_reopens_before_review(self):
+        # Reject the impossible plan first. A capable source can still return only
+        # part of the interval and must then be rechecked with fresh evidence.
         turn = self.check(QUESTION, [intent("divide"),
                           lead("spending_overview", intent="compare", months=MONTHS, currencies=["RUB"]),
-                          '{"month":"2025-01"}', '{"source":"spending_overview","after":"none"}',
-                          '{"month":"2025-02"}', finding(), finding("R2"), judge("R1", "R2"),
+                          lead("aggregate", intent="compare", months=MONTHS, currencies=["RUB"]),
+                          '{"group_by":"month","category":"gas","end":"2025-01-31"}',
+                          '{"source":"aggregate","after":"none"}',
+                          '{"group_by":"month","category":"gas","start":"2025-02-01"}',
+                          finding(), finding("R2"), judge("R1", "R2"),
                           "Checked.", ruling("R1", "R2")])
+        self.assertEqual(self.stages[:4], ["intent", "goal", "goal", "bind"])
+        self.assertEqual(turn.successful, {"aggregate"})
         recheck = self.model.call_args_list[self.stages.index("select")]
         self.assertIn("2025-02", str(recheck.args[1]["outstanding"]))
         self.assertFalse(turn.remaining())
@@ -165,12 +220,16 @@ class Objectives(unittest.TestCase):
         self.assertEqual(turn.covered_months, set())
         saved = evidence.checkpoint(turn, "partial", self.answer)
         self.model.reset_mock()
-        self.model.side_effect = [intent("aggregate"), json.dumps(dict(data, start="2025-01-01", end="2025-01-31")), ""]
+        # A truncated retry cannot change the period, even on a new turn.
+        self.model.side_effect = [intent("aggregate"), json.dumps(dict(data, start="2025-01-01", end="2025-01-31")),
+                                  '{"category":"gas"}', judge(), "Checked.", ruling()]
         with patch.object(worker, "saved_investigation", return_value=saved), ExitStack() as stack:
             request = worker.intake.Request("Continue", source="resume:Lorry")
             resumed = worker.prepare_turn("Lorry", request, 2, {}, stack)
-            self.assertEqual(worker.run_specialist(resumed, think=True)[1], "partial")
-            self.assertIn("month 2025-02", resumed.remaining())
+            self.assertEqual(worker.run_specialist(resumed, think=True)[1], "finish")
+            self.assertEqual(resumed.required_months, set(MONTHS))
+            self.assertTrue(set(MONTHS) <= resumed.covered_months)
+            self.assertEqual(len(resumed.observations), 1)
             self.assertEqual(resumed.supervisor.goals["G1"], QUESTION)
 
     def test_progress_cannot_drop_required_quota_even_in_consultation(self):

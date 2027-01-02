@@ -2,7 +2,7 @@
 from calendar import monthrange
 from collections import defaultdict
 from dataclasses import replace
-from datetime import date
+from datetime import date, timedelta
 
 # A replacement must still provide the same kind of evidence. Never infer intent
 # from user wording. Capabilities without a declared substitute are distinct.
@@ -17,6 +17,61 @@ def alternatives(task, available, parameters, *, split=False):
         for key in SPENDING.intersection(available):
             if not split or "by_account" in parameters[key]:
                 yield key
+
+
+MONTH_SCOPES = ("other", "previous_month", "previous_months", "specified_months")
+MONTH_GUIDANCE = (
+    " Set month_scope for spending. previous_month means the one preceding calendar month. "
+    "previous_months means a monthly history before the current month, with no stated count or start. "
+    "Use one source that groups by month. For both relative scopes leave months empty. "
+    "Only use specified_months for a breakdown over an explicit count, range or named months. "
+    "List those YYYY-MM values in months. Never invent a count or use a budget lookback for spending. "
+    "Use other for everything else, including one combined total over a range."
+)
+
+
+def monthly_series(fields):
+    return "month" in fields.get("group_by", {}).get("enum", ())
+
+
+def month_requirements(mode, months, now):
+    """Resolve a model-selected calendar scope once, independently of tool arguments."""
+    if mode not in MONTH_SCOPES or not isinstance(months, list):
+        raise ValueError("Choose a valid monthly scope.")
+    if mode == "specified_months":
+        if (not 1 <= len(months) <= 12 or not all(valid_target({"month": m}) for m in months)
+                or len(set(months)) != len(months)):
+            raise ValueError("List distinct YYYY-MM periods only for an explicit comparison.")
+        return dict(months=months)
+    if mode in ("previous_month", "previous_months"):
+        last = date.fromisoformat(now[:10]).replace(day=1) - timedelta(days=1)
+        if mode == "previous_month":
+            return dict(months=[last.isoformat()[:7]])
+        return dict(months=[], history_end=last.isoformat())
+    if months:
+        raise ValueError("Use specified_months only for owner-specified periods.")
+    return dict(months=[])
+
+
+def calendar_arguments(scope, fields):
+    """Return fixed arguments and excluded fields for one monthly spending read."""
+    months = sorted(scope.get("months", ()))
+    if end := scope.get("history_end"):
+        if not monthly_series(fields):
+            raise ValueError("One combined total cannot show previous months separately.")
+        return dict(group_by="month", end=end), {"start"}
+    if not months:
+        return {}, set()
+    if len(months) == 1 and "month" in fields:
+        return dict(month=months[0]), {"start", "end"}
+    if monthly_series(fields):
+        first = date.fromisoformat(months[0] + "-01")
+        last = date.fromisoformat(months[-1] + "-01")
+        if (last.year - first.year) * 12 + last.month - first.month + 1 != len(months):
+            raise ValueError("Use separate assignments for nonconsecutive months.")
+        end = last.replace(day=monthrange(last.year, last.month)[1])
+        return dict(group_by="month", start=first.isoformat(), end=end.isoformat()), set()
+    raise ValueError("One total cannot establish a breakdown by month.")
 
 
 def full_month(period, value):

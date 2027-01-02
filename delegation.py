@@ -18,11 +18,11 @@ def choose(ask, prompt, data, options, *, stage="intent", field="choice", financ
     schema = record(**{field: dict(type="string", enum=list(options))})
     if financial is not None:
         schema["properties"].update(by_account=dict(type="boolean"),
+                                    month_scope=dict(type="string", enum=list(objectives.MONTH_SCOPES)),
                                     months=dict(type="array", maxItems=12, items=dict(type="string", maxLength=7)))
-        schema["required"].append("by_account")
+        schema["required"].extend(("by_account", "month_scope"))
         prompt += (" Set by_account=true when the owner needs separate figures for each account. "
-                   "For pooled totals or other requests use false. List explicitly requested full YYYY-MM "
-                   "months in months for a direct monthly comparison. Omit months otherwise.")
+                   "For pooled totals or other requests use false." + objectives.MONTH_GUIDANCE)
     if "sources" not in data or data["sources"] != list(options):
         data = dict(data, options=list(options))
     raw = ask(prompt, data, schema, think=False, stage=stage)
@@ -36,7 +36,8 @@ def choose(ask, prompt, data, options, *, stage="intent", field="choice", financ
                 if (result[field].removeprefix("all:") in objectives.SPENDING and "by_account" not in result
                         or type(result.get("by_account", False)) is not bool or not isinstance(result.get("months", []), list)):
                     raise ValueError
-                financial.update(compare_accounts=result.get("by_account", False), months=result.get("months", []))
+                financial.update(compare_accounts=result.get("by_account", False),
+                                 month_scope=result.get("month_scope", "other"), months=result.get("months", []))
             return result[field]
     except (TypeError, ValueError, RecursionError):
         pass

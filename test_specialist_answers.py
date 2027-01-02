@@ -133,7 +133,7 @@ class Answers(unittest.TestCase):
         self.ollama.assert_called_once()
         request, = self.requests
         self.assertFalse(request["stream"])
-        self.assertEqual(list(request["format"]["properties"]), ["choice", "by_account", "months"])
+        self.assertEqual(list(request["format"]["properties"]), ["choice", "by_account", "month_scope", "months"])
         self.assertIn("category_summary", self.inputs[0]["sources"])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("Private label", str(request))

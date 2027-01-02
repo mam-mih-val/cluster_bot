@@ -43,6 +43,9 @@ def supported_result(case, answer, terms):
 # Expected operations stay outside production prompts and routing rules.
 INTENTS = [
     ("Lorry", "Top of the morning! How’re my finances?", "budget", {}),
+    ("Lorry", "Hey! What are my last months spending on gas?",
+     "aggregate", dict(category="gas", group_by="month",
+                       end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
     ("Lorry", "Please check my gas expenses in the previous months",
      "aggregate", dict(category="gas", group_by="month",
                        end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),

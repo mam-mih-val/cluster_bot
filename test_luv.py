@@ -58,8 +58,8 @@ class Luv(unittest.TestCase):
                                [(older.isoformat(), -5000), (previous.isoformat(), -1200),
                                 (date.today().isoformat(), -99900)])
         question = "What were my spendings on gas in the previous months?"
-        self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate"),
-                                  json.dumps(dict(group_by="month", category="gas", end=previous.isoformat())),
+        self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate", month_scope="previous_months"),
+                                  json.dumps(dict(category="gas")),
                                   judge(), "Here are your monthly totals.", ruling()]
         with patch.object(worker, "generate", side_effect=AssertionError("Unexpected general chat")):
             answer = self.ask(1, question)
@@ -163,7 +163,7 @@ class Luv(unittest.TestCase):
                              ["route", "intent", "bind", "verify", "answer", "final"])
             self.assertFalse(calls[1].kwargs["think"])
             schema = calls[1].args[2]
-            self.assertEqual(list(schema["properties"]), ["choice", "by_account", "months"])
+            self.assertEqual(list(schema["properties"]), ["choice", "by_account", "month_scope", "months"])
             self.assertNotIn("propose_target", str(calls[1]))
             self.assertNotIn("propose_category", str(calls[1]))
             self.assertEqual(calls[2].args[1]["assignment"], source)

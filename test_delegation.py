@@ -21,9 +21,9 @@ def lead(*tools, intent="lookup", **options):
     return json.dumps(result)
 
 
-def intent(name, *, by_account=False):
+def intent(name, *, by_account=False, month_scope="other"):
     if name in ("aggregate", "spending", "spending_overview"):
-        return json.dumps(dict(choice=name, by_account=by_account))
+        return json.dumps(dict(choice=name, by_account=by_account, month_scope=month_scope))
     return json.dumps(dict(choice=name))
 
 

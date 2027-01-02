@@ -571,8 +571,16 @@ merchant, currency, month or inclusive date interval. It returns separate
 totals per currency with purchase counts and the filters used. The
 `aggregate` read produces a series by week, month or year. Both exclude
 transfers and credits. These tools and `spending_overview` support
-`by_account` for separate figures in one read. Previous calendar months end on the last day of
-the preceding month.
+`by_account` for separate figures in one read.
+
+For spending, Lorry's model distinguishes the previous calendar month,
+a monthly history and a specified set of months. For a history without
+a stated start or count, the worker sets the end to the last day of the
+previous month and leaves the start open. Only recorded months appear.
+Missing imports cannot establish zero spending. If Lorry selects a
+single total for a monthly breakdown, the worker asks her to correct the
+plan once before reading any records. She can select a monthly series,
+divide the work or ask which period you meant.
 
 Specialists call read functions directly. The worker validates each
 tool choice and its arguments before accessing the requested records.
