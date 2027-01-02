@@ -1178,11 +1178,15 @@ class Turn:
             evidence["read_coverage"] = self.read_limits
         return evidence
 
-    def series_table(self):
+    def series_table(self, draft=""):
         if self.department and self.department.store.windows:
             return self.department.store.count_table()
         if self.direct and self.department and self.successful == {"jobs"} and self.department.store.job_ids:
-            return "Slurm IDs · " + ", ".join(self.department.store.job_ids)
+            ids = self.department.store.job_ids
+            listing = ", ".join(ids)
+            if len(ids) > 1 and literal(listing, draft):
+                return ""
+            return "Slurm IDs · " + listing
         if len(self.observations) == 1 and not self.failures:
             if self.successful == {"aggregate"}:
                 return next(iter(self.summaries.values()), "")
@@ -1240,7 +1244,7 @@ class Turn:
         if not visible(text):
             diagnostics.issue("unsafe_answer")
             return ""
-        if table := self.series_table():
+        if table := self.series_table(text):
             text = text.strip() + "\n" + table
         return bounded_reply(text.strip())
 

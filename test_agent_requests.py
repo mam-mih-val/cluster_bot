@@ -169,8 +169,9 @@ class AgentRequests(unittest.TestCase):
     def test_terminal_queue_recheck_uses_the_verified_snapshot_and_requires_approval(self):
         ids = [str(n) for n in range(8101, 8112)]
         rows = [f"{n}|PENDING|0:00|cpu|Priority" for n in ids]
-        for verdict in ("approve", "insufficient"):
-            with self.subTest(verdict=verdict):
+        for verdict, draft in (("approve", "All pending."), ("approve", "Список: " + ", ".join(ids) + "."),
+                               ("insufficient", "All pending.")):
+            with self.subTest(verdict=verdict, draft=draft):
                 worker.cluster_read.reset_mock()
                 worker.cluster_read.side_effect = ["\n".join(rows), rows[-1]]
                 self.model.reset_mock()
@@ -178,11 +179,13 @@ class AgentRequests(unittest.TestCase):
                     intent("all:jobs"), "{}",
                     '{"verdict":"needs_lookup","reason":"Confirm the count.","coverage":{"G1":["R1","R2"]}}',
                     '{"source":"jobs","after":"none"}', judge("R1", "R2"),
-                    "All pending.", ruling("R1", "R2", result=verdict)]
+                    draft, ruling("R1", "R2", result=verdict)]
                 reply = self.process("Austin, show the full queue with all IDs.")["reply"]
                 self.assertEqual([c.kwargs["page"] for c in worker.cluster_read.call_args_list], [1, 2])
                 self.assertEqual([c.kwargs["stage"] for c in self.model.call_args_list],
                                  ["intent", "bind", "verify", "select", "verify", "answer", "final"])
+                if verdict == "approve":
+                    self.assertEqual(reply, "Luv · " + self.model.call_args.args[1]["draft"])
                 for job_id in ids:
                     self.assertEqual(reply.count(job_id), int(verdict == "approve"))
 
