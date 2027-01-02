@@ -7,6 +7,7 @@ import os
 # long routing decisions. A fast retry has its own smaller upper bound.
 TARGETS = {
     "route": (128, 128),
+    "intent": (128, 128),
     "access": (384, 512),
     "goal": (1536, 2048),
     "select": (2048, 2048),
@@ -17,7 +18,7 @@ TARGETS = {
     "final": (1536, 3072),
     "team": (3072, 3072),
 }
-FAST = {"goal": 512, "select": 512, "verify": 768, "final": 512}
+FAST = {"goal": 1024, "select": 512, "verify": 768, "final": 512}
 
 
 def setting(name, *, allow_zero=False):

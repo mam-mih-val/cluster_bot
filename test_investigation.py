@@ -8,7 +8,7 @@ from unittest.mock import patch
 import personal
 import reasoning
 import worker
-from test_delegation import named_routes, finding, judge, plan, ruling
+from test_delegation import draft_plan, intent, named_routes, finding, judge, plan, ruling
 
 
 class Investigation(unittest.TestCase):
@@ -42,7 +42,7 @@ class Investigation(unittest.TestCase):
                     self.assertIn("transfer · Alex Smith", value)
                 return finding(ref)
             return next(responses)
-        responses = iter([plan("Check housing", "category_summary", "trace"),
+        responses = iter([intent("research"), plan("Check housing", "category_summary", "trace"),
                           '{"category":"housing"}',
                           '{"category":"housing"}',
                           judge("R1", "R2"), "Check transfer #2.", ruling("R1", "R2")])
@@ -64,13 +64,13 @@ class Investigation(unittest.TestCase):
             def run(text):
                 worker.process({"id": 403, "lease": "fake", "prompt": text})
                 return send.call_args.args[1]["reply"]
-            model.side_effect = [plan("Find candidates", "trace"), '{"category":"housing"}',
+            model.side_effect = [intent("trace"), '{"category":"housing"}',
                                  finding(), judge(), "Check candidate #4030.", ruling()]
             report = run("The housing expenses are quite low, why so?")
             self.assertIn("#4030", report)
             self.assertIn("#4030", model.call_args_list[2].args[1]["observations"]["R1"])
             for correction in ("4030 is a housing payment?", "4030 is a housing payment"):
-                model.side_effect = [plan("Correct", intent="propose_category"),
+                model.side_effect = [*draft_plan("propose_category"),
                                      '{"entry":4030,"category":"housing"}']
                 self.assertIn("/category 4030 housing", run(correction))
                 self.assertEqual(self.db.execute("SELECT category FROM entries WHERE id=4030").fetchone()[0], "other")

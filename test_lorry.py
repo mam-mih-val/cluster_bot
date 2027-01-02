@@ -8,7 +8,7 @@ import lorry
 import personal
 import production
 import worker
-from test_delegation import named_routes, reviewed
+from test_delegation import named_routes, finance_read
 from test_personal import workbook
 
 
@@ -32,9 +32,9 @@ class Lorry(unittest.TestCase):
         question = "Lorry, what are my housing costs?"
         self.assertEqual(worker.route_voice(question), (None, question))
         reply = "Housing averaged 200.00 RUB in the previous two recorded months."
-        with patch.object(worker, "personal_model", side_effect=reviewed("category_summary", reply, '{"category":"housing"}')) as model:
+        with patch.object(worker, "personal_model", side_effect=finance_read("category_summary", reply, '{"category":"housing"}')) as model:
             self.assertEqual(worker.agent_request("Lorry", worker.intake.Request(question), 1), reply)
-            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["goal", "bind", "assistant", "verify", "answer", "final"])
+            self.assertEqual([c.kwargs["stage"] for c in model.call_args_list], ["intent", "bind", "assistant", "verify", "answer", "final"])
         answer = lorry.category_report(self.con, "housing", None, "RUB", "2026-12")
         self.assertIn("Budget average · 200.00", answer)
         self.assertIn("Months with charges · 1 · Average 400.00", answer)

@@ -15,7 +15,8 @@ import production
 import reasoning
 import secretary
 import worker
-from test_delegation import named_routes, lead, reviewed, finding, judge, lookup, plan as investigation_plan, ruling
+from test_delegation import (draft_plan, finance_read, intent, named_routes, lead, reviewed,
+                             finding, judge, lookup, plan as investigation_plan, ruling)
 
 
 def decision(tool, summary="", **fields):
@@ -67,7 +68,7 @@ class Runtime(unittest.TestCase):
                 ("2025-01-01", "RUB", "old", -22000, "gas")])
         with diagnostics.trace("Lorry", 1):
             reply = self.request("Lorry, please check how much did I spend on gas each month?",
-                                 lead("aggregate"), '{"group_by":"month","category":"gas"}',
+                                 intent("aggregate"), '{"group_by":"month","category":"gas"}',
                                  finding(), judge(),
                                  "Fuel costs varied.", ruling())
         record = diagnostics.snapshot()["last"]
@@ -75,7 +76,7 @@ class Runtime(unittest.TestCase):
         self.assertFalse(record["issue"])
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls],
-                         ["goal", "bind", "assistant", "verify", "answer", "final"])
+                         ["intent", "bind", "assistant", "verify", "answer", "final"])
         self.assertNotIn("arguments", calls[0].args[2]["properties"])
         self.assertNotIn("tools", calls[1].args[1])
         self.assertEqual(calls[1].args[2]["required"], ["group_by", "category"])
@@ -130,7 +131,7 @@ class Runtime(unittest.TestCase):
                             ({}, "category_summary.category missing")]:
             bad = json.dumps(args)
             with diagnostics.trace("Lorry", 12):
-                reply = self.request(prompt, lead("category_summary"), json.dumps(args), bad)
+                reply = self.request(prompt, intent("category_summary"), json.dumps(args), bad)
             self.assertIn("Which spending category", reply)
             self.assertNotIn("Local model invalid", reply)
             self.assertEqual(self.model.call_args.args[2]["required"], ["category"])
@@ -151,7 +152,7 @@ class Runtime(unittest.TestCase):
         with (patch.object(worker.lorry, "monthly", side_effect=AssertionError("Unrequested forecast")),
               patch.object(personal, "accountant", side_effect=AssertionError("Command dispatch"))):
             reply = self.request("Lorry, check my USD budget with one month of history.",
-                                 *reviewed("budget", "Checked the budget.", '{"currency":"USD","months":1}'))
+                                 *finance_read("budget", "Checked the budget.", '{"currency":"USD","months":1}'))
         self.assertIn("Checked the budget", reply)
         report = self.model.call_args.args[1]["observations"]["R1"]
         self.assertIn("USD", report)
@@ -167,12 +168,12 @@ class Runtime(unittest.TestCase):
             with self.db as db:
                 db.executemany("INSERT INTO budgets VALUES(?, 'RUB', ?)",
                                [("2026-12", 7000000), ("2027-01", 9200000)])
-            answer = self.request("Oi, Lorry, what’s the budget for January?", *reviewed("plan", "2027-01 · 92,000.00 RUB", '{"month":"2027-01"}'))
+            answer = self.request("Oi, Lorry, what’s the budget for January?", *finance_read("plan", "2027-01 · 92,000.00 RUB", '{"month":"2027-01"}'))
             for text in (answer, self.model.call_args.args[1]["observations"]["R1"]["report"]):
                 self.assertIn("2027-01", text)
                 self.assertIn("92,000.00", text)
                 self.assertNotIn("70,000", text)
-            preview = self.request("Okay, please plan 45000 as a housing for January", lead(intent="propose_target"),
+            preview = self.request("Okay, please plan 45000 as a housing for January", *draft_plan("propose_target"),
                                    '{"amount":45000,"category":"housing","period":"January"}')
             self.assertIn("No change made", preview)
             self.assertIn("/plan 45000.00 RUB housing 2027-01", preview)
@@ -185,10 +186,10 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
         prompt = "Okay, please plan 45000 as a housing for January"
-        self.assertIn("Which currency", self.request(prompt, lead(intent="propose_target"),
+        self.assertIn("Which currency", self.request(prompt, *draft_plan("propose_target"),
                                              '{"amount":45000,"category":"housing","period":"January"}'))
         self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
-        answer = self.request("RUB", lead(intent="propose_target"),
+        answer = self.request("RUB", *draft_plan("propose_target"),
                               '{"amount":45000,"category":"housing","currency":"RUB","period":"January"}', chat_hint="Lorry")
         self.assertIn("No change made", answer)
         self.assertIn("45,000.00 RUB", answer)
@@ -198,7 +199,7 @@ class Runtime(unittest.TestCase):
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES('2028-03', 'RUB', 5550000)")
         self.request("Lorry, how much did I earmark for the third month of 2028?",
-                     lead("plan"), '{"month":"2028-03","currency":"RUB"}',
+                     intent("plan"), '{"month":"2028-03","currency":"RUB"}',
                      finding(), judge(), "55,500 RUB.", ruling())
         report = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(report["month"], "2028-03")
@@ -213,12 +214,36 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.send.call_args.args[1]["follow"], "Austin chat")
         read.assert_not_called()
 
+    def test_finance_drafts_cannot_be_selected_by_a_read_plan(self):
+        import agents
+        from monitor import diagnostics
+        question = "How are my finances?"
+        forged = lead(intent="propose_target")
+        with diagnostics.trace("Lorry", 15):
+            reply = self.request(question, intent("research"), forged, forged)
+        self.assertIn("No records were read", reply)
+        calls = self.model.call_args_list
+        self.assertEqual([c.kwargs["stage"] for c in calls], ["intent", "goal", "goal"])
+        self.assertFalse(calls[-1].kwargs["think"])
+        for call in calls:
+            self.assertNotIn("propose_target", str(call))
+        state = diagnostics.snapshot()
+        self.assertFalse(state["last"].get("checks"))
+        with patch.object(agents, "request", return_value=dict(state, storage="readable")):
+            health = agents.detail("Lorry", False)
+        self.assertIn("Plan check · intent ×2", health)
+        self.assertNotIn(question, health)
+        reply = self.request(question, intent("draft"), intent("clarify_source"))
+        self.assertNotIn("No change made", reply)
+        self.assertEqual(self.model.call_args.kwargs["stage"], "access")
+        self.assertIn("Nothing was checked", self.request(question, intent("propose_target")))
+
     def test_invalid_draft_gets_scoped_repair_and_private_diagnostics(self):
         import agents
         from monitor import diagnostics
         bad = decision("propose_target", arguments=dict(category="housing", amount=8900, day="2027-01-01"))
         with diagnostics.trace("Lorry", 12):
-            answer = self.request("Lorry, put aside 8900 for my place", lead(intent="propose_target"),
+            answer = self.request("Lorry, put aside 8900 for my place", *draft_plan("propose_target"),
                                   *([json.dumps(json.loads(bad)["arguments"])] * 2))
         self.assertIn("No change made", answer)
         self.assertTrue(answer.endswith("?"))
@@ -241,7 +266,7 @@ class Runtime(unittest.TestCase):
 
     def test_inspect_before_proposal_and_no_implicit_success(self):
         for text in ("Record this payment", "Make my plan permanent"):
-            reply = self.request(text, lead(intent="propose_target"),
+            reply = self.request(text, *draft_plan("propose_target"),
                                  '{"amount":34000,"category":"housing","currency":"RUB","period":"monthly"}')
             self.assertIn("No change made", reply)
             self.assertFalse(planning.saved(self.db,"RUB",self.month))
@@ -251,7 +276,7 @@ class Runtime(unittest.TestCase):
         reply = self.request("Lorry, put aside 55000 RUB for me.", claim)
         self.assertNotIn("saved", reply)
         reply = self.request("Lorry, could we reserve 55k RUB for housing?",
-                             lead(intent="propose_target"), json.dumps(dict(category="housing", amount=55000, currency="RUB")))
+                             *draft_plan("propose_target"), json.dumps(dict(category="housing", amount=55000, currency="RUB")))
         self.assertIn("No change made", reply)
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {})
 
@@ -261,15 +286,18 @@ class Runtime(unittest.TestCase):
             proposal = decision("propose_target", final_read=True, arguments=dict(
                 amount=47000, category="housing", period="January"))
             reply = self.request("Okay, put aside 47000 for my place in January",
-                                 lead(intent="propose_target"), json.dumps(json.loads(proposal)["arguments"]))
+                                 *draft_plan("propose_target"), json.dumps(json.loads(proposal)["arguments"]))
             self.assertIn("2027-01 only", reply)
             self.assertIn("47,000.00 RUB", reply)
             self.assertEqual(self.model.call_args.args[1]["context"]["available_currencies"], ["RUB"])
             self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
-            again = self.request("Lorry, please plan 47000 rub as a housing expence", lead(intent="propose_target"), json.dumps(json.loads(proposal)["arguments"]))
+            again = self.request("Lorry, please plan 47000 rub as a housing expence", *draft_plan("propose_target"), json.dumps(json.loads(proposal)["arguments"]))
             self.assertEqual(again, reply)
-            request = self.model.call_args_list[0].args[1]
-            self.assertIn("January", str(request["context"]["recent_exchanges"]))
+            first, confirmation = self.model.call_args_list[:2]
+            self.assertNotIn("proposals", first.args[1])
+            self.assertIn("January", str(first.args[1]["context"]["recent_exchanges"]))
+            request = confirmation.args[1]
+            self.assertNotIn("recent_exchanges", request["context"])
             self.assertEqual(set(request["proposals"]), {"propose_target", "chart", "propose_category"})
             self.assertFalse(planning.saved(self.db, "RUB", "2027-01"))
             receipt = self.request(again.splitlines()[-1])
@@ -281,7 +309,7 @@ class Runtime(unittest.TestCase):
     def test_invalid_arguments_get_a_focused_repair(self):
         args = dict(category="utilities", amount=675.50)
         reply = self.request("Lorry, reserve 675.50 for the bills next month",
-                             lead(intent="propose_target"), json.dumps(dict(args, day="2027-01-01")),
+                             *draft_plan("propose_target"), json.dumps(dict(args, day="2027-01-01")),
                              json.dumps(dict(args, period="next month")))
         repair = self.model.call_args.args[1]
         self.assertIn("correction", repair)
@@ -295,15 +323,15 @@ class Runtime(unittest.TestCase):
     def test_draft_clarifies_missing_scope_currency_and_inconsistent_value(self):
         question = "Lorry, plan 72.35 towards my medicine"
         args = dict(category="health", amount=72.35)
-        reply = self.request(question, lead(intent="propose_target"), json.dumps(args))
+        reply = self.request(question, *draft_plan("propose_target"), json.dumps(args))
         self.assertIn("72.35 RUB", reply)
         self.assertIn("specific month?", reply)
         self.assertEqual(self.send.call_args.args[1]["follow"], "Lorry chat")
-        mismatch = self.request(question, lead(intent="propose_target"), json.dumps(dict(args, amount=7235)))
+        mismatch = self.request(question, *draft_plan("propose_target"), json.dumps(dict(args, amount=7235)))
         self.assertNotIn("Lorry, plan", mismatch)
         with self.db as db:
             db.execute("INSERT INTO budgets VALUES(?, 'USD', 50000)", (self.month,))
-        reply = self.request(question, lead(intent="propose_target"), json.dumps(dict(args, period="monthly")))
+        reply = self.request(question, *draft_plan("propose_target"), json.dumps(dict(args, period="monthly")))
         self.assertIn("Which currency", reply)
         self.assertFalse(self.db.execute("SELECT * FROM spending_plans").fetchall())
 
@@ -311,7 +339,7 @@ class Runtime(unittest.TestCase):
         day = self.last.isoformat()
         question = "Lorry, actually I paid 34000 on " + day
         choice = json.dumps(dict(start=day, end=day, category="housing", amount=34000))
-        reply = self.request(question, *reviewed("transactions", "A transfer #1 cannot confirm payment.", choice))
+        reply = self.request(question, *finance_read("transactions", "A transfer #1 cannot confirm payment.", choice))
         result = next(iter(self.model.call_args.args[1]["observations"].values()))
         self.assertEqual(result["matched"], 0)
         self.assertEqual(result["signed_total"], "0.00")
@@ -328,7 +356,7 @@ class Runtime(unittest.TestCase):
     def test_empty_search_without_an_amount_discloses_its_scope(self):
         day = self.last.isoformat()
         reply = self.request("Lorry, did anything post on " + day + "?",
-                             *reviewed("transactions", f"No imported records matched those filters on {day}, excluding transfers.", json.dumps(dict(start=day, end=day))))
+                             *finance_read("transactions", f"No imported records matched those filters on {day}, excluding transfers.", json.dumps(dict(start=day, end=day))))
         self.assertIn("No imported records matched those filters",
                       capabilities.transaction_summary(self.model.call_args.args[1]["observations"]["R1"]))
         self.assertIn("No imported records matched those filters", reply)
@@ -345,7 +373,7 @@ class Runtime(unittest.TestCase):
                 ((day - timedelta(days=4)).isoformat(), "RUB", -7181),
                 (self.last.isoformat(), "RUB", -7181)])
         args = dict(amount=71.81, day=day.isoformat(), currency="RUB")
-        reply = self.request("Lorry, I paid 71.81 RUB that day", *reviewed("payment_matches", "71.81 RUB within three days, #5.", json.dumps(args)))
+        reply = self.request("Lorry, I paid 71.81 RUB that day", *finance_read("payment_matches", "71.81 RUB within three days, #5.", json.dumps(args)))
         summary = capabilities.matches_summary(self.model.call_args.args[1]["observations"]["R1"])
         self.assertIn("71.81 RUB", summary)
         self.assertIn("#5", summary)
@@ -354,7 +382,7 @@ class Runtime(unittest.TestCase):
         self.assertIn("#5", reply)
         for text in ("#2", "#3", "#4", "Private", "incomplete"):
             self.assertNotIn(text, reply)
-        reply = self.request("Lorry, I paid 72 RUB that day", *reviewed(
+        reply = self.request("Lorry, I paid 72 RUB that day", *finance_read(
             "payment_matches", "Found no imported debit including transfers. A different date or account?",
             json.dumps(dict(args, amount=72))))
         self.assertIn("no imported debit", reply)
@@ -434,7 +462,7 @@ class Runtime(unittest.TestCase):
         self.request("Jane and Lorry, check my tasks and my spending", '{"access":"tasks"}',
                      investigation_plan("Check tasks", "tasks"), "{}",
                      finding(), review, "No tasks.", ruling(),
-                     investigation_plan("Check spending", "spending_overview"), "{}", finding(), review, "One debit.", ruling(), json.dumps(dict(shared_period="none", decision="combine", follow_up="none",
+                     intent("spending_overview"), "{}", finding(), review, "One debit.", ruling(), json.dumps(dict(shared_period="none", decision="combine", follow_up="none",
                          citations={"Jane": ["R1"], "Lorry": ["R1"]}, summary="Both checked.")), ruling("Jane", "Lorry"))
         roles = []
         for call in self.model.call_args_list[1:-2]:

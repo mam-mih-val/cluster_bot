@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import worker
 import relay
 import production
-from test_delegation import lead, scripted
+from test_delegation import intent, lead, scripted
 
 
 class IsolatedWorker(unittest.TestCase):
@@ -174,20 +174,21 @@ class Voices(IsolatedWorker):
                     decide = scripted(choice, role=role, answer="Checked.")
 
                     def respond(system, data, schema, **options):
-                        if options["stage"] == "goal":
+                        if options["stage"] in ("intent", "goal"):
                             self.assertFalse(reads)
                             self.assertEqual(data["question"], text)
                             self.assertTrue(set(choices) <= data["sources"].keys())
                             if choice == "clarify":
-                                return lead(intent="clarify")
+                                return intent("clarify_source") if role == "Lorry" else lead(intent="clarify")
                             if choice == "invalid":
-                                return lead("/clear")
+                                return intent("/clear") if role == "Lorry" else lead("/clear")
                         return decide(system, data, schema, **options)
 
                     model.side_effect = respond
                     _, status = worker.run_specialist(turn, think=False)
                     self.assertEqual(reads, [choice] if choice in choices else [])
-                    self.assertEqual(status, "finish" if choice in choices else "clarify")
+                    expected = "invalid" if role == "Lorry" and choice == "invalid" else "clarify"
+                    self.assertEqual(status, "finish" if choice in choices else expected)
 
     def test_lorry_tool_selection(self):
         with (patch.object(worker, "personal_model", side_effect=scripted("accounts",role="Lorry")),
@@ -228,8 +229,8 @@ class Voices(IsolatedWorker):
                 with patch.object(worker.intake, "jane_scope",return_value=worker.routing.JaneRequest({"tasks"})):
                     worker.agent_request(name, worker.intake.Request(name + ", show me updates"), 1)
                 payload = json.loads(client.open.call_args.args[0].data)
-                self.assertTrue(payload["think"])
-                self.assertIn("goals", payload["format"]["properties"])
+                self.assertEqual(payload["think"], name != "Lorry")
+                self.assertIn("choice" if name == "Lorry" else "goals", payload["format"]["properties"])
 
     def test_missing_run_needs_a_new_model_decision_and_approval(self):
         with (patch.object(worker, "HOST", "ncx"), patch.object(worker, "AUTH", "key"),

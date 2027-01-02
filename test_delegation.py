@@ -21,6 +21,18 @@ def lead(*tools, intent="lookup", **options):
     return json.dumps(result)
 
 
+def intent(name):
+    return json.dumps(dict(choice=name))
+
+
+def draft_plan(name):
+    return [intent("draft"), intent(name)]
+
+
+def finance_read(tool, answer, *bindings):
+    return [intent(tool), *bindings, finding(), judge(), answer, ruling()]
+
+
 def reviewed(tool, answer, *bindings):
     return [lead(tool), *bindings, finding(), judge(), answer, ruling()]
 
@@ -38,6 +50,8 @@ def scripted(*sources, role="Austin", arguments=None, answer=None):
     def respond(system, data, schema, *, stage, think):
         if stage == "route":
             return json.dumps(dict(source=SOURCES[role]))
+        if stage == "intent":
+            return intent(sources[0] if len(sources) == 1 else "research")
         if stage == "goal":
             return lead(*sources)
         if stage == "bind":

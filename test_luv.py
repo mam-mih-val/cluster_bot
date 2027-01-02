@@ -15,7 +15,7 @@ import activity
 import agents
 import relay
 import worker
-from test_delegation import finding, judge, lead, ruling, scripted
+from test_delegation import intent, finding, judge, lead, ruling, scripted
 from test_teamwork import decision, result, QUESTION, ROLES
 
 
@@ -58,14 +58,14 @@ class Luv(unittest.TestCase):
                                [(older.isoformat(), -5000), (previous.isoformat(), -1200),
                                 (date.today().isoformat(), -99900)])
         question = "What were my spendings on gas in the previous months?"
-        self.model.side_effect = ['{"source":"financial_records"}', lead("aggregate"),
+        self.model.side_effect = ['{"source":"financial_records"}', intent("aggregate"),
                                   json.dumps(dict(group_by="month", category="gas", end=previous.isoformat())),
                                   finding(), judge(), "Here are your monthly totals.", ruling()]
         with patch.object(worker, "generate", side_effect=AssertionError("Unexpected general chat")):
             answer = self.ask(1, question)
         calls = self.model.call_args_list
         self.assertEqual([c.kwargs["stage"] for c in calls],
-                         ["route", "goal", "bind", "assistant", "verify", "answer", "final"])
+                         ["route", "intent", "bind", "assistant", "verify", "answer", "final"])
         self.assertEqual(calls[0].args[1]["request"], question)
         self.assertEqual(list(calls[0].args[2]["properties"]), ["source"])
         self.assertIn("financial_records", calls[0].args[2]["properties"]["source"]["enum"])
@@ -135,6 +135,57 @@ class Luv(unittest.TestCase):
         self.assertEqual(self.model.call_args.args[1]["request"], "Lorry")
         with closing(relay.db()) as db:
             self.assertIsNone(db.execute("SELECT 1 FROM statement_wait").fetchone())
+
+    def test_finance_questions_use_one_evidence_goal_and_no_proposal_tools(self):
+        self.enterContext(patch.object(worker.personal, "DB", self.root / "ledger.db"))
+        today = date.today()
+        last = today.replace(day=1) - timedelta(days=1)
+        older = last.replace(day=1) - timedelta(days=1)
+        with closing(worker.personal.database()) as db, db:
+            db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                              VALUES(?,?,?,'Private',?,?)""", [
+                (older.isoformat(), "RUB", "main", -1234, "gas"),
+                (last.isoformat(), "RUB", "second", -4000, "gas"),
+                (last.isoformat(), "RUB", "main", -1500, "gas"),
+                (today.isoformat(), "RUB", "main", -500, "gas"),
+                (today.isoformat(), "RUB", "main", 5000, "gas"),
+                (today.isoformat(), "RUB", "main", -10000, "transfer"),
+                (today.isoformat(), "RUB", "main", -2500, "groceries"),
+                (today.isoformat(), "USD", "main", -250, "gas")])
+
+        def checked(uid, question, source, fields, answer):
+            self.model.reset_mock()
+            self.model.side_effect = ['{"source":"financial_records"}', intent(source), json.dumps(fields),
+                                      finding(), judge(), answer, ruling()]
+            reply = self.ask(uid, question)
+            calls = self.model.call_args_list
+            self.assertEqual([c.kwargs["stage"] for c in calls],
+                             ["route", "intent", "bind", "assistant", "verify", "answer", "final"])
+            self.assertFalse(calls[1].kwargs["think"])
+            schema = calls[1].args[2]
+            self.assertEqual(list(schema["properties"]), ["choice"])
+            self.assertNotIn("propose_target", str(calls[1]))
+            self.assertNotIn("propose_category", str(calls[1]))
+            self.assertEqual(calls[2].args[1]["assignment"], source)
+            self.assertEqual(calls[4].args[1]["goals"], {"G1": question})
+            self.assertEqual(reply, "Luv · " + calls[-1].args[1]["draft"])
+            return reply, calls[4].args[1]["observations"]["R1"]
+
+        _, budget = checked(1, "Top of the morning! How’re my finances?", "budget", {}, "Current finances checked.")
+        self.assertIn("RUB · Combined budget · 2 accounts", budget)
+        self.assertIn("Spent 30.00", budget)
+        self.assertIn("USD · Combined budget · 1 account", budget)
+        self.assertIn("Spent 2.50", budget)
+        series, _ = checked(2, "Please check my gas expenses in the previous months", "aggregate",
+                            dict(group_by="month", category="gas", end=last.isoformat()), "Monthly totals.")
+        self.assertIn(f"{older:%Y-%m} · 12.34 RUB", series)
+        self.assertIn(f"{last:%Y-%m} · 55.00 RUB", series)
+        self.assertNotIn(f"{today:%Y-%m}", series)
+        reply, total = checked(3, "Check my spendings on gas across all of the rub accounts.",
+                               "spending", dict(category="gas", currency="RUB"), "Gas totaled 72.34 RUB.")
+        self.assertIn("72.34 RUB", reply)
+        self.assertIn("72.34 RUB · 4 purchases", total)
+        self.assertNotIn("USD", total)
 
     def test_laptop_check_is_scoped_to_device_readings(self):
         self.model.side_effect = ['{"source":"laptop_checks"}']

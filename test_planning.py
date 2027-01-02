@@ -25,6 +25,13 @@ class Planning(unittest.TestCase):
     def plan(self, text):
         return planning.handle(self.db, planning.command(text), self.today)
 
+    def test_amount_check_requires_the_whole_literal(self):
+        for amount in ("34,000", "34 000", "34k", "34000.00"):
+            self.assertTrue(planning.amount_stated(f"Set aside {amount} RUB.", 3400000))
+            self.assertFalse(planning.amount_stated(f"Set aside {amount} RUB.", 3400))
+        for amount in ("-72.35", "7235", "72.351", "72.35k"):
+            self.assertFalse(planning.amount_stated(amount, 7235))
+
     def test_month_slots_are_not_write_instructions(self):
         for text in ("Show me the budget for January", "Please allocate 45k RUB to housing in Jan",
                      "Plan 45k RUB for housing 2027-01", "Don't plan 45000 for housing in January",

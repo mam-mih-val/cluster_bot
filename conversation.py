@@ -128,7 +128,7 @@ def _entries(db, role, now):
 
 def _rank(rows, query):
     # Index only this role's unexpired records in RAM. No second durable copy to erase.
-    terms = list(dict.fromkeys(t for t in re.findall(r"[^\W_]+", query.casefold())
+    terms = list(dict.fromkeys(t for t in evidence.excerpt_terms(query.replace("_", " "))
                                if (len(t) >= 3 or t.isdigit()) and t not in STOP_WORDS))[:16]
     if not terms or not rows:
         return []
@@ -138,7 +138,7 @@ def _rank(rows, query):
             index.execute("CREATE VIRTUAL TABLE docs USING fts5(body, tokenize='porter unicode61')")
         except sqlite3.OperationalError:
             def score(row):
-                return len(set(re.findall(r"[^\W_]+", row[2].casefold())).intersection(terms))
+                return len(set(evidence.excerpt_terms(row[2].replace("_", " "))).intersection(terms))
             return sorted((r for r in rows if score(r)), key=score, reverse=True)
         index.executemany("INSERT INTO docs(rowid,body) VALUES(?,?)", [(r[0], r[2]) for r in rows])
         match = " OR ".join(f'"{word}"' for word in terms)
@@ -154,9 +154,14 @@ STOP_WORDS = set("the this that what when why how was are for and you did does w
 def relevant_history(role, query, rows):
     """Avoid cross-job and cross-period hints even if generic words rank highly."""
     def anchors(text):
+        # Compare identifiers independent of the words used to describe them.
         if role == "Austin":
-            return set(evidence.JOB.findall(text))
-        return set(re.findall(r"\b\d{4}-(?:0[1-9]|1[0-2])\b", text))
+            return {term for term in evidence.excerpt_terms(text)
+                    if all(part.isdecimal() for part in term.split("_", 1))}
+        words = "".join(c if c.isalnum() or c == "-" else " " for c in text).split()
+        return {word[:7] for word in words if len(word) >= 7 and word[:4].isdecimal()
+                and word[4] == "-" and word[5:7].isdecimal() and 1 <= int(word[5:7]) <= 12
+                and (len(word) == 7 or word[7] == "-")}
 
     requested = anchors(query)
     seen = set()

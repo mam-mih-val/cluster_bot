@@ -3,12 +3,11 @@ from calendar import month_abbr, month_name
 from dataclasses import dataclass
 from datetime import date, timedelta
 from decimal import Decimal
-import re
+from itertools import groupby
 
 import lorry
 
 HELP = "Nothing changed. Use /plan AMOUNT CURRENCY CATEGORY monthly or /plan AMOUNT CURRENCY CATEGORY YYYY-MM."
-NUMBER = r"(?P<amount>(?:[0-9]{1,3}(?:[, ][0-9]{3})+|[0-9]{1,12})(?:\.[0-9]{1,2})?k?)"
 
 
 @dataclass(frozen=True)
@@ -25,12 +24,20 @@ def amount_cents(value):
     return int(Decimal(value.rstrip("k")) * (100000 if value.endswith("k") else 100))
 
 
-def numeric_literals(text):
-    return list(re.finditer(r"(?<![\w.+-])" + NUMBER + r"(?![\w.])", text, re.I))
-
-
-def stated_amounts(text):
-    return {amount_cents(match["amount"]) for match in numeric_literals(text.rstrip(".!"))}
+def amount_stated(text, cents):
+    """Verify a bound value against owner text without inferring an amount or intent."""
+    # Keep adjacent digits together so 34 cannot match part of 34 000.
+    words = (word.lstrip("([{").rstrip(".,!?;:)]}") for word in text.casefold().split())
+    literals = {" ".join(group) for numeric, group in groupby(words, lambda w: w[:1].isdecimal()) if numeric}
+    # Render only exact equivalents of the model's value.
+    for unit, suffix in ((100, ""), (100000, "k")):
+        value = Decimal(cents) / unit
+        for precision in range(3):
+            number = f"{value:,.{precision}f}"
+            if amount_cents(number + suffix) == cents and any(
+                    number.replace(",", sep) + suffix in literals for sep in (",", " ", "")):
+                return True
+    return False
 
 
 def command(text):

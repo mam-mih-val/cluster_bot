@@ -14,7 +14,7 @@ import production
 import relay
 import secretary
 import worker
-from test_delegation import named_routes, finding, scripted, lead, plan as investigation_plan, ruling
+from test_delegation import draft_plan, named_routes, finding, scripted, plan as investigation_plan, ruling
 
 
 FLO = "What’s the status of flo task?"
@@ -325,7 +325,7 @@ class AgentRequests(unittest.TestCase):
         with closing(personal.database()) as db, db:
             db.execute("INSERT INTO budgets VALUES('2020-01', 'RUB', 50000)")
         self.route.return_value = "financial_records"
-        self.model.side_effect = [lead(intent="propose_target"), '{"amount":34000,"period":"monthly","category":"housing"}']
+        self.model.side_effect = [*draft_plan("propose_target"), '{"amount":34000,"period":"monthly","category":"housing"}']
         self.ingest("Lorry, my rent is 34k a month")
         auth = "Bearer probe"
         worker.process(asyncio.run(relay.poll(auth)))
@@ -336,7 +336,7 @@ class AgentRequests(unittest.TestCase):
         self.ingest("RUB")
         continuation = asyncio.run(relay.poll(auth))
         self.assertEqual(continuation["chat_hint"], "Lorry")
-        self.model.side_effect = [lead(intent="propose_target"), '{"amount":34000,"period":"monthly","category":"housing","currency":"RUB"}']
+        self.model.side_effect = [*draft_plan("propose_target"), '{"amount":34000,"period":"monthly","category":"housing","currency":"RUB"}']
         worker.process(continuation)
         self.assertIn("/plan 34000.00 RUB housing monthly", self.send.call_args.args[1]["reply"])
 
@@ -628,7 +628,7 @@ class AgentRequests(unittest.TestCase):
     def test_plain_classification_previews_scope_and_preserves_explicit_command(self):
         self.seed()
         self.route.return_value = "financial_records"
-        self.model.side_effect = [lead(intent="propose_category"), '{"entry":1,"category":"groceries"}']
+        self.model.side_effect = [*draft_plan("propose_category"), '{"entry":1,"category":"groceries"}']
         self.assertIn("/category 1 groceries", self.process("1 is groceries")["reply"])
         with closing(personal.database()) as db:
             self.assertFalse(db.execute("SELECT * FROM merchant_rules").fetchall())

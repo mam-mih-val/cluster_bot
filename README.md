@@ -543,12 +543,27 @@ sets goals and chooses tools, assignments, dependencies, comparison
 dimensions and pagination. Registering a tool never runs it. An invalid
 or missing decision cannot launch a default lookup.
 
+With delegation enabled, Lorry starts a new request with one model choice
+in `intent`. The model can choose a read, a deeper investigation, a draft,
+a specific clarification or conversation. A single read uses the original
+question as its goal. The assigned assistant binds only that tool's inputs.
+Choosing a draft opens a separate `access` check for an explicit proposal.
+A read plan cannot select a draft. Only a confirmed slash command can
+save a change.
+
 For “Lorry, please check the budget”, Lorry can choose `budget` for
 income, spending and historical averages, `plan` for saved targets
 versus actuals, or `forecast` for projected bills. The model can choose
 several tools or ask for clarification. The budget tool accepts a currency
-and 1 to 24 recorded months of history. The direct `/budget` command
-keeps its combined report including the forecast.
+and 1 to 24 recorded months of history. Without a currency it reports
+each currency separately. The direct `/budget` command keeps its combined
+report including the forecast.
+
+The `spending` read can pool all imported accounts and filter by category,
+merchant, currency or month. It returns separate totals per currency.
+The `aggregate` read produces a series by week, month or year. Both exclude
+transfers and credits. Previous calendar months end on the last day of
+the preceding month.
 
 Specialists call read functions directly. The worker validates each
 tool choice and its arguments before accessing the requested records.
@@ -621,8 +636,10 @@ lookup goes through the same review as a comparison.
 | Jane | Identify requests in email, check task deadlines, compare calendar times |
 | Lorry | Check imported transactions, compare monthly spending, reconcile possible payments |
 
-1. The lead defines up to five goals, the intent, assignments and up to
-   three possible causes in the `goal` call.
+1. The lead assigns a check for each goal. For complex work, the `goal`
+   call defines up to five goals, the intent, assignments and up to three
+   possible causes. Lorry uses this call for `research` and resumed
+   investigations. A single finance read skips it.
 2. Each `assistant` call sees the question, its assigned focus, limited
    context and its own observations. Pages stay with their assignment.
    The assistant supplies a short finding, uncertainty and citations.
@@ -688,7 +705,8 @@ Exact slash commands and worker-generated receipts stay deterministic.
 Use `/jobs` or `/flo status` for a quick status without Ollama. A single
 plain-English lookup typically takes six calls including Luv’s routing
 decision, plus one for binding if it needs inputs. Jane adds a scope
-check before planning. The analyst and binder use thinking off.
+check before planning. Lorry’s initial choice, the analyst and the binder
+run with thinking off.
 The [specialist token budgets](#specialist-token-budgets)
 allow more space for analysis on larger windows. Check `/health jane` in
 split mode for timings, verdicts and reductions in output limits.
@@ -737,8 +755,12 @@ uses the configured preference again. A repeated stage in `/health` with
 `model_thinking_limit`, `model_timeout` or `model_output_limit` can indicate
 this recovery even when the final answer succeeded.
 
-The lead uses the specialist thinking setting. The worker reads the
-model stream privately and sends the approved draft to Telegram. A
+The first full plan uses the specialist thinking setting. If scope validation
+fails, the model gets one correction attempt with thinking off. The worker
+streams full plans privately in both modes, so longer responses can keep
+making progress within the turn deadline. A `Plan check` line in
+`/health lorry` identifies rejected fields without exposing personal data.
+The worker sends the approved answer to Telegram. A
 timeout leaves unapproved answers and transaction rows private. A repeat
 lookup of page 1 with the same filters counts as the original read.
 With history
@@ -1686,6 +1708,7 @@ only the Ollama image does not configure the worker.
 
 | Stage | 16K target | 32K target | Override in worker.env |
 | --- | ---: | ---: | --- |
+| Lorry’s initial choice | 128 | 128 | `AGENT_INTENT_TOKENS` |
 | Plan goals | 1,536 | 2,048 | `AGENT_GOAL_TOKENS` |
 | Select a tool during review | 2,048 | 2,048 | `AGENT_SELECT_TOKENS` |
 | Bind inputs for the selected tool | 384 | 512 | `AGENT_BIND_TOKENS` |
@@ -1702,8 +1725,8 @@ Outside that range the nearest column applies. Positive integer overrides
 replace individual targets. A numeric `AGENT_MAX_TOKENS` caps every target,
 including thinking and the visible response together. Each generation
 can use at most half the window. Simple answers have a 3,072-token ceiling.
-With thinking off, goal planning, tool selection and final verification
-use at most 512 tokens each and lead review uses at most 768.
+With thinking off, a full plan gets up to 1,024 tokens, tool selection
+and final verification up to 512 each, and lead review up to 768.
 
 The worker reserves 256 tokens for the chat template. Recent specialist
 dialogue gets a quarter of the remaining input space after reserving the

@@ -77,7 +77,7 @@ class AdaptiveBudgets(unittest.TestCase):
         self.assertEqual(worker.agent_budget(24576).limit("verify"), 3072)
         self.assertEqual(worker.agent_budget(65536).limit("final"), 3072)
         data = dict(context={}, observations={})
-        for stage, limit in [("route", 128), ("goal", 512), ("select", 512),
+        for stage, limit in [("route", 128), ("intent", 128), ("goal", 1024), ("select", 512),
                              ("verify", 768), ("final", 512), ("assistant", 1024)]:
             self.assertEqual(self.request(stage, data, think=False)[0], limit)
         self.assertEqual(self.request("answer", data)[0], 3072)

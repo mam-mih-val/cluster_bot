@@ -42,6 +42,12 @@ def supported_result(case, answer, terms):
 
 # Expected operations stay outside production prompts and routing rules.
 INTENTS = [
+    ("Lorry", "Top of the morning! How’re my finances?", "budget", {}),
+    ("Lorry", "Please check my gas expenses in the previous months",
+     "aggregate", dict(category="gas", group_by="month",
+                       end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
+    ("Lorry", "Check my spendings on gas across all of the rub accounts.",
+     "spending", dict(category="gas", currency="RUB")),
     ("Lorry", "What were my spendings on gas in the previous months?",
      "aggregate", dict(category="gas", group_by="month",
                        end=(date.today().replace(day=1) - timedelta(days=1)).isoformat())),
@@ -125,6 +131,12 @@ def evaluate_intents():
                 resources.enter_context(patch.object(personal, "DB", root / "personal.db"))
                 resources.enter_context(patch.multiple(production, DB=root / "production.db", CONFIG=root / "projects.json"))
                 resources.enter_context(patch.multiple(worker, FILE=root / "history.json", HOST="", LIMIT=0))
+                if role == "Lorry":
+                    # Exercise the full catalog, including tools offered only with known currencies.
+                    with closing(personal.database()) as db, db:
+                        db.executemany("""INSERT INTO entries(day,currency,account,description,cents,category)
+                                          VALUES('2024-01-01',?,?,'Fixture',-100,'other')""",
+                                       [("RUB", "main"), ("RUB", "second"), ("USD", "third")])
                 key, args, steps = first_decision(question, uid, role)
                 if key == "unavailable":
                     raise SystemExit("Evaluation unavailable. Check the local Ollama URL and model.")

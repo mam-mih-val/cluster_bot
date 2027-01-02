@@ -287,10 +287,10 @@ def matches_summary(data):
 def finance(turn, con, *, proposals=True):
     prior_month_end = date.today().replace(day=1) - timedelta(days=1)
     turn.register("aggregate",
-                  "Spending series across recorded periods, each currency separately. Choose group_by and "
-                  "category (fuel/petrol = gas, restaurants = dining, all = all spending excluding transfers). "
+                  "Spending by month, week or year across all accounts, each currency separately. "
+                  "Choose group_by and category (all = all spending excluding transfers). "
                   "Default sum per period, change for trends, peak for highest periods. Optional inclusive ISO "
-                  "start/end, currency, exact account and merchant substring. Omit dates for all history. "
+                  "start/end, currency, exact account and merchant substring. Omit account to pool accounts. "
                   f"For previous calendar months use end={prior_month_end} and omit start unless specified.",
                   lambda **args: aggregate(con, **args),
                   group_by=dict(type="string", enum=list(PERIODS), required=True),
@@ -334,8 +334,8 @@ def finance(turn, con, *, proposals=True):
 def plan_tool(turn, con):
     def propose(category, amount, currency="", period=""):
         cents = to_cents(amount)
-        stated = planning.stated_amounts(turn.question)
-        if stated and cents not in stated:
+        original = turn.context.get("open_task", {}).get("request", "")
+        if not (planning.amount_stated(turn.question, cents) or planning.amount_stated(original, cents)):
             return "No change made. What exact amount should I budget?"
         return planning.draft(con, category, cents, currency, period)
 

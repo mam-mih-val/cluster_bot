@@ -13,7 +13,7 @@ import planning
 import production
 import reasoning
 import worker
-from test_delegation import named_routes, finding, judge, lead, reviewed, ruling
+from test_delegation import draft_plan, finance_read, named_routes, finding, judge, lead, reviewed, ruling
 
 
 def choose(tool, summary=""):
@@ -49,12 +49,12 @@ class Conversations(unittest.TestCase):
         return self.send.call_args.args[1]["reply"]
 
     def test_rent_then_unaddressed_followup_reads_fresh_ledger(self):
-        preview = self.process(self.prompt, lead(intent="propose_target"),
+        preview = self.process(self.prompt, *draft_plan("propose_target"),
                                '{"amount":34000,"currency":"RUB","category":"housing","period":"monthly"}')
         self.assertFalse(planning.saved(self.db, "RUB", self.month))
         self.assertIn("Saved", self.process(preview.splitlines()[-1]))
         self.assertEqual(planning.saved(self.db, "RUB", self.month), {"housing":3400000})
-        answer = self.process("Did I pay it last month?", *reviewed("rent_history", "Possible match."))
+        answer = self.process("Did I pay it last month?", *finance_read("rent_history", "Possible match."))
         self.assertIn("Possible match", answer)
         self.assertIn("34,000", str(self.model.call_args.args[1]["observations"]))
 

@@ -25,6 +25,8 @@ STAGES = {
     "chat": "Luv is preparing your reply.",
     "delegate": "Luv is waiting for {role}’s report.",
     "work": "{role} is working on your request.",
+    "access": "{role} is checking the requested scope.",
+    "intent": "{role} is choosing how to answer.",
     "goal": "{role} is planning the checks.",
     "select": "{role} is deciding what to check next.",
     "bind": "{role} is preparing to check {source}.",

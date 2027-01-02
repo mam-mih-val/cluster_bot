@@ -142,7 +142,7 @@ class Split(unittest.TestCase):
                     answer = {"results": [dict(id=0, provider="sunflower", category="housing", confident=True)]}
                     payload = json.loads(body)
                     properties = payload.get("format", {}).get("properties", {})
-                    if "goals" in properties:
+                    if "goals" in properties or "choice" in properties:
                         data = json.loads(payload["messages"][1]["content"])
                         turns.append(data)
                         role = data["specialist"]
@@ -151,6 +151,8 @@ class Split(unittest.TestCase):
                         answer = dict(goals=["Check tasks" if role == "Jane" else "Check spending"],
                                       scope=dict(intent="lookup", steps=[dict(source=source, after="none",
                                                                               all_pages=False)], months=[]))
+                        if "choice" in properties:
+                            answer = dict(choice=source)
                     if "access" in properties:
                         answer = dict(access="tasks")
                     if "category" in properties:
