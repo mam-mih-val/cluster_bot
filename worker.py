@@ -1009,6 +1009,8 @@ def choose_source(text, hint=None, pending=None):
     if advice := coaching("Luv"):
         data["performance"] = advice
     source = luv.select(personal_model, data, choices)
+    if source == "conversation_only":
+        source = luv.confirm_chat(personal_model, data, choices)
     return source, choices.get(source)
 
 
@@ -1098,7 +1100,14 @@ def austin_tools(turn, reference):
                   pipeline, project=identifier, run=identifier, previous=intake.choice("yes", "no"))
     turn.register("job", "Read a specific owner Slurm job or array task by job_id",
                   detail, job_id={"type": "string", "pattern": JOB_ID, "required": True})
-    turn.register("projects", "List registered cluster projects", production.list_projects)
+    def projects():
+        if not turn.plan_first:
+            return production.list_projects()
+        names = sorted(production.profiles())
+        turn.project_ids[turn.department.active] = set(names)
+        return dict(source="registered projects", projects=names)
+
+    turn.register("projects", "List registered cluster projects", projects)
     for key, (desc, _) in REMOTE.items():
         if key == "job":
             continue
@@ -1492,10 +1501,18 @@ def consult(voice, text, job_id, *, focus="", scope=(), assignment=None):
                 turn.instructions += " Establish the dates of one unambiguous calendar event."
             if period := assignment.get("period"):
                 turn.context["period"] = period
-                turn.tools = {k: v for k, v in turn.tools.items() if period.keys() <= turn.parameters[k].keys()}
-                if not turn.tools:
+                scoped = {k for k in turn.tools if period.keys() <= turn.parameters[k].keys()}
+                if not scoped:
                     raise ValueError("No period-scoped capability")
-                for name in turn.tools:
+                turn.requirements["calendar interval"] = scoped
+                extra = set()
+                if assignment.get("budget_objective"):
+                    extra = {"budget", "plan"} & turn.tools.keys()
+                    turn.context["budget_objective"] = assignment["budget_objective"]
+                    turn.requirements["budget comparison"] = extra
+                    turn.planner += " Check budget_objective separately. Only spending is restricted to period."
+                turn.tools = {k: v for k, v in turn.tools.items() if k in scoped | extra}
+                for name in scoped:
                     for field, day in period.items():
                         turn.restrict(name, field, [day])
         if focus:

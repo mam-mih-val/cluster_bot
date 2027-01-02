@@ -88,11 +88,20 @@ class Store:
     raw: dict = field(default_factory=dict, repr=False)
     counts: dict = field(default_factory=dict)
     gap: str = ""
+    windows: dict = field(default_factory=dict)
 
-    def view(self, question, observations, context, *, goals=None):
+    def count_table(self):
+        rows = []
+        for (start, end), count in sorted(self.windows.items()):
+            date_range = start if start == end else f"{start} – {end}"
+            rows.append(f"{date_range} · {count} calendar event{'s' if count != 1 else ''}")
+        return "\n".join(rows)
+
+    def view(self, question, observations, context, *, goals=None, owner=None):
         """Return a prompt view, never replacing the evidence used for local checks."""
         self.raw = dict(observations)
         self.counts = {}
+        self.windows = {}
         self.gap = ""
         scope = context.get("read_scope", {})
         if scope.get("intent") != "count":
@@ -102,23 +111,31 @@ class Store:
         for label, page in observations.items():
             key = label.partition(" ")[0]
             if key in tools:
-                groups[key][label] = page
+                groups[key, owner(label) if owner else key][label] = page
         if not groups:
             return observations, context
-        if groups.get("jobs") == {"jobs": "No records returned for /jobs."}:
-            # This is cluster_read's fixed empty-queue report after a successful squeue.
-            groups["jobs"] = {"jobs": dict(source="Slurm", page=1, next_page=None, rows=[])}
-        if context.get("consultation"):
-            tools = set(groups)
+        observed = Counter(tool for tool, _ in groups)
+        if not context.get("consultation") and tools - observed.keys():
+            self.gap = GAP
         result = dict(observations)
-        for tool in sorted(tools):
-            pages = groups[tool]
+        for (tool, assignment), pages in sorted(groups.items()):
+            if tool == "jobs" and pages == {"jobs": "No records returned for /jobs."}:
+                pages = {"jobs": dict(source="Slurm", page=1, next_page=None, rows=[])}
             ids = _pages(tool, pages)
             if ids is None:
                 self.gap = GAP
                 continue
             total = sum(map(len, ids.values()))
-            self.counts[tool] = total
+            if observed[tool] == 1:
+                self.counts[tool] = total
+            elif tool == "calendar":
+                page = next(iter(pages.values()))
+                window = (page["start"], page["end"])
+                if window in self.windows:
+                    self.gap = GAP
+                self.windows[window] = total
+            else:
+                self.gap = GAP
             for label, page in pages.items():
                 summary = {k: v for k, v in page.items() if k != "rows"}
                 summary.update(matched=total, page_count=len(ids[label]),
@@ -134,10 +151,21 @@ class Store:
         """Count answers must bind each requested total to the correct source."""
         if self.gap:
             return self.gap
-        for tool, expected in self.counts.items():
+        counts = dict(self.counts)
+        if self.windows:
+            table = self.count_table()
+            if not text.endswith(table):
+                return GAP
+            text = text[:-len(table)]
+            counts["calendar"] = None  # The worker supplies all window totals.
+        for tool, expected in counts.items():
             noun = NOUNS[tool]
             matches = re.findall(rf"(?<![#№.+,-]){QUANTITY}\s+(?:{noun})\b", text, re.I)
             matches += re.findall(rf"\b(?:{noun})\b\s*(?:count|total)?\s*(?:[:=–—-]|are|is)\s*{QUANTITY}", text, re.I)
+            if expected is None:
+                if matches:
+                    return GAP
+                continue
             if not matches or any((int(n) if n.isdigit() else QUANTITIES[n.casefold()]) != expected for n in matches):
                 return GAP
         return ""

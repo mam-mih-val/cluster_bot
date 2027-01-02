@@ -11,6 +11,7 @@ providers.py
 agents.py
 planning.py
 reasoning.py
+objectives.py
 supervisor.py
 evidence.py
 investigation.py

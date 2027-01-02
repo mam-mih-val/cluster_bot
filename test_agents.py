@@ -153,6 +153,8 @@ class Split(unittest.TestCase):
                                                                               all_pages=False)], months=[]))
                         if "choice" in properties:
                             answer = dict(choice=source)
+                            if "by_account" in properties:
+                                answer["by_account"] = False
                     if "access" in properties:
                         answer = dict(access="tasks")
                     if "category" in properties:

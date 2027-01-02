@@ -521,7 +521,11 @@ passes the message unchanged with any pending question as a hint. Luv sees
 the same allowed sources for every wording. The local model chooses a
 source, a division of work, a preview, conversation, feedback or clarification.
 For example, `financial_records` sends the original question to Lorry.
-Invalid or missing choices stop the request. Check `/trace` for the outcome.
+If Luv initially chooses general chat, she checks once more whether the
+request needs personal records. That second decision can delegate a lookup
+or ask for clarification. It cannot authorize a change. Direct specialist
+lookups skip this extra call. Invalid or missing choices stop the request.
+Check `/trace` for the outcome.
 
 Only complete slash commands use the command grammar in `routing.py`.
 The slash must be the first character. The relay preserves leading
@@ -578,13 +582,16 @@ lookup. Conversation history, saved references and available currency
 codes can help with planning. They cannot establish the answer.
 
 A plan can contain up to six assignments. Each has an ID such as T1, a
-permitted source, and a focus. Two assistants can use the same source for
+goal ID such as G1, a permitted source and a focus. A goal can require
+several checks. The reviewer must cite each check under the right goal. Two assistants can use the same source for
 different checks. Shell and Aldi can each have a transactions lookup.
 Each assistant binds inputs in a separate fast call using its own schema,
 the question and any required earlier result. Fixed reads need no binding
 call. The worker checks field types, literal restrictions, dates and
 pagination. Austin checks job IDs against the request, a previous job
-reference or a fresh record.
+reference or the declared prerequisite. A repository lookup can use an
+exact project name returned by its prerequisite project listing. An
+assistant's prose cannot supply that authorization.
 
 Jane accepts “has Sam emailed me?” and “check my emails sent by Sam”
 as sender searches. For “check my inbox only if my calendar is clear
@@ -603,6 +610,12 @@ Lorry checks the months, categories, accounts and currencies in the plan. For ex
 in RUB and USD requires four supported month and currency pairs. Each pair
 needs a citation. If no currency is specified, January in RUB and February
 in USD still leave two gaps. Lorry computes changes within each currency.
+When the question pairs January gas with February groceries, the planner
+can give each assignment its own month and category. Only those two
+pairs require evidence. A monthly series that starts or ends partway
+through a month cannot establish a full total for that month. A direct
+account breakdown records the grouping decision before binding inputs.
+The worker keeps that split and supplies the account figures for review.
 
 For spending comparisons, a monthly breakdown covers the requested ledger
 categories. Ask about accounts explicitly and quote their names, for example
@@ -617,13 +630,15 @@ bindings the lead can select a different authorized read when it preserves
 required scope, or ask for a missing input. No proposed read, draft or
 clarification can authorize a write.
 
-For flexible plans the `progress` call reviews the evidence before the
-next assignment. It can keep the step, change its tool or send the work
-to review early if only optional checks remain. Failed prerequisites
-block their dependents. Independent checks can still run, and the lead
-withholds approval when a required result is missing. A recoverable gap,
-such as a missing month, can reopen a specific lookup within the same
-two-round review budget.
+For flexible plans the `progress` call reviews the assistant's finding and
+the evidence before the next assignment. A replacement tool must support
+the original requirement. The lead can end optional work early. When an
+optional check fails, the reviewer sees its status and can still approve
+the required results. Failed prerequisites block their dependents.
+Independent checks can still run. If a required result is missing, the
+worker can return separately approved findings as a partial answer.
+A recoverable gap, such as a missing month, can reopen a specific lookup within
+the same two-round review budget.
 
 When the plan requests every page, the worker follows
 consecutive pages of a structured result with the same filters. Each page
@@ -668,15 +683,19 @@ divided work require evidence review and final approval.
    `verify`. Each goal needs support. Citations must cover every checked
    source, requested month and currency pair, and required page. For proposed causes the
    lead checks evidence for and against each explanation. An unsupported
-   cause or conflicting reports can trigger another lookup.
+   cause or conflicting reports can trigger another lookup. If the combined
+   records exceed the context window, Luv can first check each finding
+   against its complete assignment. Only approved findings can stand in
+   for those records. The worker keeps the originals for local checks.
 4. The lead writes an answer. Python checks recognized Slurm job and state
    pairs, monthly amounts, currencies, categories and changes. It computes
    supported differences in integer cents. These checks cover common
    phrasings and cannot establish causality or validate arbitrary prose.
 5. Luv makes a separate `final` call to check the exact draft against the question,
    goals, checked facts and fresh observations. The verifier receives
-   neither the assistant conclusions nor the lead's verdict. Approval
-   requires all supporting citations and a model score of at least 80/100.
+   the original evidence or individually approved findings. It does
+   not receive the lead's verdict. Approval requires all supporting
+   citations and a model score of at least 80/100.
    The rubric assigns 50 points for evidence, 30 for coverage and 20 for
    clarity. The score cannot override a rejection or a failed evidence check.
    Luv can request a revision, ask for another read or
@@ -696,8 +715,9 @@ can choose the `count` intent. The worker follows all pages and validates
 the total against the records. It retains full rows for unfamiliar wording.
 For explicit count-only questions, the worker can give reviewers validated
 page counts, IDs and totals while keeping full records for the current
-turn. A lookup for specific IDs can retain just the requested rows in the
-prompt. Requests for full lists or other details still need the records.
+turn. Separate calendar ranges each have their own sequence of pages.
+The worker renders the verified counts beside the dates. A lookup for
+specific IDs can retain just the requested rows in the prompt. Requests for full lists or other details still need the records.
 A local consistency check and final approval are recorded separately.
 Joint answers require approval of each specialist's contribution.
 Luv also checks the combined answer. The team can make one targeted
@@ -812,7 +832,7 @@ Jane can check the calendar and Austin can inspect the cluster. A queue
 snapshot alone may leave the finishing time unknown. Ask for mail explicitly
 to include a Gmail review.
 
-Luv can assign two to six distinct read-only sources in a single plan.
+Luv can assign two to six read-only checks in a single plan.
 For example, “Check Lorry's health and my spending” combines a local
 health check and a ledger lookup. Each branch needs its own citations.
 
@@ -820,7 +840,9 @@ For “Use my calendar trip dates to total my spending”, Luv can make
 Lorry's assignment depend on Jane's calendar check. Jane must return one
 verified event from a complete calendar result. The worker converts its
 end to the last included local date and passes only the inclusive dates
-to Lorry. The ledger tools are restricted to that interval. Ambiguous,
+to Lorry. Spending lookups are restricted to that interval. If you also
+ask for a comparison with a saved budget, Luv can give Lorry a second
+objective that permits a separate budget or plan lookup. Ambiguous,
 missing or stale dates block the lookup. If a recheck changes the dates,
 the worker discards the old totals. This is the only supported transfer of
 evidence between specialists.
@@ -849,7 +871,9 @@ The final review checks dates, scope, units and disagreements. Python
 requires the supporting reads cited for every goal from each role and
 rejects disjoint date ranges for explicit
 same-day or same-month requests when comparable ranges are available.
-The model judges other semantic conflicts. With delegation enabled the
+Luv checks recognized monetary amounts in the combined answer against
+Lorry's approved figures and their periods when available. The model
+judges other semantic conflicts. With delegation enabled the
 combined draft needs its own final approval against the specialist reports.
 If that approval fails, the combined draft is withheld. When checks remain unresolved,
 Luv returns labeled results in role order, flags incomplete findings and
@@ -972,8 +996,9 @@ The saved record includes the original request (up to 1,200 characters),
 up to three recent follow-ups, goals, source summaries, unresolved checks
 and the latest review outcome. These records can contain sensitive details
 and financial totals. The specialist uses the record to plan fresh checks.
-Previous citations cannot satisfy a new review. Resuming does not grant
-permission to write or open Gmail. Mention mail explicitly in a new request
+Resuming a comparison restores the requested months, comparison
+dimensions and any explicit pairs. Previous citations cannot satisfy a
+new review. Resuming does not grant permission to write or open Gmail. Mention mail explicitly in a new request
 when needed. Use `/clear` to remove these records or `HISTORY_MESSAGES=0`
 to disable investigation memory. The database updates automatically.
 

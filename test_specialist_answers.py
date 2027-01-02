@@ -24,7 +24,10 @@ def response(*pieces):
 
 
 def first_read(tool, **arguments):
-    return structured({"choice": tool}), structured(arguments)
+    choice = {"choice": tool}
+    if tool in ("aggregate", "spending_overview", "spending"):
+        choice["by_account"] = arguments.get("by_account", False)
+    return structured(choice), structured(arguments)
 
 
 def inspected():
@@ -130,7 +133,7 @@ class Answers(unittest.TestCase):
         self.ollama.assert_called_once()
         request, = self.requests
         self.assertFalse(request["stream"])
-        self.assertEqual(list(request["format"]["properties"]), ["choice"])
+        self.assertEqual(list(request["format"]["properties"]), ["choice", "by_account", "months"])
         self.assertIn("category_summary", self.inputs[0]["sources"])
         self.assertEqual(self.inputs[0]["observations"], {})
         self.assertNotIn("Private label", str(request))
@@ -179,6 +182,8 @@ class Answers(unittest.TestCase):
     def test_comparison_streams_thinking_and_reviews_both_periods(self):
         data = compare_plan()
         data["goals"].append("Check February")
+        for i, step in enumerate(data["scope"]["steps"], 1):
+            step["goal"] = f"G{i}"
         verify = final(json.dumps({"verdict": "complete", "coverage": {"G1": ["R1"], "G2": ["R2"]},
                                    "reason": "Both monthly totals checked."}))
         reply = self.process("Lorry, compare spending in January and February 2025", structured({"choice": "divide"}), final(json.dumps(data)),
@@ -248,7 +253,7 @@ class Answers(unittest.TestCase):
             with self.subTest(issue=issue), patch.object(worker, "time", wraps=worker.time) as clock:
                 clock.monotonic.return_value = 0
                 slow = SlowStream()
-                decision = structured({"choice": "spending_overview"})
+                decision = structured({"choice": "spending_overview", "by_account": False})
                 reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), slow,
                                      final("Essential categories total 9,600 RUB."), approval())
                 self.assertIn("9,600", reply)
@@ -266,7 +271,7 @@ class Answers(unittest.TestCase):
     def test_second_limit_withholds_unapproved_report(self):
         def limited():
             return response({"done": True, "done_reason": "length", "message": {"content": "fragment"}})
-        decision = structured({"choice": "spending_overview"})
+        decision = structured({"choice": "spending_overview", "by_account": False})
         reply = self.process("Lorry, what does everyday life cost me?", decision, structured({}), *inspected(), limited(), limited())
         self.assertEqual(len(self.requests), 5)
         self.assertNotIn("fragment", reply)

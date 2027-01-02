@@ -126,13 +126,13 @@ class ReadContract(unittest.TestCase):
         for step, merchant in zip(request["scope"]["steps"], ("Shell", "Aldi")):
             step["focus"] = merchant
         reply = self.request("Lorry, how much did I spend at Shell and at Aldi?", intent("divide"), json.dumps(request),
-                             '{"merchant":"Shell"}', intent("next"), '{"merchant":"Aldi"}',
-                             finding("R1"), finding("R2"), judge("R1", "R2"),
+                             '{"merchant":"Shell"}', finding("R1"), intent("next"), '{"merchant":"Aldi"}',
+                             finding("R2"), judge("R1", "R2"),
                              "Shell totaled 40 RUB. No Aldi matches.", ruling("R1", "R2"))
         self.assertIn("40 RUB", reply)
         calls = [c for c in self.model.call_args_list[1:] if c.kwargs["stage"] != "progress"]
         for index in (1, 2):
-            binding, report = calls[index].args[1], calls[index + 2].args[1]
+            binding, report = calls[2*index-1].args[1], calls[2*index].args[1]
             self.assertEqual(binding["task_id"], report["task_id"])
             self.assertEqual(report["task_id"], f"T{index}")
             self.assertFalse(binding["observations"])
@@ -204,8 +204,8 @@ class ReadContract(unittest.TestCase):
         with patch.object(secretary, "recent", return_value=[]) as mail, \
                 patch.object(secretary, "meetings", return_value=[]) as events:
             reply = self.request("Jane, " + requests[1], grant, plan("Check both", "mail_review", "calendar"),
-                                 '{"start":"2030-01-01"}',
-                                 finding(), finding("R2"), judge("R1", "R2"), "No matches.", ruling("R1", "R2"))
+                                 finding(), '{"start":"2030-01-01"}',
+                                 finding("R2"), judge("R1", "R2"), "No matches.", ruling("R1", "R2"))
             self.assertIn("No matches.", reply)
             mail.assert_called_once_with(secretary.INCOMING + ' from:"Sam"')
             start = datetime.fromtimestamp(events.call_args.args[0], secretary.zone())

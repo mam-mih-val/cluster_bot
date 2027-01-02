@@ -121,7 +121,7 @@ class Luv(unittest.TestCase):
                 self.assertNotIn("gas", trace)
 
     def test_conversation_is_an_explicit_choice_and_has_no_legacy_tools(self):
-        self.model.side_effect = ['{"source":"conversation_only"}']
+        self.model.side_effect = ['{"source":"conversation_only"}'] * 2
         with patch.object(worker, "generate", return_value=("An estimate.", {"calls": []})) as chat:
             self.assertEqual(self.ask(1, "What does a budget mean?"), "Luv · An estimate.")
         payload = chat.call_args.args[0]
@@ -163,7 +163,7 @@ class Luv(unittest.TestCase):
                              ["route", "intent", "bind", "verify", "answer", "final"])
             self.assertFalse(calls[1].kwargs["think"])
             schema = calls[1].args[2]
-            self.assertEqual(list(schema["properties"]), ["choice"])
+            self.assertEqual(list(schema["properties"]), ["choice", "by_account", "months"])
             self.assertNotIn("propose_target", str(calls[1]))
             self.assertNotIn("propose_category", str(calls[1]))
             self.assertEqual(calls[2].args[1]["assignment"], source)

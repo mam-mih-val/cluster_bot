@@ -89,6 +89,10 @@ def valid_assignment(role, scope, task):
         return True
     if extra == {"provide_period"}:
         return role == "Jane" and "Lorry" in scope and task["provide_period"] is True
+    if extra == {"period", "budget_objective"}:
+        if not valid_assignment(role, scope, dict(objective=task["budget_objective"])):
+            return False
+        extra = {"period"}
     if extra == {"period"}:
         return role == "Lorry" and "Jane" in scope and valid_period(task["period"])
     return False
@@ -133,8 +137,10 @@ def collect(role, text, uid, read, focus="", *, scope=(), audit_final=False, rev
                            and isinstance(src.get("tool"), str) for ref, src in facts["sources"].items())):
             raise ValueError
         if assignment and "period" in assignment:
-            if any(any(src.get(k) != v for k, v in assignment["period"].items())
-                   for src in facts["sources"].values()):
+            sources = list(facts["sources"].values())
+            dated = [src for src in sources if src["tool"] not in ("budget", "plan")]
+            if (not dated or bool(assignment.get("budget_objective")) != (len(dated) < len(sources))
+                    or any(any(src.get(k) != v for k, v in assignment["period"].items()) for src in dated)):
                 raise ValueError
         request = result.get("peer_check", "")
         if request and (focus or request not in options(r for r in scope if r != role)):
@@ -228,7 +234,8 @@ def reconcile(text, reports, previous, ask, correction=None):
                 for role, report in reports.items():
                     if any(set(ids) - set(refs[role]) for ids in report.get("coverage", {}).values()):
                         raise ValueError
-                if evidence.job_gap(summary, {role: r["answer"] for role, r in reports.items()}):
+                if (evidence.job_gap(summary, {role: r["answer"] for role, r in reports.items()})
+                        or evidence.joint_money_gap(summary, reports)):
                     raise ValueError
                 if result["shared_period"] not in ("none", "day", "month"):
                     raise ValueError
@@ -250,7 +257,11 @@ def local_checks(local, leader):
     try:
         for i, (key, lookup) in enumerate(local.items(), 1):
             reasoning.seconds_left()
-            answers.append(key + " — " + lookup())
+            reading = lookup()
+            if (not isinstance(reading, str) or isinstance(reading, reasoning.Unavailable)
+                    or evidence.read_coverage(reading)["status"] != "ok"):
+                return "Local check unavailable.", None, ""
+            answers.append(key + " — " + reading)
             leader.tools.append(key)
             sources[f"R{i}"] = dict(tool=key)
             coverage[key] = [f"R{i}"]
@@ -284,7 +295,8 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False, rev
             period = handoff_period(results["Jane"][1])
             if not period:
                 return "Which calendar event should I use? No spending checked.", None, ""
-            task = dict(objective=task["objective"], period=period)
+            task = dict(task, period=period)
+            task.pop("needs_period")
         return collect(role, text, uid, read, focus, scope=roles, audit_final=audit_final,
                        review=branches[role], assignment=task)
 

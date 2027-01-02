@@ -7,9 +7,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 import capabilities
+import evidence
 import personal
 import reasoning
 import secretary
+import teamwork
 import worker
 from test_delegation import finding, intent, judge, lead, ruling
 from test_teamwork import decision, result
@@ -43,15 +45,18 @@ class Objectives(unittest.TestCase):
             for name, handler in (adapters or {}).items():
                 turn.tools[name] = (turn.tools[name][0], handler)
             answer, status = worker.run_specialist(turn, think=True)
+        self.answer = answer
         self.stages = [c.kwargs["stage"] for c in self.model.call_args_list]
         self.assertEqual(status, expected, (answer, self.stages, turn.remaining()))
         return turn
 
     def test_direct_grouped_read_keeps_evidence_and_final_review(self):
         turn = self.check("How much did each RUB account spend on gas in January 2025?", [
-            intent("spending_overview"), '{"month":"2025-01","currency":"RUB","category":"gas","by_account":true}',
+            intent("spending_overview", by_account=True), '{"month":"2025-01","currency":"RUB","category":"gas"}',
             judge(), "Checked.", ruling()])
         self.assertEqual(self.stages, ["intent", "bind", "verify", "answer", "final"])
+        self.assertIn("account main / gas · 10.00 RUB", self.answer)
+        self.assertIn("account second / gas · 30.00 RUB", self.answer)
         report, = turn.observations.values()
         self.assertEqual(report["accounts"], {"main": {"gas": "10.00"}, "second": {"gas": "30.00"}})
 
@@ -91,16 +96,18 @@ class Objectives(unittest.TestCase):
     def test_reconsider_wrong_tool_after_rejected_arguments(self):
         bad = '{"group_by":"account","category":"all"}'
         turn = self.check("Compare expenses by account.", [
-            intent("aggregate"), bad, bad, intent("spending"), '{"by_account":true}', judge(), "Checked.", ruling()])
+            intent("aggregate", by_account=True), bad, bad, '{"choice":"spending"}', '{"by_account":true}', judge(), "Checked.", ruling()])
         self.assertIn("progress", self.stages)
         self.assertEqual(turn.successful, {"spending"})
+        self.assertEqual(turn.department.assignments["T1"].requirement, "aggregate")
+        self.assertIn("aggregate", turn.requirements)
 
     def test_lead_can_end_optional_work_after_checking_the_first_result(self):
         plan = json.loads(lead("projects", "quota"))
         plan["scope"]["steps"][1]["optional"] = True
         quota = Mock()
         turn = self.check("List projects and investigate any quota errors.", [
-            intent("divide"), json.dumps(plan), intent("review"), finding(), judge(), "Checked.", ruling()],
+            intent("divide"), json.dumps(plan), finding(), intent("review"), judge(), "Checked.", ruling()],
             role="Austin", adapters=dict(projects=Mock(return_value="Healthy."), quota=quota))
         quota.assert_not_called()
         self.assertFalse(turn.remaining())
@@ -110,11 +117,159 @@ class Objectives(unittest.TestCase):
         plan = json.loads(lead("projects", "jobs", "quota"))
         plan["scope"]["steps"][1]["after"] = "T1"
         adapters = dict(projects=Mock(return_value=reasoning.Unavailable("offline")),
-                        jobs=Mock(), quota=Mock(return_value="Available."))
-        self.check("List projects and their jobs, and check quota.", [intent("divide"), json.dumps(plan)],
+                        jobs=Mock(), quota=Mock(return_value="15 GB available."))
+        self.check("List projects and their jobs, and check quota.", [intent("divide"), json.dumps(plan),
+                   finding("R2", text="15 GB available."), ruling("R2")],
                    role="Austin", adapters=adapters, expected="partial")
+        self.assertIn("15 GB available.", self.answer)
         adapters["jobs"].assert_not_called()
         adapters["quota"].assert_called_once()
+
+    def test_goal_citations_and_amounts_cannot_swap_months(self):
+        plan = json.loads(lead("spending", "spending", intent="compare", months=MONTHS))
+        plan["goals"] = MONTHS
+        for i, step in enumerate(plan["scope"]["steps"]):
+            step.update(focus=MONTHS[i], goal=f"G{i+1}")
+        bindings = [json.dumps(dict(month=month, category="gas", currency="RUB")) for month in MONTHS]
+        swapped = json.dumps(dict(verdict="complete", coverage={"G1": ["R2"], "G2": ["R1"]}, reason="OK"))
+        turn = self.check(QUESTION, [intent("divide"), json.dumps(plan), *bindings, finding(), finding("R2"),
+                                     swapped], expected="partial")
+        self.assertNotIn("answer", self.stages)
+        self.assertEqual(turn.supervisor.verdict, "partial")
+        sources = dict(turn.observations, accounts="Two registered accounts.")
+        self.assertTrue(evidence.claim_gap("2025-01 gas was 80 RUB.\n2025-02 gas was 40 RUB.", sources))
+        self.assertTrue(evidence.claim_gap("January gas was 999 RUB.", sources))
+        self.assertFalse(evidence.claim_gap("January gas was 40 RUB. February gas was 80 RUB.", sources))
+
+    def test_specific_pairs_do_not_require_a_full_table(self):
+        with closing(personal.database()) as db, db:
+            db.execute("""INSERT INTO entries(day,currency,account,description,cents,category)
+                          VALUES('2025-02-01','RUB','main','groceries',-700,'groceries')""")
+        categories = ["gas", "groceries"]
+        plan = json.loads(lead("spending", "spending", intent="compare", months=MONTHS, categories=categories))
+        bindings = []
+        for month, category, step in zip(MONTHS, categories, plan["scope"]["steps"]):
+            target = dict(month=month, category=category, currency="RUB")
+            step.update(focus=category, target=target)
+            bindings.append(json.dumps(target))
+        turn = self.check("Compare January gas to February groceries.", [
+            intent("divide"), json.dumps(plan), *bindings, finding(), finding("R2"), judge("R1", "R2"),
+            "January gas was 40 RUB. February groceries were 7 RUB.", ruling("R1", "R2")])
+        self.assertEqual(len(turn.comparison_groups()), 2)
+        self.assertNotIn("select", self.stages)
+
+    def test_monthly_comparison_survives_partial_boundaries_and_resume(self):
+        data = dict(category="gas", group_by="month", start="2025-01-12", end="2025-02-04")
+        turn = self.check(QUESTION, [intent("divide"), lead("aggregate", intent="compare", months=MONTHS),
+                                     json.dumps(data), ""], expected="partial")
+        self.assertEqual(turn.covered_months, set())
+        saved = evidence.checkpoint(turn, "partial", self.answer)
+        self.model.reset_mock()
+        self.model.side_effect = [intent("aggregate"), json.dumps(dict(data, start="2025-01-01", end="2025-01-31")), ""]
+        with patch.object(worker, "saved_investigation", return_value=saved), ExitStack() as stack:
+            request = worker.intake.Request("Continue", source="resume:Lorry")
+            resumed = worker.prepare_turn("Lorry", request, 2, {}, stack)
+            self.assertEqual(worker.run_specialist(resumed, think=True)[1], "partial")
+            self.assertIn("month 2025-02", resumed.remaining())
+            self.assertEqual(resumed.supervisor.goals["G1"], QUESTION)
+
+    def test_progress_cannot_drop_required_quota_even_in_consultation(self):
+        question = "List registered projects and free quota."
+        self.model.side_effect = [intent("divide"), lead("projects", "quota"), finding(), intent("time")]
+        with patch.object(worker.production, "profiles", return_value={"orion": {}}):
+            reply = worker.consult("Austin", question, 1, scope=("Austin", "Jane"))
+        self.assertFalse(reply["verified"])
+        self.assertIn("quota", reply["evidence"]["outstanding"])
+        self.assertEqual(self.model.call_args.kwargs["stage"], "progress")
+        self.assertNotIn("time", self.model.call_args.args[2]["properties"]["choice"]["enum"])
+
+    def test_project_identifier_comes_only_from_declared_parent(self):
+        plan = json.loads(lead("projects", "project_status"))
+        plan["scope"]["steps"][1]["after"] = "T1"
+        status = Mock(return_value="Clean.")
+        with patch.object(worker.production, "profiles", return_value={"orion": {}}):
+            self.check("Check my only project.", [
+                intent("divide"), json.dumps(plan), finding(text="Found orion."), intent("next"),
+                '{"project":"unknown"}', '{"project":"orion"}', finding("R2"), judge("R1", "R2"),
+                "Clean.", ruling("R1", "R2")], role="Austin", adapters=dict(project_status=status))
+        status.assert_called_once_with(project="orion")
+        binder = self.model.call_args_list[self.stages.index("bind")].args[1]
+        self.assertEqual(binder["prerequisite_finding"]["finding"], "Found orion.")
+
+    def test_optional_failure_does_not_block_required_evidence(self):
+        plan = json.loads(lead("projects", "quota"))
+        plan["scope"]["steps"][1]["optional"] = True
+        turn = self.check("List registered projects, optionally quota.", [
+            intent("divide"), json.dumps(plan), finding(text="Registered project orion."), intent("next"),
+            judge(), "Registered project orion. Quota unavailable.", ruling()], role="Austin",
+            adapters=dict(projects=Mock(return_value="orion"), quota=Mock(return_value=reasoning.Unavailable("offline"))))
+        report = evidence.report(turn, "finish", self.answer)
+        self.assertTrue(report["verified"])
+        self.assertEqual(report["evidence"]["optional_unavailable"], ["quota"])
+        self.assertEqual(list(report["evidence"]["sources"]), ["R1"])
+        self.assertNotIn("offline", str(self.model.call_args))
+
+    def test_rejected_partial_finding_and_failed_local_check_are_never_published(self):
+        self.check("List projects and check quota.", [
+            intent("divide"), lead("projects", "quota"), finding(text="Project orion."), intent("next"),
+            ruling(result="insufficient")], role="Austin", expected="partial",
+            adapters=dict(projects=Mock(return_value="orion"), quota=Mock(return_value=reasoning.Unavailable("offline"))))
+        self.assertNotIn("orion", self.answer)
+        local = {"battery": lambda: reasoning.Unavailable("offline"), "time": lambda: "12:00"}
+        _, report, _ = teamwork.local_checks(local, worker.luv.Review())
+        self.assertIsNone(report)
+
+    def test_independent_calendar_counts_keep_their_own_page_chains(self):
+        plan = json.loads(lead("calendar", "calendar", intent="count"))
+        for step, day in zip(plan["scope"]["steps"], ("10", "12")):
+            step.update(focus="January " + day)
+        with patch.object(secretary, "meetings", side_effect=[
+                [("evt1", None, "2025-01-10", "Demo", "2025-01-11")], []]):
+            self.check("How many meetings on January 10 and 12 separately?", [
+                '{"access":"calendar"}', intent("divide"), json.dumps(plan), '{"start":"2025-01-10"}',
+                '{"start":"2025-01-12"}', finding(), finding("R2"), judge("R1", "R2"), "Counts.",
+                ruling("R1", "R2")], role="Jane")
+        self.assertIn("2025-01-10 · 1 calendar event", self.answer)
+        self.assertIn("2025-01-12 · 0 calendar events", self.answer)
+
+    def test_large_reports_are_reviewed_separately_before_combining(self):
+        large = "A bounded record for an independent check. " * 825
+        with patch.object(worker, "AGENT_CONTEXT_SIZE", 32768):
+            turn = self.check("Review projects and quota.", [
+                intent("divide"), lead("projects", "quota"), finding(), intent("next"), finding("R2"),
+                ruling(), ruling("R2"), judge("R1", "R2"), "Checked.", ruling("R1", "R2")],
+                role="Austin", adapters=dict(projects=Mock(return_value=large), quota=Mock(return_value=large)))
+        audits = [c.args[1] for c in self.model.call_args_list if c.kwargs["stage"] == "final"]
+        self.assertEqual(len(audits), 3)
+        self.assertEqual(audits[0]["observations"], {"R1": large})
+        self.assertIn("verified_finding", audits[-1]["observations"]["R1"])
+        self.assertEqual(turn.observations["projects"], large)
+        self.assertFalse(turn.evidence_trimmed)
+
+    def test_second_chat_decision_can_recover_a_finance_request(self):
+        self.model.side_effect = ['{"source":"conversation_only"}', '{"source":"financial_records"}']
+        job = {"id": 7}
+        self.assertIsNone(worker.coordinate_request(job, QUESTION, None, {}, None))
+        self.assertEqual(job["voice"], "Lorry")
+        self.assertEqual(job["prompt"], QUESTION)
+        self.assertNotIn("cluster_preview", self.model.call_args.args[2]["properties"]["source"]["enum"])
+
+    def test_calendar_handoff_allows_a_separate_budget_and_rejects_invented_total(self):
+        tasks = [*ASSIGNMENTS, dict(source="financial_records", objective="Read saved plan", after="none")]
+        with patch.object(secretary, "meetings", return_value=[("id", None, "2025-01-10", "Trip", "2025-01-12")]):
+            answer = self.divide(tasks, worker.consult, [
+                '{"access":"calendar"}', intent("calendar"), '{"start":"2025-01-01","end":"2025-01-31"}',
+                judge(), "Trip dates checked.", ruling(), lead("spending", "plan"),
+                '{"start":"2025-01-10","end":"2025-01-11"}', finding(), '{"month":"2025-01"}', finding("R2"),
+                judge("R1", "R2"), "10 RUB.", ruling("R1", "R2"),
+                decision(shared_period="none", citations={"Jane": ["R1"], "Lorry": ["R1", "R2"]},
+                         summary="Trip spending was 999 RUB.")])
+        self.assertIn("10 RUB", answer)
+        self.assertNotIn("999", answer)
+        self.assertEqual(self.model.call_args.kwargs["stage"], "team")
+        sources = self.model.call_args.args[1]["observations"]["Lorry"]["sources"]
+        self.assertEqual(sources["R1"]["amounts"][0][1:], ("RUB", "10"))
+        self.assertEqual(sources["R2"]["tool"], "plan")
 
     def divide(self, tasks, read, replies, health=None):
         self.model.side_effect = ['{"source":"divide"}', json.dumps(dict(assignments=tasks)), *replies]

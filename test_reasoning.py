@@ -96,13 +96,13 @@ class Conversations(unittest.TestCase):
                                                               "123_4|RUNNING|3|cpu|None"]) as read:
             scope = json.loads(lead("jobs", "job"))
             scope["scope"]["steps"][1]["after"] = "T1"
-            reply = self.process("Austin, anything still waiting?", intent("divide"), json.dumps(scope), "{}", intent("next"),
-                                 '{"job_id":"123_4"}', finding("R1"),
+            reply = self.process("Austin, anything still waiting?", intent("divide"), json.dumps(scope), "{}", finding("R1"),
+                                 intent("next"), '{"job_id":"123_4"}',
                                  finding("R2"), judge("R1", "R2"), "123_4 has now started.", ruling("R1", "R2"))
             self.assertIn("started", reply)
             read.assert_called_with("job", "123_4")
             self.assertNotIn("job_123_4", self.model.call_args_list[0].args[1]["sources"])
-            self.assertIn("123_4", str(self.model.call_args_list[4].args[1]["observations"]["jobs"]))
+            self.assertIn("123_4", str(self.model.call_args_list[5].args[1]["observations"]["jobs"]))
 
 
 class EvidenceCoverage(unittest.TestCase):

@@ -131,7 +131,7 @@ class Runtime(unittest.TestCase):
                             ({}, "category_summary.category missing")]:
             bad = json.dumps(args)
             with diagnostics.trace("Lorry", 12):
-                reply = self.request(prompt, intent("category_summary"), json.dumps(args), bad, intent("clarify"))
+                reply = self.request(prompt, intent("category_summary"), json.dumps(args), bad)
             self.assertIn("Which spending category", reply)
             self.assertNotIn("Local model invalid", reply)
             self.assertEqual(self.model.call_args_list[-2].args[2]["required"], ["category"])
@@ -512,7 +512,7 @@ class Runtime(unittest.TestCase):
         self.assertEqual(self.model.call_args_list[1].args[1]["outstanding"], ["b"])
         with patch.object(worker, "cluster_read") as read:
             self.request("Austin, inspect the delay", intent("job"), '{"job_id":"4; command"}',
-                         decision("jobs", arguments={"page": True}), intent("clarify"))
+                         decision("jobs", arguments={"page": True}))
             read.assert_not_called()
 
         for voice, question, tool, args in [

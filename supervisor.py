@@ -31,6 +31,7 @@ VERIFY = (
     "clarify for missing owner input, blocked for inaccessible evidence, partial for other gaps. "
     "Give a short reason identifying the gap or one clarification question in the owner's language. "
     "Cite at least one ID from each required_citations group across the goals. "
+    "For each goal also cite a read from each group under its own goal_citations entry. "
     "If hypotheses are supplied, test each independently. Cite separate read IDs for and against "
     "each, using empty lists for absent evidence. Seek disconfirming evidence. A hypothesis is "
     "never evidence. Do not produce an answer, commands, tool arguments or action claims."
@@ -75,6 +76,7 @@ class Supervisor:
     assessments: dict = field(default_factory=dict)
     conflicts: list = field(default_factory=list)
     required_sources: list = field(default_factory=list)
+    goal_sources: dict = field(default_factory=dict)
     peer_check: str = ""
     scope: dict | None = None
 
@@ -153,6 +155,9 @@ class Supervisor:
         if self.required_sources:
             data["required_citations"] = [[ref for ref, label in sources.items() if label in group]
                                           for group in self.required_sources]
+        if self.goal_sources:
+            data["goal_citations"] = {goal: [[r for r, k in sources.items() if k in group] for group in groups]
+                                      for goal, groups in self.goal_sources.items()}
         if self.conflicts:
             data["conflicts"] = self.conflicts
         self.peer_check = ""
@@ -177,6 +182,10 @@ class Supervisor:
                 if self.conflicts or any(h["status"] == "conflicting" for h in self.assessments.values()):
                     verdict = "contradiction"
                     reason = "Evidence conflicts. Check independent sources and explain unresolved differences."
+                elif verdict == "complete" and any(
+                        not set(group).intersection(coverage[goal])
+                        for goal, groups in data.get("goal_citations", {}).items() for group in groups):
+                    verdict, reason = "partial", "Evidence is missing for its assigned goal."
                 elif verdict == "complete" and any(not group & cited for group in self.required_sources):
                     verdict, reason = "partial", "Citations do not cover every required source, month or page."
                 elif verdict == "complete" and self.hypotheses and not any(

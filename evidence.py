@@ -1,8 +1,8 @@
 """Bounded records for specialist handoffs and resuming read-only investigations."""
 from calendar import month_abbr, month_name
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
-from decimal import Decimal
+from datetime import date, datetime, timezone
+from decimal import Decimal, InvalidOperation
 import re
 
 
@@ -56,6 +56,8 @@ def snapshot(turn, status):
                if k in turn.usable}
     result = dict(status=status, checked_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   sources=sources, failed=list(turn.failures), outstanding=turn.remaining())
+    if "optional_unavailable" in turn.context:
+        result["optional_unavailable"] = turn.context["optional_unavailable"]
     if turn.department:
         result["final_approved"] = bool(turn.department.approved and turn.department.approved == turn.checked_answer)
     if turn.read_limits:
@@ -117,6 +119,17 @@ def verified(facts):
 def report(turn, status, answer):
     facts = snapshot(turn, status)
     facts["answer_checked"] = bool(answer and turn.checked_answer == answer)
+    if turn.supervisor_role == "Lorry" and verified(facts):
+        # Keep only amounts that survived specialist review. Never export ledger rows or filters.
+        cited = {ref for ids in facts.get("coverage", {}).values() for ref in ids}
+        published = set(money_mentions(answer))
+        for i, (label, value) in enumerate(turn.observations.items(), 1):
+            ref = f"R{i}"
+            if ref in cited and label in turn.usable:
+                amounts = sorted({(month, code, str(amount)) for month, code, amount, _, _ in money_facts(value)
+                                  if (amount, code) in published})
+                if amounts:
+                    facts["sources"][ref]["amounts"] = amounts
     return dict(answer=answer[:3200], verified=bool(answer) and verified(facts), evidence=facts)
 
 
@@ -138,6 +151,8 @@ def _valid_series(value, arguments):
     for row in value["rows"]:
         period, currency = row["period"], row["currency"]
         account = row.get("account")
+        if width == 7:
+            date.fromisoformat(period + "-01")
         if (account is not None and (not isinstance(account, str) or not account)
                 or bool(account) != bool(value.get("by_account"))
                 or len(period) != width or (period, currency, account) in seen or _cents(row["amount"]) < 0
@@ -660,6 +675,122 @@ def _monthly_gap(text, months, amounts, *, mixed):
     return ""
 
 
+def account_breakdown(value, category=None):
+    """Render the requested split directly so a pooled narrative cannot hide the result."""
+    if not isinstance(value, dict):
+        return ""
+    rows = []
+    if value.get("source") == "spending totals" and value["by_account"]:
+        for row in value["rows"]:
+            rows.append(f'account {row["account"]} · {row["amount"]} {row["currency"]}')
+    elif value.get("source") == "monthly spending":
+        for account, amounts in value.get("accounts", {}).items():
+            if category:
+                if category not in amounts:
+                    continue
+                rows.append(f'account {account} / {category} · {amounts[category]} {value["currency"]}')
+            else:
+                total = sum(_cents(v) for v in amounts.values())
+                rows.append(f'account {account} · {Decimal(total) / 100:,.2f} {value["currency"]}')
+    return "\n".join(rows)
+
+
+def money_facts(value):
+    """Keep period, unit, value, account and category together throughout review."""
+    if not isinstance(value, dict):
+        return
+    kind = value.get("source")
+    if kind in ("spending totals", "spending series"):
+        for row in value["rows"]:
+            period = row.get("period") or value.get("month") or ""
+            if not period and value.get("start") and value.get("end") and value["start"][:7] == value["end"][:7]:
+                period = value["start"][:7]
+            unit = row["currency"]
+            account = row.get("account") or value.get("account") or ""
+            category = value["category"]
+            yield period, unit, Decimal(_cents(row["amount"])) / 100, account, category
+            if "change" in row:
+                delta = Decimal(_cents(row["change"])) / 100
+                for change in {delta, abs(delta)}:
+                    yield period, unit, change, account, category
+                yield row["previous_period"], unit, Decimal(_cents(row["previous_amount"])) / 100, account, category
+    elif kind == "monthly spending":
+        for unit, entries in _monthly({"overview": value}).items():
+            for month, metrics in entries.items():
+                for metric, cents in metrics.items():
+                    if not metric.startswith("account "):
+                        yield month, unit, Decimal(cents) / 100, "", metric
+                for account, breakdown in value.get("accounts", {}).items():
+                    total = sum(_cents(v) for v in breakdown.values())
+                    yield month, unit, Decimal(total) / 100, account, "total"
+                    for category, amount in breakdown.items():
+                        yield month, unit, Decimal(_cents(amount)) / 100, account, category
+    elif kind == "imported ledger" and "payment_check" not in value:
+        start, end = value.get("start"), value.get("end")
+        period = start[:7] if start and end and start[:7] == end[:7] else ""
+        for total in [value["signed_total"], *(r["signed_amount"] for r in value["rows"])]:
+            amount = Decimal(_cents(total)) / 100
+            for v in {amount, abs(amount)}:
+                yield period, value["currency"], v, "", ""
+
+
+def check_amounts(text, facts, other=()):
+    """Check each stated amount in its own scope. Unknown sources cannot waive checks."""
+    periods = {p[:7] for p, *_ in facts if len(p) >= 7}
+    years = {p for p, *_ in facts if len(p) == 4}
+    days = {p for p, *_ in facts if len(p) == 10}
+    accounts = {a for _, _, _, a, _ in facts if a}
+    categories = {c for *_, c in facts if c and c != "all"}
+    last = 0
+    for match in MONEY.finditer(text):
+        amount, code = _money(match)
+        fragment = text[last:match.start()].split("\n")[-1]
+        last = match.end()
+        scope = _periods(fragment, periods)
+        exact_dates = {word.strip(".,()") for word in fragment.split()} & days
+        if years and not scope:
+            scope = {word for word in fragment.split() if len(word) == 4 and word.isdecimal()}
+        if not scope and periods:
+            # The existing month matcher also understands "40 RUB in January".
+            suffix = text[last:].strip().split()
+            if len(suffix) >= 2 and suffix[0].casefold() in ("in", "for", "в", "за"):
+                scope = _periods(" ".join(suffix[1:3]), periods)
+        named = {a for a in accounts if literal(a.casefold(), fragment.casefold())}
+        metrics = {c for c in categories if literal(c.casefold(), fragment.casefold())}
+        if (amount, code) in other and not named and not metrics:
+            continue
+        if not any(unit == code and value == amount and (not scope or not period or period[:7] in scope)
+                   and (not exact_dates or period in exact_dates)
+                   and (not named or account in named) and (not metrics or metric in metrics)
+                   for period, unit, value, account, metric in facts):
+            return "I couldn't match the stated amount to its period, account and currency."
+    return ""
+
+
+def joint_money_gap(text, reports):
+    """Joint synthesis cannot introduce figures absent from the approved financial answer."""
+    report = reports.get("Lorry")
+    if not report:
+        return ""
+    published = set(money_mentions(report["answer"]))
+    if set(money_mentions(text)) - published:
+        return "Unverified financial figure."
+    facts = []
+    for src in report["sources"].values():
+        for month, unit, amount in src.get("amounts", ()):
+            if not all(isinstance(v, str) for v in (month, unit, amount)):
+                return "Invalid financial evidence."
+            try:
+                number = Decimal(amount)
+            except InvalidOperation:
+                return "Invalid financial evidence."
+            if not number.is_finite() or (number, unit) not in published:
+                return "Unverified financial figure."
+            facts.append((month, unit, number, "", ""))
+    indexed = {(amount, unit) for _, unit, amount, _, _ in facts}
+    return check_amounts(text, facts, published - indexed)
+
+
 def claim_gap(text, sources):
     """Check explicit claims only where current records provide a bounded reference."""
     for value in sources.values():
@@ -669,66 +800,40 @@ def claim_gap(text, sources):
     gap = job_gap(text, sources)
     if gap:
         return gap
-    if sources and all(isinstance(v, dict) and v.get("source") == "spending series" for v in sources.values()):
-        supported = defaultdict(set)
-        for value in sources.values():
-            for row in value["rows"]:
-                cur = row["currency"]
-                supported[row["period"]].add((Decimal(_cents(row["amount"])) / 100, cur))
-                if "change" in row:
-                    delta = Decimal(_cents(row["change"])) / 100
-                    supported[row["period"]].update(((delta, cur), (abs(delta), cur)))
-                    supported[row["previous_period"]].add((Decimal(_cents(row["previous_amount"])) / 100, cur))
-        for line in text.splitlines():
-            periods = set(re.findall(r"\b[0-9]{4}(?:-[0-9]{2}){0,2}\b", MONEY.sub("", line)))
-            expected = set().union(*(supported[p] for p in periods)) if periods else set().union(*supported.values())
-            if set(money_mentions(line)) - expected:
-                return "I couldn't verify a spending amount for the reported period and currency."
-        return ""
-    amounts, periods = set(), set()
     monthly = _monthly(sources)
+    other = set()
     if monthly:
         mixed = any(not isinstance(v, dict) or v.get("source") != "monthly spending" for v in sources.values())
         if not mixed and set(PERIOD.findall(text)) - set().union(*(v.keys() for v in monthly.values())):
             return "I couldn't match the stated month to the retrieved report."
-        gap = _monthly_gap(text, monthly, amounts, mixed=mixed)
+        gap = _monthly_gap(text, monthly, other, mixed=mixed)
         if gap or not mixed:
             return gap
+    facts = []
+    bounded = False
+    legacy_periods = set()
     for label, value in sources.items():
-        if isinstance(value, dict) and value.get("source") == "spending totals":
-            if value["month"]:
-                periods.add(value["month"])
-            amounts.update((Decimal(_cents(row["amount"])) / 100, row["currency"]) for row in value["rows"])
-        elif label in ("category", "spending") and isinstance(value, str):
-            amounts.update(money_mentions(value))
-            periods.update(re.findall(r"\b\d{4}-\d\d\b", value))
-        elif isinstance(value, dict) and "category_detail" in value and "whole_month" in value:
-            detail = value["category_detail"]
-            amounts.update(money_mentions(detail))
-            periods.update(PERIOD.findall(detail))
-            for currency, entries in _monthly({"overview": value["whole_month"]}).items():
-                periods.update(entries)
-                for metrics in entries.values():
-                    amounts.update((Decimal(v) / 100, currency) for v in metrics.values())
-        elif isinstance(value, dict) and value.get("source") == "monthly spending":
-            totals = monthly.get(value.get("currency"), {}).get(value.get("month"))
-            if not totals:
-                return "I couldn't verify the monthly report."
-            periods.add(value["month"])
-            amounts.update((Decimal(t) / 100, value["currency"]) for t in totals.values())
-        elif isinstance(value, dict) and value.get("source") == "imported ledger":
-            if "payment_check" in value or value.get("next_page") or value["page"] != 1:
-                return ""
-            totals = [value["signed_total"], *(row["signed_amount"] for row in value["rows"])]
-            for total in totals:
-                amount = Decimal(_cents(total)) / 100
-                amounts.update(((amount, value["currency"]), (abs(amount), value["currency"])))
-            if value.get("start") == value.get("end") and isinstance(value.get("start"), str):
-                periods.add(value["start"][:7])
-        else:
-            return ""
-    if periods and set(re.findall(r"\b\d{4}-\d\d\b", text)) - periods:
+        if isinstance(value, str):
+            tool = label.partition(" ")[0]
+            if tool != "accounts":
+                other.update(money_mentions(value))
+            if tool in ("category", "spending"):
+                bounded = True
+                legacy_periods.update(PERIOD.findall(value))
+            continue
+        if not isinstance(value, dict):
+            continue
+        if "category_detail" in value and "whole_month" in value:
+            other.update(money_mentions(value["category_detail"]))
+            value = value["whole_month"]
+        if value.get("source") in ("spending totals", "spending series", "monthly spending", "imported ledger"):
+            if "payment_check" not in value:
+                bounded = True
+                facts.extend(money_facts(value))
+        elif isinstance(value.get("report"), str):
+            other.update(money_mentions(value["report"]))
+    if legacy_periods and not facts and set(PERIOD.findall(text)) - legacy_periods:
         return "I couldn't match the stated month to the retrieved report."
-    if sources and set(money_mentions(text)) - amounts:
-        return "I couldn't match the stated amount and currency to the retrieved report."
+    if bounded:
+        return check_amounts(text, facts, other)
     return ""

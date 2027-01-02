@@ -293,7 +293,7 @@ class CoordinatorHandler(LocalHandler):
             return self.send_error(400)
         token = reasoning.deadline.set(min(end, time.monotonic() + worker.AGENT_TURN_SECONDS))
         try:
-            system = delegation.FINAL + " " + supervisor.ROLE_RULES.get(role, "")
+            system = delegation.review_prompt(data) + " " + supervisor.ROLE_RULES.get(role, "")
             raw = worker.personal_model(system, data, delegation.audit_schema(required), think=think, stage="final")
             result = {"decision": raw}
         except worker.ThinkingLimit:

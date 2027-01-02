@@ -84,6 +84,23 @@ def select(ask, data, choices):
         return "invalid"
 
 
+def confirm_chat(ask, data, choices):
+    """One read-only second opinion before giving up access to the specialists."""
+    allowed = [key for key, item in choices.items()
+               if key in SPECIALISTS or key in ("divide", "conversation_only", "clarify", "directory")
+               or isinstance(item, Inspection) and item.tool != "clear"]
+    prompt = PERSONA + (
+        " Can this be answered entirely as general conversation? If the owner needs private, current "
+        "or saved facts, select the specialist or inspection that can obtain them. Use divide for "
+        "multiple sources. Choose conversation_only for general knowledge or small talk. "
+        "Use clarify if uncertain. Never claim the team lacks access without checking the catalog.")
+    try:
+        return delegation.choose(ask, prompt, dict(data, specialists=SPECIALISTS, sources=allowed), allowed,
+                                 field="source", stage="route") or "unavailable"
+    except ValueError:
+        return "invalid"
+
+
 def valid_scope(roles):
     return (len(roles) >= 2 and tuple(roles) == tuple(r for r in (*routing.ROLES, "Luv") if r in roles))
 
@@ -99,7 +116,9 @@ def divide(ask, question, shortcuts):
         "Divide the original request into distinct read-only checks. Choose each source at most once. "
         "Give each a concrete objective including the evidence needed. Do not add tasks or permissions. "
         "Use after=none for independent work. Only when financial_records requires dates established "
-        "by mail_calendar_tasks, set after=calendar_dates on financial_records. Never guess dates."
+        "by mail_calendar_tasks, set after=calendar_dates on financial_records. Never guess dates. "
+        "Exception to source uniqueness: for spending during an event versus a saved budget, add "
+        "a second financial_records objective with after=none for the independent budget check."
     )
     raw = ask(prompt, dict(question=question, context={}, observations={}, specialists=SPECIALISTS,
                            sources=list(catalog)), schema, think=False, stage="goal")
@@ -123,7 +142,14 @@ def divide(ask, question, shortcuts):
             if key in SPECIALISTS:
                 role = SPECIALISTS[key]
                 if role in assignments:
-                    return None
+                    old = assignments[role]
+                    if (role != "Lorry" or "budget_objective" in old or task == old["objective"]
+                            or bool(old.get("needs_period")) == (after == "calendar_dates")):
+                        return None
+                    if after == "calendar_dates":
+                        old["objective"], task = task, old["objective"]
+                    old.update(needs_period=True, budget_objective=task)
+                    continue
                 assignments[role] = dict(objective=task)
                 if after == "calendar_dates":
                     assignments[role]["needs_period"] = True
