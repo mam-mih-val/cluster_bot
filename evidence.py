@@ -700,7 +700,10 @@ def money_facts(value):
     if not isinstance(value, dict):
         return
     kind = value.get("source")
-    if kind in ("spending totals", "spending series"):
+    if kind == "calculation":
+        row, = value["rows"]
+        yield "", row["currency"], Decimal(_cents(row["amount"])) / 100, "", ""
+    elif kind in ("spending totals", "spending series"):
         for row in value["rows"]:
             period = row.get("period") or value.get("month") or ""
             if not period and value.get("start") and value.get("end") and value["start"][:7] == value["end"][:7]:
@@ -826,7 +829,7 @@ def claim_gap(text, sources):
         if "category_detail" in value and "whole_month" in value:
             other.update(money_mentions(value["category_detail"]))
             value = value["whole_month"]
-        if value.get("source") in ("spending totals", "spending series", "monthly spending", "imported ledger"):
+        if value.get("source") in ("spending totals", "spending series", "monthly spending", "imported ledger", "calculation"):
             if "payment_check" not in value:
                 bounded = True
                 facts.extend(money_facts(value))

@@ -172,7 +172,11 @@ def evaluate_intents():
     return passed == len(INTENTS)
 
 
-def evaluate(collect=None):
+SAMPLE = frozenset({"direct_category", "ambiguous", "continuation", "confirmation", "joint",
+                    "queue_ru", "gas_series", "merchant_series"})
+
+
+def evaluate(collect=None, *, sample=False):
     try:
         worker.personal_model("Respond with a JSON object.", {"ready": True},
                               {"type": "object", "properties": {"ready": {"type": "boolean"}},
@@ -220,6 +224,8 @@ def evaluate(collect=None):
 
         def check(case, question, expected, required=(), terms=(), clarify=False, calls=None):
             nonlocal hint
+            if sample and case not in SAMPLE:
+                return
             uid = len(results) + 1
             send.reset_mock()
             with diagnostics.trace("evaluation", uid):
@@ -351,6 +357,8 @@ def evaluate(collect=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--intents", action="store_true", help="score tool selection and inputs only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sample", action="store_true", help="run the eight-turn regression sample")
+    mode.add_argument("--intents", action="store_true", help="score tool selection and inputs only")
     args = parser.parse_args()
-    raise SystemExit(0 if (evaluate_intents() if args.intents else evaluate()) else 1)
+    raise SystemExit(0 if (evaluate_intents() if args.intents else evaluate(sample=args.sample)) else 1)

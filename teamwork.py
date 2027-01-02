@@ -272,7 +272,7 @@ def local_checks(local, leader):
 
 
 def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False, reviews=None,
-        assignments=None, local=None):
+        assignments=None, local=None, next_check=None):
     roles = tuple(dict.fromkeys(roles))
     assignments = assignments or {}
     local = local or {}
@@ -300,7 +300,15 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False, rev
         return collect(role, text, uid, read, focus, scope=roles, audit_final=audit_final,
                        review=branches[role], assignment=task)
 
-    if parallel and len(independent) > 1:
+    if next_check:
+        while len(results) < len(roles):
+            ready = [r for r in roles if r not in results and
+                     (r != "Lorry" or not dependent or "Jane" in results)]
+            role = next_check(ready, results)
+            if role not in ready:
+                raise reasoning.InvalidDecision("Invalid next consultation.")
+            results[role] = branch(role)
+    elif parallel and len(independent) > 1:
         def collect_branch(role):
             with diagnostics.parallel_branch():
                 return branch(role)
@@ -311,7 +319,7 @@ def run(roles, text, uid, read, ask, signed, parallel, *, audit_final=False, rev
     else:
         for role in independent:
             results[role] = branch(role)
-    if dependent:
+    if dependent and not next_check:
         results["Lorry"] = branch("Lorry")
 
     if reviews is not None:

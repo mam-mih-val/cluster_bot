@@ -2407,11 +2407,11 @@ class Turn:
         if decision.ruling == "approve":
             self.department.approved = text
 
-    def run(self, ask, *, think):
+    def run(self, ask, *, think, engine=None):
         self.checked_answer = ""
         if self.department:
             self.department.approved = ""
-        text, status = self._run(ask, think=think)
+        text, status = engine(self, ask, think=think) if engine else self._run(ask, think=think)
         if self.actions or self.receipt or status not in ("finish", "partial") or not self.observations:
             return text, status
         sources = {k: v for k, v in self.observations.items() if k in self.usable}

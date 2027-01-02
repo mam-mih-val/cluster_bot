@@ -114,12 +114,13 @@ def limit(con, currency, month):
                        (currency, month, currency, month)).fetchone()
 
 
-def overview(con, currency, month):
+def overview(con, currency, month, *, include_example=True):
     targets = saved(con, currency, month)
     targets.pop("total", None)
     cap = limit(con, currency, month)
     if not targets and not cap:
-        return f"No saved plan for {month} · {currency}. Try “Lorry, plan 40000 {currency} for housing”."
+        example = f" Try “Lorry, plan 40000 {currency} for housing”." if include_example else ""
+        return f"No saved plan for {month} · {currency}." + example
     actual = dict(con.execute("""SELECT category,-sum(cents) FROM entries WHERE currency=? AND cents<0
                     AND category!='transfer' AND substr(day,1,7)=? GROUP BY category""", (currency, month)))
     spent = sum(actual.values())

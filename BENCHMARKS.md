@@ -178,3 +178,33 @@ Ollama's rendering can still differ. Check actual prompt counts in
 routing retain their separate budgets. Use one matching tokenizer per
 model and baseline. A missing or invalid configured tokenizer raises an
 error. Remove the setting to use the original UTF-8 estimate again.
+
+## One-step comparison
+
+Use the same checkout, model and context size for both runs. Set the
+worker's loopback Ollama URL in the evaluation environment. The following
+commands use the fast specialist settings and run against temporary data.
+
+```bash
+export MODEL=qwen3.5:9b AGENT_CONTEXT_SIZE=16384
+export PERSONAL_THINKING=false AUSTIN_THINKING=false
+export AGENT_DELEGATION=true AGENT_SUPERVISION=true
+for mode in "" all; do
+    AGENT_STEPWISE="$mode" python3 eval_ollama.py --intents
+    AGENT_STEPWISE="$mode" python3 eval_ollama.py --sample
+done
+```
+
+The 15 intent checks stop at the first validated read or repeated decision
+stage. The eight-turn sample runs the worker through delivery with a
+synthetic ledger, calendar, queue and relay. It covers a category lookup,
+an ambiguous budget request, a currency follow-up, an explicit confirmation,
+a joint consultation, a two-page queue and two historical spending series.
+Only the explicit confirmation should change the ledger. The sample preserves
+the order of these turns and their follow-up context. Omitting `--sample`
+runs the longer scenario suite with a different conversation history.
+
+An individual run exits nonzero on any miss. Compare the first lookup
+and the delivered answer separately. Record prompt sizes, model calls,
+approvals and failed checks alongside elapsed time. Shared Ollama traffic
+can affect both latency and the turn deadline.

@@ -541,6 +541,56 @@ offering Gmail. Missing or invalid scope stops the lookup. This check
 depends on the model interpreting permission correctly. For an exact
 task or calendar read, use `/tasks` or `/agenda`.
 
+### Trying one step at a time
+
+Set `AGENT_STEPWISE=Lorry` in the worker environment to try the new loop
+for finance. Use a comma-separated list of names such as
+`AGENT_STEPWISE=Lorry,Austin`, or `AGENT_STEPWISE=all` to include Jane
+and Luv. Keep `AGENT_SUPERVISION=true` and `AGENT_DELEGATION=true`.
+Restart the worker or the split services after changing the setting.
+An empty value selects the default planner. Saved investigations still
+resume through the existing planner so their validated scope is preserved.
+
+Luv's intake and Jane's private-source authorization run as before.
+For a new specialist request the model states the goal in plain English.
+Each subsequent decision starts with that goal and the owner's wording.
+The model sees a short menu of available tools and picks one action.
+Only that action's arguments are requested. A tool group such as the
+ledger narrows the menu to relevant operations for one more decision.
+
+| Role | Available operations |
+| --- | --- |
+| Luv | Ask one authorized specialist at a time on joint requests. Bind the next assignment only after the last result. |
+| Lorry | Look up spending, inspect entries, trace payments, check a plan, calculate with verified amounts or prepare a draft. |
+| Austin | List jobs, inspect one job, check a project or FLO run, or read a resource measurement. |
+| Jane | Read authorized calendar events, tasks or mail, identify an organizer or prepare a reminder draft. |
+
+The worker follows validated page links within one list operation. After
+each result the model can finish, request one more lookup, or ask for a
+missing detail. The choice receives short summaries. The answer and
+independent reviewer use the current observations. Exact lists and tables
+can go directly to review. A rejected draft never reaches the owner.
+
+Spending totals and time series use integer cents in SQL. Lorry's
+calculator adds or subtracts two same-currency amounts by reference.
+It accepts neither expressions nor arbitrary amounts. The worker handles
+calendar bounds and currency codes. The model interprets the owner's
+words, including the distinction between a grouping and a date limit.
+
+Joint requests first establish which domains the owner requested.
+Luv selects from the remaining authorized sources. Each assignment
+uses the owner's wording. An event-dependent lookup still requires dates
+from Jane's verified calendar result. Team reconciliation and final
+approval remain in place. The one-step path runs consultations serially,
+including when `TEAM_PARALLEL=true`.
+
+A smaller prompt can take more calls. `AGENT_MAX_CALLS` and
+`AGENT_TURN_SECONDS` still apply. A request can end with a clarification
+or partial result if a tool, scope or answer cannot be verified.
+See [the benchmark instructions](BENCHMARKS.md#one-step-comparison).
+
+### Default specialist planner
+
 Luv delegates the original question. Each specialist sees the authorized
 tools, their descriptions and supported inputs. The specialist's model
 sets goals and chooses tools, assignments, dependencies, comparison
@@ -1772,6 +1822,7 @@ AGENT_MAX_TOKENS=auto
 AGENT_HISTORY_TOKENS=auto
 AGENT_SUPERVISION=true
 AGENT_DELEGATION=true
+AGENT_STEPWISE=
 AGENT_MAX_CALLS=32
 AGENT_TURN_SECONDS=360
 SERIAL_INFERENCE=true
